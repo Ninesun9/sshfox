@@ -4,6 +4,8 @@ enum PathGuardError: LocalizedError {
     case escapesWorkspace(String)
     case sensitiveFile(String)
     case cannotResolve(String)
+    case notAFilePath(String)
+    case invalidWorkspaceRoot(String)
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +15,11 @@ enum PathGuardError: LocalizedError {
             return "该文件属于敏感文件,默认拒绝访问:\(path)"
         case .cannotResolve(let path):
             return "无法解析远端路径(路径可能不存在):\(path)"
+        case .notAFilePath(let path):
+            return "这不是一个可创建的文件路径:\(path)"
+        case .invalidWorkspaceRoot(let root):
+            return "工作区根目录「\(root)」不可用于文件工具。"
+                + "请在「工作区」里重新选择一个具体的项目目录(不能选整个根目录 /)。"
         }
     }
 }
@@ -32,8 +39,9 @@ struct PathGuard {
     static let sensitiveDirectories: Set<String> = [".ssh", ".aws"]
 
     /// 传给 grep 的 `--exclude-dir`(与 `sensitiveDirectories` 同步,外加常见噪音目录)。
+    /// `.sshfox` 是本 App 自己在工作区里放备份的地方,搜到它只会得到旧版本的重复命中。
     static let grepExcludeDirectories: [String] = [
-        ".git", "node_modules", ".ssh", ".aws",
+        ".git", "node_modules", ".ssh", ".aws", ".sshfox",
     ]
 
     /// 传给 grep 的 `--exclude` 通配(与 `sensitivePatterns` 语义对齐)。
@@ -127,6 +135,22 @@ struct PathGuard {
         return normalized
     }
 
+    /// 解析失败时远端回填的哨兵。用哨兵而不是退出码,是为了把「根解析失败」
+    /// 和「目标解析失败」在**一次**往返里区分开。
+    static let unresolvedMarker = "__SSHFOX_UNRESOLVED__"
+
+    /// 组装一次性解析根与目标的命令(纯字符串,便于单测)。
+    ///
+    /// 蜂窝网下每次往返都是几百毫秒,而 `resolveCanonical` 是所有文件工具的必经之路。
+    /// 原本这里发两条 `realpath`,`read_file` 一次就要 4 次往返。合并成一条之后是 2 次。
+    /// 目标就是根时只解析一次(`list_directory` 不带 path、`run_command` 不带 cwd 都会走到)。
+    static func canonicalizeCommand(root: String, target: String) -> String {
+        let resolveRoot = "realpath \(shellQuoted(root)) 2>/dev/null || echo \(unresolvedMarker)"
+        guard target != root else { return resolveRoot }
+        return "{ \(resolveRoot); "
+            + "realpath \(shellQuoted(target)) 2>/dev/null || echo \(unresolvedMarker); }"
+    }
+
     /// 在远端解析符号链接后的真实路径并再次校验边界。
     ///
     /// 词法检查只能阻止 `..`，无法阻止工作区内指向外部的符号链接。
@@ -134,32 +158,78 @@ struct PathGuard {
     func resolveCanonical(_ rawPath: String?, ssh: SSHService) async throws -> String {
         let lexical = try resolve(rawPath)
         let lexicalRoot = try resolve(nil)
+        guard !lexicalRoot.isEmpty else {
+            // workspaceRoot == "/" 时去掉尾斜杠会得到空串,realpath '' 必然失败。
+            // 与其让每个文件工具报「路径不存在」,不如在这里说清楚原因。
+            throw PathGuardError.invalidWorkspaceRoot(workspaceRoot)
+        }
 
-        let rootResult = try await ssh.run(
-            "realpath \(shellQuoted(lexicalRoot))", cwd: nil, timeout: 15
+        let result = try await ssh.run(
+            Self.canonicalizeCommand(root: lexicalRoot, target: lexical), cwd: nil, timeout: 15
         )
-        guard rootResult.succeeded else {
+        let lines = result.output
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let canonicalRoot: String
+        let canonicalTarget: String
+        if lexical == lexicalRoot {
+            guard lines.count == 1 else { throw PathGuardError.cannotResolve(lexicalRoot) }
+            canonicalRoot = lines[0]
+            canonicalTarget = lines[0]
+        } else {
+            guard lines.count == 2 else { throw PathGuardError.cannotResolve(lexical) }
+            canonicalRoot = lines[0]
+            canonicalTarget = lines[1]
+        }
+
+        guard canonicalRoot != Self.unresolvedMarker, !canonicalRoot.isEmpty else {
             throw PathGuardError.cannotResolve(lexicalRoot)
         }
-        let canonicalRoot = rootResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let targetResult = try await ssh.run(
-            "realpath \(shellQuoted(lexical))", cwd: nil, timeout: 15
-        )
-        guard targetResult.succeeded else {
+        guard canonicalTarget != Self.unresolvedMarker, !canonicalTarget.isEmpty else {
             throw PathGuardError.cannotResolve(lexical)
         }
-        let canonicalTarget = targetResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !canonicalRoot.isEmpty, !canonicalTarget.isEmpty,
-              canonicalTarget == canonicalRoot || canonicalTarget.hasPrefix(canonicalRoot + "/")
+        guard canonicalTarget == canonicalRoot || canonicalTarget.hasPrefix(canonicalRoot + "/")
         else {
-            throw PathGuardError.escapesWorkspace(canonicalTarget.isEmpty ? lexical : canonicalTarget)
+            throw PathGuardError.escapesWorkspace(canonicalTarget)
         }
 
         if Self.isSensitivePath(canonicalTarget) {
             throw PathGuardError.sensitiveFile(canonicalTarget)
         }
         return canonicalTarget
+    }
+
+    /// 解析一个**尚不存在**的路径(供 `create_file` 使用)。
+    ///
+    /// `realpath` 对不存在的路径会失败,所以这里改为:校验父目录的真实路径在工作区内,
+    /// 再把文件名拼回去。父目录必须已经存在——这是刻意的:
+    /// 让边界校验只依赖「一个确实存在、能被 realpath 证实的目录」,
+    /// 而不是去推断一串还不存在的路径段。需要建目录时由用户批准 `mkdir -p`。
+    func resolveCanonicalForNewFile(_ rawPath: String?, ssh: SSHService) async throws -> String {
+        let lexical = try resolve(rawPath)
+        let lexicalRoot = try resolve(nil)
+        guard lexical != lexicalRoot else {
+            throw PathGuardError.notAFilePath(lexical)
+        }
+
+        let parent = (lexical as NSString).deletingLastPathComponent
+        let filename = (lexical as NSString).lastPathComponent
+        guard !filename.isEmpty, filename != "/" else {
+            throw PathGuardError.notAFilePath(lexical)
+        }
+
+        // 父目录走完整的 canonical 校验(含符号链接与敏感目录)。
+        let canonicalParent = try await resolveCanonical(parent, ssh: ssh)
+        let target = canonicalParent.hasSuffix("/")
+            ? canonicalParent + filename
+            : canonicalParent + "/" + filename
+
+        if Self.isSensitivePath(target) {
+            throw PathGuardError.sensitiveFile(target)
+        }
+        return target
     }
 }

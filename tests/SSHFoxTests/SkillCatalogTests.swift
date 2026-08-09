@@ -129,13 +129,11 @@ final class SkillCatalogTests: XCTestCase {
         ---
         body-here
         """
-        let b64 = Data(content.utf8).base64EncodedString()
-        let ssh = FakeSSHService(responses: [
-            "realpath '\(root)'": root,
-            "realpath '\(absolute)'": absolute,
-            "wc -c < '\(absolute)'": "\(content.utf8.count)",
-            "base64 < '\(absolute)'": b64,
-        ])
+        let ssh = FakeSSHService()
+        ssh.stubCanonicalize(root: root, target: absolute, canonicalTarget: absolute)
+        ssh.stubRead(
+            path: absolute, maxBytes: SkillCatalog.maxRemoteSkillBytes, content: content
+        )
         let context = ToolContext(ssh: ssh, workspaceRoot: root)
         let snippet = try await SkillCatalog.loadWorkspaceSkill(
             relativePath: relative,
@@ -233,12 +231,11 @@ final class SkillCatalogTests: XCTestCase {
         let path = ".agents/skills/demo/SKILL.md"
         let absolute = "\(root)/\(path)"
         let content = "---\nname: demo\ndescription: 审查\n---\nbody"
-        let ssh = FakeSSHService(responses: [
-            "realpath '\(root)'": root,
-            "realpath '\(absolute)'": absolute,
-            "wc -c < '\(absolute)'": "\(content.utf8.count)",
-            "base64 < '\(absolute)'": Data(content.utf8).base64EncodedString(),
-        ])
+        let ssh = FakeSSHService()
+        ssh.stubCanonicalize(root: root, target: absolute, canonicalTarget: absolute)
+        ssh.stubRead(
+            path: absolute, maxBytes: SkillCatalog.maxRemoteSkillBytes, content: content
+        )
         let key = "ws:\(path)"
         let context = ToolContext(
             ssh: ssh,

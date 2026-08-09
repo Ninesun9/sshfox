@@ -5,29 +5,24 @@ enum FileTools {
     static let maxResultChars = 20_000
 
     /// 用 base64 读取远程文件,避免任何转义与编码问题。
+    /// 大小判定与内容读取合并在一条命令里完成(见 `RemoteFile`),一次往返。
     static func readFile(args: [String: Any], context: ToolContext) async throws -> String {
         let path = try await context.pathGuard.resolveCanonical(
             args["path"] as? String, ssh: context.ssh
         )
 
-        let sizeResult = try await context.ssh.run("wc -c < \(shellQuoted(path))")
-        guard sizeResult.succeeded else {
-            return "无法读取文件(可能不存在):\(sizeResult.output)"
-        }
-        let size = Int(sizeResult.output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        guard size <= maxFileBytes else {
+        switch try await RemoteFile.readText(
+            path: path, maxBytes: maxFileBytes, ssh: context.ssh
+        ) {
+        case .text(let text, _):
+            return text
+        case .tooLarge(let size):
             return "文件过大(\(size) 字节,上限 \(maxFileBytes)),请改用 search_files 或读取局部内容。"
-        }
-
-        let result = try await context.ssh.run("base64 < \(shellQuoted(path))")
-        guard result.succeeded else {
-            return "读取失败:\(result.output)"
-        }
-        let b64 = result.output.replacingOccurrences(of: "\n", with: "")
-        guard let data = Data(base64Encoded: b64), let text = String(data: data, encoding: .utf8) else {
+        case .notUTF8:
             return "该文件不是 UTF-8 文本(可能是二进制文件),默认不发送给模型。"
+        case .unreadable(let detail):
+            return "无法读取文件(可能不存在):\(detail)"
         }
-        return text
     }
 
     static func listDirectory(args: [String: Any], context: ToolContext) async throws -> String {
