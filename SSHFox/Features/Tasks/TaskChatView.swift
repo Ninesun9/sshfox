@@ -58,6 +58,7 @@ private struct TaskChatContentView: View {
     @State private var showingDiff = false
     @State private var showingSkills = false
     @State private var didSendInitialGoal = false
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -112,11 +113,21 @@ private struct TaskChatContentView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                 }
+                // 手机上收起键盘必须有明确入口。这里给的是 iMessage 那种下滑收起,
+                // 配合输入框上方的「收起键盘」按钮,两条路都通。
+                .scrollDismissesKeyboard(.interactively)
                 .onChange(of: vm.transcript.count) {
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onChange(of: vm.streamingText) {
                     proxy.scrollTo("bottom", anchor: .bottom)
+                }
+                // 审批卡片出现时立刻收起键盘。
+                // 卡片渲染在对话流里,键盘升着的时候很可能正好被挡住,
+                // 而用户不点这张卡,AgentRuntime 就一直挂在 continuation 上——
+                // 表现成"任务卡死",但其实只是按钮在键盘后面。
+                .onChange(of: vm.pendingApproval?.id) { _, newValue in
+                    if newValue != nil { inputFocused = false }
                 }
             }
 
@@ -153,6 +164,7 @@ private struct TaskChatContentView: View {
                 }
             }
         }
+        .keyboardDismissBar()
         .onAppear { sendInitialGoalIfNeeded() }
     }
 
@@ -205,6 +217,7 @@ private struct TaskChatContentView: View {
         HStack(alignment: .bottom, spacing: 10) {
             TextField("描述你的开发任务…", text: $input, axis: .vertical)
                 .lineLimit(1...5)
+                .focused($inputFocused)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
@@ -221,6 +234,9 @@ private struct TaskChatContentView: View {
                 Button {
                     vm.send(input)
                     input = ""
+                    // 发出去之后收起键盘:此时输入框已被禁用(isRunning 期间不能再发),
+                    // 键盘留着只会挡住正在流式输出的回复。
+                    inputFocused = false
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 30))

@@ -142,6 +142,7 @@ struct HostEditView: View {
                 }
             }
         }
+        .keyboardDismissBar()
         .navigationTitle(existingHost == nil ? "添加主机" : "编辑主机")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {

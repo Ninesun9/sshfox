@@ -165,6 +165,7 @@ struct SkillEditView: View {
                 Text("支持 ---\nname: …\ndescription: …\n--- 形式的 frontmatter。")
             }
         }
+        .keyboardDismissBar()
         .navigationTitle(existing == nil ? "新建 Skill" : "编辑 Skill")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
