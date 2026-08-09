@@ -1,0 +1,271 @@
+import Foundation
+
+// MARK: - Host
+
+enum AuthMethodKind: String, Codable, CaseIterable, Identifiable {
+    case password
+    case ed25519Key
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .password: return "密码"
+        case .ed25519Key: return "Ed25519 私钥"
+        }
+    }
+}
+
+struct SSHHost: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var hostname: String
+    var port: Int = 22
+    var username: String
+    var authMethod: AuthMethodKind = .password
+    /// 旧版本(单 key)遗留字段,只为兼容已有数据保留,新代码请用 `hostKeyFingerprints`。
+    var hostKeyFingerprint: String?
+    /// 旧版本(单 key)遗留字段,只为兼容已有数据保留,新代码请用 `hostPublicKeys`。
+    var hostPublicKey: String?
+    /// TOFU 记录的全部 OpenSSH 公钥行("类型 base64")。非空时每次连接强校验。
+    ///
+    /// 存全部类型而不是一把:握手协商用哪种算法由双方共同决定,
+    /// 只信任一把会在服务器协商出另一种算法时误报"主机身份已变化"。
+    var hostPublicKeys: [String]?
+    /// 与 `hostPublicKeys` 一一对应的展示用指纹("ssh-ed25519 SHA256:xxx")。
+    var hostKeyFingerprints: [String]?
+    var lastConnectedAt: Date?
+
+    /// 连接时应当强校验的公钥集合(自动兼容旧的单 key 数据)。
+    var trustedPublicKeys: [String] {
+        if let hostPublicKeys, !hostPublicKeys.isEmpty { return hostPublicKeys }
+        if let hostPublicKey, !hostPublicKey.isEmpty { return [hostPublicKey] }
+        return []
+    }
+
+    /// UI 展示用指纹列表(自动兼容旧的单 key 数据)。
+    var displayFingerprints: [String] {
+        if let hostKeyFingerprints, !hostKeyFingerprints.isEmpty { return hostKeyFingerprints }
+        if let hostKeyFingerprint, !hostKeyFingerprint.isEmpty { return [hostKeyFingerprint] }
+        return []
+    }
+
+    var hasTrustedHostKey: Bool { !trustedPublicKeys.isEmpty }
+}
+
+// MARK: - Workspace
+
+struct Workspace: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var hostID: UUID
+    var name: String
+    var remotePath: String
+    var gitRoot: String?
+}
+
+// MARK: - Task
+
+enum TaskStatus: String, Codable {
+    case running
+    case waitingApproval
+    case completed
+    case failed
+    case paused
+
+    var displayName: String {
+        switch self {
+        case .running: return "执行中"
+        case .waitingApproval: return "等待确认"
+        case .completed: return "完成"
+        case .failed: return "失败"
+        case .paused: return "暂停"
+        }
+    }
+
+    /// 需要一个存活的 AgentRuntime 才成立的状态。
+    /// Runtime 不跨启动存活,所以这些状态在冷启动时必须被回收(见 AppDatabase)。
+    var isActive: Bool {
+        self == .running || self == .waitingApproval
+    }
+}
+
+struct TaskRecord: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var workspaceID: UUID
+    var title: String
+    var status: TaskStatus = .paused
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+    /// 累计 token 用量(输入/输出)。
+    var tokensIn: Int?
+    var tokensOut: Int?
+    /// 本任务启用的 skill 稳定键。
+    /// - `nil`: 使用本机「默认启用」的 skill(不含工作区 skill,需显式勾选或模型 load_skill)
+    /// - `[]`: 明确不启用任何 skill
+    /// - 非空: 仅启用列出的键(`local:<uuid>` / `ws:<相对路径>`)
+    var enabledSkillKeys: [String]?
+}
+
+// MARK: - Skills(混合:本机 + 工作区)
+
+/// Skill 引用。本机用 UUID,工作区用相对工作区根的 SKILL.md 路径。
+enum SkillRef: Codable, Hashable {
+    case local(UUID)
+    case workspace(relativePath: String)
+
+    /// 持久化与 UI 共用的稳定键。
+    var stableKey: String {
+        switch self {
+        case .local(let id):
+            return "local:\(id.uuidString)"
+        case .workspace(let path):
+            return "ws:\(SkillRef.normalizeWorkspacePath(path))"
+        }
+    }
+
+    static func normalizeWorkspacePath(_ path: String) -> String {
+        var p = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        while p.hasPrefix("./") { p = String(p.dropFirst(2)) }
+        while p.hasPrefix("/") { p = String(p.dropFirst()) }
+        return p
+    }
+
+    static func parse(stableKey: String) -> SkillRef? {
+        if stableKey.hasPrefix("local:") {
+            let raw = String(stableKey.dropFirst("local:".count))
+            guard let id = UUID(uuidString: raw) else { return nil }
+            return .local(id)
+        }
+        if stableKey.hasPrefix("ws:") {
+            let path = normalizeWorkspacePath(String(stableKey.dropFirst("ws:".count)))
+            guard !path.isEmpty else { return nil }
+            return .workspace(relativePath: path)
+        }
+        return nil
+    }
+}
+
+/// 本机持久化的 Skill。
+struct LocalSkill: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var summary: String
+    var body: String
+    /// 新建任务时是否默认勾选。
+    var enabledByDefault: Bool = false
+    /// 从链接导入的来源 URL(手动创建为 nil)。
+    /// 非 nil 意味着内容由第三方编写,注入 prompt 时按第三方内容加围栏。
+    var sourceURL: String? = nil
+    var updatedAt: Date = Date()
+
+    var isImported: Bool { sourceURL != nil }
+}
+
+/// 工作区扫描到的 Skill 摘要(正文按需加载)。
+struct WorkspaceSkillInfo: Identifiable, Hashable {
+    var id: String { relativePath }
+    /// 相对工作区根,例如 `.agents/skills/review/SKILL.md`。
+    var relativePath: String
+    var name: String
+    var summary: String
+}
+
+/// 注入 system prompt 或展示用的已解析片段。
+struct SkillSnippet: Hashable, Identifiable {
+    var id: String { ref.stableKey }
+    var ref: SkillRef
+    var name: String
+    var summary: String
+    var body: String
+    var sourceLabel: String
+    /// 第三方内容(工作区文件或链接导入):注入与 load_skill 输出时必须加围栏。
+    var isThirdParty: Bool = false
+}
+
+// MARK: - Model Configuration
+
+struct ModelConfiguration: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var baseURL: String        // 以 /v1 结尾,例如 https://api.deepseek.com/v1
+    var modelID: String        // 例如 deepseek-chat
+    var isDefault: Bool = false
+
+    static func deepSeekPreset() -> ModelConfiguration {
+        ModelConfiguration(
+            name: "DeepSeek",
+            baseURL: "https://api.deepseek.com/v1",
+            modelID: "deepseek-chat",
+            isDefault: true
+        )
+    }
+}
+
+// MARK: - Provider 消息(既是 API 报文也是任务持久化记录)
+
+struct FunctionCallPayload: Codable, Hashable {
+    var name: String
+    var arguments: String
+}
+
+struct ToolCallPayload: Codable, Hashable, Identifiable {
+    var id: String
+    var type: String = "function"
+    var function: FunctionCallPayload
+}
+
+struct ProviderMessage: Codable, Hashable, Identifiable {
+    var uid: UUID = UUID()
+    var role: String            // system | user | assistant | tool
+    var content: String?
+    var toolCalls: [ToolCallPayload]?
+    var toolCallID: String?     // role == tool 时对应的调用 id
+    var toolName: String?       // 冗余记录,便于 UI 展示
+
+    var id: UUID { uid }
+
+    static func system(_ text: String) -> ProviderMessage {
+        ProviderMessage(role: "system", content: text)
+    }
+    static func user(_ text: String) -> ProviderMessage {
+        ProviderMessage(role: "user", content: text)
+    }
+    static func assistant(_ text: String?, toolCalls: [ToolCallPayload]? = nil) -> ProviderMessage {
+        ProviderMessage(role: "assistant", content: text, toolCalls: toolCalls)
+    }
+    static func toolResult(callID: String, name: String, output: String) -> ProviderMessage {
+        ProviderMessage(role: "tool", content: output, toolCallID: callID, toolName: name)
+    }
+
+    /// 转成 OpenAI-compatible 请求报文字典。
+    var asRequestDictionary: [String: Any] {
+        var dict: [String: Any] = ["role": role]
+        dict["content"] = content ?? ""
+        if let toolCalls, !toolCalls.isEmpty {
+            dict["tool_calls"] = toolCalls.map { call in
+                [
+                    "id": call.id,
+                    "type": call.type,
+                    "function": ["name": call.function.name, "arguments": call.function.arguments],
+                ] as [String: Any]
+            }
+        }
+        if let toolCallID {
+            dict["tool_call_id"] = toolCallID
+        }
+        return dict
+    }
+}
+
+// MARK: - 风险等级
+
+enum RiskLevel: String, Codable {
+    case low, medium, high
+
+    var displayName: String {
+        switch self {
+        case .low: return "低风险"
+        case .medium: return "中风险"
+        case .high: return "高风险"
+        }
+    }
+}

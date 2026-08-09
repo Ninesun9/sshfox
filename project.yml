@@ -1,0 +1,71 @@
+name: SSHFox
+options:
+  bundleIdPrefix: dev.ninesun
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+packages:
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel.git
+    from: "0.8.0"
+  SwiftTerm:
+    path: Vendor/SwiftTerm
+
+targets:
+  SSHFox:
+    type: application
+    platform: iOS
+    sources:
+      - path: SSHFox
+    dependencies:
+      - package: Citadel
+      - package: SwiftTerm
+    info:
+      path: SSHFox/Info.plist
+      properties:
+        CFBundleDisplayName: SSHFox
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSFaceIDUsageDescription: 用于解锁保存在本机的 SSH 凭据与 API Key。
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: F77N68HPKY
+        INFOPLIST_KEY_UIRequiresFullScreen: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  # 纯逻辑单元测试:PathGuard(安全边界)、PolicyEngine、SSE 解码、退出码解析、上下文裁剪。
+  # 不需要真机、不发网络请求,可直接在模拟器上 Cmd+U 运行。
+  SSHFoxTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: tests/SSHFoxTests
+    dependencies:
+      - target: SSHFox
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: F77N68HPKY
+
+schemes:
+  SSHFox:
+    build:
+      targets:
+        SSHFox: all
+        SSHFoxTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SSHFoxTests

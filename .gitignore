@@ -1,0 +1,21 @@
+# Xcode
+*.xcodeproj
+xcuserdata/
+DerivedData/
+.build/
+*.xcresult
+
+# macOS
+.DS_Store
+
+# SwiftPM
+.swiftpm/
+Package.resolved
+
+# 测试机凭据与本地测试资料(含明文密码,禁止提交)
+testlab/
+
+# 历史快照 / 临时归档,不进版本控制(有 git 之后就不需要手工 tar 了)
+_to_delete/
+*.tar.gz
+*.tgz

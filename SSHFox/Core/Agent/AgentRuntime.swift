@@ -1,0 +1,344 @@
+import Foundation
+
+// MARK: - Agent 事件(UI 消费)
+
+struct ApprovalRequest: Identifiable, Sendable {
+    let id: String              // tool call id
+    let toolName: String
+    let preview: String         // 展示给用户的命令/修改摘要
+    let cwd: String
+    let risk: RiskLevel
+    let reason: String
+}
+
+enum AgentEvent: Sendable {
+    case assistantDelta(String)
+    case assistantMessage(ProviderMessage)
+    case toolStarted(id: String, name: String, preview: String)
+    case toolFinished(id: String, name: String, output: String, denied: Bool)
+    case approvalRequired(ApprovalRequest)
+    case transcriptUpdated([ProviderMessage])
+    case usage(prompt: Int, completion: Int)   // 单轮请求的 token 用量增量
+    case runFinished(TaskStatus, note: String?)
+    case runError(String)
+}
+
+// MARK: - Agent Runtime
+
+/// 多轮工具调用循环:模型流式输出 → 工具调用 → 权限判定 → 执行 → 回填结果 → 继续。
+actor AgentRuntime {
+    private let provider: ModelProvider
+    private let router: ToolRouter
+    private let policy = PolicyEngine()
+    private let workspaceRoot: String
+    private let maxSteps = 24
+
+    /// 上下文控制:只有最近 N 条工具结果按原样发给模型,更早的压缩成摘要。
+    /// 工具结果(文件内容、grep、diff)是 prompt 膨胀的主要来源,而模型通常只需要最近几条。
+    /// 注意:压缩只作用于**发送给模型的副本**,本地保存的完整转录不受影响。
+    static let fullToolResultWindow = 6
+    static let prunedToolResultChars = 400
+
+    private var transcript: [ProviderMessage]
+    private var approvalContinuations: [String: CheckedContinuation<Bool, Never>] = [:]
+    private var eventContinuation: AsyncStream<AgentEvent>.Continuation?
+    private var runTask: Task<Void, Never>?
+
+    init(
+        provider: ModelProvider,
+        router: ToolRouter,
+        workspaceRoot: String,
+        initialTranscript: [ProviderMessage]
+    ) {
+        self.provider = provider
+        self.router = router
+        self.workspaceRoot = workspaceRoot
+        self.transcript = initialTranscript
+    }
+
+    var currentTranscript: [ProviderMessage] { transcript }
+
+    /// 构造本轮请求实际发送的消息:保留全部对话结构,只压缩较早的工具结果正文。
+    ///
+    /// 不能直接丢弃工具消息——OpenAI 兼容接口要求每个 assistant.tool_calls
+    /// 都有对应的 tool 结果,少一条整轮请求就会被拒绝。所以这里只截断正文。
+    static func pruneForRequest(_ messages: [ProviderMessage]) -> [ProviderMessage] {
+        let toolIndices = messages.indices.filter { messages[$0].role == "tool" }
+        guard toolIndices.count > fullToolResultWindow else { return messages }
+        let keepIntact = Set(toolIndices.suffix(fullToolResultWindow))
+
+        return messages.enumerated().map { index, message in
+            guard message.role == "tool", !keepIntact.contains(index) else { return message }
+            guard let content = message.content, content.count > prunedToolResultChars else {
+                return message
+            }
+            var pruned = message
+            pruned.content = String(content.prefix(prunedToolResultChars))
+                + "\n…[较早的工具结果已省略 \(content.count - prunedToolResultChars) 字符。"
+                + "如仍需要完整内容,请重新调用对应工具。]"
+            return pruned
+        }
+    }
+
+    /// 修复旧版本或中途取消留下的不完整工具调用轮次。
+    ///
+    /// OpenAI-compatible 接口要求 assistant.tool_calls 后面必须紧跟每个 call id
+    /// 对应的 tool 消息。只要少一条，下一次请求就会直接返回 HTTP 400。
+    /// 这里在发送前补齐缺失结果，并把它们放在下一条非 tool 消息之前。
+    static func repairingDanglingToolCalls(_ messages: [ProviderMessage]) -> [ProviderMessage] {
+        var repaired: [ProviderMessage] = []
+        var pending: [ToolCallPayload] = []
+
+        func appendMissingResults() {
+            guard !pending.isEmpty else { return }
+            let answered = Set(
+                repaired.suffix(pending.count).compactMap {
+                    $0.role == "tool" ? $0.toolCallID : nil
+                }
+            )
+            for call in pending where !answered.contains(call.id) {
+                repaired.append(.toolResult(
+                    callID: call.id,
+                    name: call.function.name,
+                    output: "该工具调用在上次会话中断，未执行完成。请根据当前状态决定是否重试。"
+                ))
+            }
+            pending.removeAll()
+        }
+
+        for message in messages {
+            if message.role != "tool" {
+                appendMissingResults()
+            }
+            repaired.append(message)
+            if message.role == "assistant", let calls = message.toolCalls, !calls.isEmpty {
+                pending = calls
+            } else if message.role == "tool", let id = message.toolCallID {
+                pending.removeAll { $0.id == id }
+            }
+        }
+        appendMissingResults()
+        return repaired
+    }
+
+    /// UI 订阅事件流。
+    func events() -> AsyncStream<AgentEvent> {
+        AsyncStream { continuation in
+            self.eventContinuation = continuation
+        }
+    }
+
+    private func emit(_ event: AgentEvent) {
+        eventContinuation?.yield(event)
+    }
+
+    // MARK: 用户交互入口
+
+    func send(userMessage: String, systemPrompt: String) {
+        // 兼容之前因退出页面、取消审批或异常中断而保存下来的不完整转录。
+        transcript = Self.repairingDanglingToolCalls(transcript)
+        // 每次发送都刷新 system(含 Skills 启用变更),保证任务中改 skill 能生效。
+        if let idx = transcript.firstIndex(where: { $0.role == "system" }) {
+            transcript[idx] = .system(systemPrompt)
+        } else {
+            transcript.insert(.system(systemPrompt), at: 0)
+        }
+        transcript.append(.user(userMessage))
+        emit(.transcriptUpdated(transcript))
+        startRunLoop()
+    }
+
+    func resolveApproval(id: String, approved: Bool) {
+        if let continuation = approvalContinuations.removeValue(forKey: id) {
+            continuation.resume(returning: approved)
+        }
+    }
+
+    func cancel() {
+        runTask?.cancel()
+        runTask = nil
+        for (_, continuation) in approvalContinuations {
+            continuation.resume(returning: false)
+        }
+        approvalContinuations.removeAll()
+        emit(.runFinished(.paused, note: "已停止"))
+    }
+
+    // MARK: 主循环
+
+    private func startRunLoop() {
+        runTask?.cancel()
+        runTask = Task { await self.runLoop() }
+    }
+
+    private func runLoop() async {
+        var steps = 0
+        while steps < maxSteps {
+            steps += 1
+            do {
+                let outcome = try await streamOneRound()
+                switch outcome {
+                case .finished:
+                    emit(.runFinished(.completed, note: nil))
+                    return
+                case .toolCalls(let calls):
+                    try await handleToolCalls(calls)
+                    // 继续下一轮
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                emit(.runError(error.localizedDescription))
+                emit(.runFinished(.failed, note: error.localizedDescription))
+                return
+            }
+        }
+        emit(.runFinished(.paused, note: "达到单次任务最大步数(\(maxSteps)),已暂停。发送新消息可继续。"))
+    }
+
+    private enum RoundOutcome {
+        case finished
+        case toolCalls([ToolCallPayload])
+    }
+
+    private func streamOneRound() async throws -> RoundOutcome {
+        var text = ""
+        var toolCalls: [ToolCallPayload] = []
+
+        for try await event in provider.stream(
+            messages: Self.pruneForRequest(Self.repairingDanglingToolCalls(transcript)),
+            tools: ToolRouter.toolSchemas
+        ) {
+            try Task.checkCancellation()
+            switch event {
+            case .delta(let chunk):
+                text += chunk
+                emit(.assistantDelta(chunk))
+            case .toolCalls(let calls):
+                toolCalls = calls
+            case .usage(let prompt, let completion):
+                emit(.usage(prompt: prompt, completion: completion))
+            case .finished:
+                break
+            }
+        }
+
+        let assistantMessage = ProviderMessage.assistant(
+            text.isEmpty ? nil : text,
+            toolCalls: toolCalls.isEmpty ? nil : toolCalls
+        )
+        transcript.append(assistantMessage)
+        emit(.assistantMessage(assistantMessage))
+        emit(.transcriptUpdated(transcript))
+
+        return toolCalls.isEmpty ? .finished : .toolCalls(toolCalls)
+    }
+
+    private func handleToolCalls(_ calls: [ToolCallPayload]) async throws {
+        // 无论正常结束、用户取消还是页面退出，都保证这一轮的每个 tool_call_id
+        // 有对应结果，避免下次请求因转录结构不完整而被接口拒绝。
+        defer { appendMissingToolResults(for: calls) }
+        for call in calls {
+            try Task.checkCancellation()
+            let name = call.function.name
+            let argsJSON = call.function.arguments
+            let args = (try? JSONSerialization.jsonObject(
+                with: Data(argsJSON.utf8)
+            ) as? [String: Any]) ?? [:]
+
+            let preview = Self.preview(toolName: name, args: args)
+            let decision = policy.evaluate(
+                toolName: name, arguments: args, workspaceRoot: workspaceRoot
+            )
+
+            var approved = true
+            switch decision {
+            case .allow:
+                break
+            case .block(let reason):
+                approved = false
+                appendToolResult(call: call, output: "已被安全策略阻止:\(reason)", denied: true)
+                continue
+            case .ask(let risk, let reason):
+                let request = ApprovalRequest(
+                    id: call.id, toolName: name, preview: preview,
+                    cwd: workspaceRoot, risk: risk, reason: reason
+                )
+                emit(.approvalRequired(request))
+                approved = await withCheckedContinuation { continuation in
+                    approvalContinuations[call.id] = continuation
+                }
+            }
+
+            guard approved else {
+                appendToolResult(call: call, output: "用户拒绝了此操作。请调整方案或询问用户意见。", denied: true)
+                continue
+            }
+
+            emit(.toolStarted(id: call.id, name: name, preview: preview))
+            do {
+                var output = try await router.execute(name: name, argumentsJSON: argsJSON)
+                if output.count > 8_000 {
+                    output = String(output.prefix(8_000)) + "\n…[结果已截断]"
+                }
+                appendToolResult(call: call, output: output, denied: false)
+            } catch {
+                appendToolResult(call: call, output: "工具执行失败:\(error.localizedDescription)", denied: false)
+            }
+        }
+    }
+
+    private func appendMissingToolResults(for calls: [ToolCallPayload]) {
+        let answered = Set(transcript.compactMap { $0.role == "tool" ? $0.toolCallID : nil })
+        for call in calls where !answered.contains(call.id) {
+            appendToolResult(
+                call: call,
+                output: "该工具调用因任务中断而取消，未执行完成。",
+                denied: true
+            )
+        }
+    }
+
+    private func appendToolResult(call: ToolCallPayload, output: String, denied: Bool) {
+        transcript.append(.toolResult(callID: call.id, name: call.function.name, output: output))
+        emit(.toolFinished(id: call.id, name: call.function.name, output: output, denied: denied))
+        emit(.transcriptUpdated(transcript))
+    }
+
+    private static func preview(toolName: String, args: [String: Any]) -> String {
+        switch toolName {
+        case "run_command":
+            return args["command"] as? String ?? "?"
+        case "apply_patch":
+            let path = args["path"] as? String ?? "?"
+            let count = (args["edits"] as? [[String: Any]])?.count ?? 0
+            return "修改 \(path)(\(count) 处变更)"
+        case "read_file":
+            return "读取 \(args["path"] as? String ?? "?")"
+        case "search_files":
+            return "搜索「\(args["query"] as? String ?? "?")」"
+        case "list_directory":
+            return "浏览 \(args["path"] as? String ?? "工作区根目录")"
+        case "git_status":
+            return "git status"
+        case "git_diff":
+            return "git diff"
+        case "start_background_job":
+            return "后台运行:\(args["command"] as? String ?? "?")"
+        case "read_job_log":
+            return "查询 Job \(args["job_id"] as? String ?? "?")"
+        case "kill_job":
+            return "终止 Job \(args["job_id"] as? String ?? "?")"
+        case "list_skills":
+            return "列出可用 Skills"
+        case "load_skill":
+            let key = args["key"] as? String
+                ?? args["path"] as? String
+                ?? args["name"] as? String
+                ?? "?"
+            return "加载 Skill \(key)"
+        default:
+            return toolName
+        }
+    }
+}
