@@ -44,7 +44,41 @@ final class AppDatabase: ObservableObject {
                 + "。成功生成的备份保存在 App 文档目录中，以 .corrupt- 命名。"
         }
 
+        seedBuiltinSkillsIfNeeded()
         reconcileInterruptedTasks()
+    }
+
+    // MARK: - 内置 Skill 播种
+
+    /// 已播种过的内置 skill id。
+    ///
+    /// 用「播种记录」而不是「库里有没有」来判断:用户删掉内置 skill 是一个明确的决定,
+    /// 下次启动不能又给他装回来。
+    private static let seededBuiltinKey = "sshfox.seededBuiltinSkills"
+
+    /// 首次启动时把内置 skill 装进本机库。
+    ///
+    /// 只装一次,之后完全交给用户:改了不会被覆盖,删了不会被复活。
+    /// 代价是 App 升级后内置 skill 的正文更新不会自动生效——这是刻意的取舍,
+    /// 用户编辑过的内容比我们的新版本更重要。真要推更新时再引入版本号。
+    private func seedBuiltinSkillsIfNeeded() {
+        let defaults = UserDefaults.standard
+        var seeded = Set(defaults.stringArray(forKey: Self.seededBuiltinKey) ?? [])
+        var changed = false
+
+        for skill in BuiltinSkills.loadAll() {
+            let key = skill.id.uuidString
+            guard !seeded.contains(key) else { continue }
+            seeded.insert(key)
+            changed = true
+            // 极端情况:用户自己造了一个同 id 的 skill。以用户的为准。
+            guard !localSkills.contains(where: { $0.id == skill.id }) else { continue }
+            localSkills.append(skill)
+        }
+
+        guard changed else { return }
+        defaults.set(Array(seeded), forKey: Self.seededBuiltinKey)
+        JSONStore.save(localSkills, to: "skills.json")
     }
 
     /// 解码失败时不会返回空数组冒充"没有数据",而是记入警告,让上层知道这次加载不可信。
