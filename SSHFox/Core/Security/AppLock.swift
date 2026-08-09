@@ -26,11 +26,18 @@ final class AppLock: ObservableObject {
         if requireUnlock { isLocked = true }
     }
 
+    /// `.inactive` 只遮挡,`.background` 才上锁。
+    ///
+    /// `.inactive` 是个很吵的状态:下拉控制中心、来一个系统弹窗、甚至 Face ID
+    /// 自己的验证面板都会触发它。在那里上锁会让用户被反复要求验证。
+    /// 而 App 切换器快照是在 `.inactive` 拍的,所以遮挡必须留在这一档。
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .active:
             isShielded = false
-        case .inactive, .background:
+        case .inactive:
+            isShielded = true
+        case .background:
             isShielded = true
             if requireUnlock { isLocked = true }
         @unknown default:

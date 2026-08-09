@@ -389,12 +389,24 @@ private struct InteractiveTerminalView: UIViewRepresentable {
 
         func scrolled(source: TerminalView, position: Double) {}
 
+        /// 终端里的链接由远端输出决定,只放行 http/https。
+        /// 自定义 scheme 可以直接拉起本机其它 App(甚至带上参数),
+        /// 不该由一台远程主机的输出来决定。
         func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            guard let url = URL(string: link) else { return }
+            guard let url = URL(string: link),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https"
+            else { return }
             Task { @MainActor in UIApplication.shared.open(url) }
         }
 
+        /// OSC 52:远端主机写本机剪贴板。
+        ///
+        /// 这是**远端单方面发起**的——一段 `printf '\e]52;c;...'` 就能悄悄覆盖
+        /// 用户的 iOS 剪贴板,不需要用户做任何操作。威胁模型是「连到了一台被入侵的
+        /// 服务器」,对 SSH 客户端来说并不牵强,所以默认关闭,由用户在设置里显式打开。
         func clipboardCopy(source: TerminalView, content: Data) {
+            guard TerminalPreferences.allowRemoteClipboardWrite else { return }
             guard let text = String(data: content, encoding: .utf8) else { return }
             Task { @MainActor in UIPasteboard.general.string = text }
         }

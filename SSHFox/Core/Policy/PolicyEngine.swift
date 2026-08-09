@@ -29,6 +29,21 @@ struct PolicyEngine {
         let reason: String
     }
 
+    /// 预编译好的规则。
+    ///
+    /// 原来每次判定都现场编译 22 个 NSRegularExpression,并且用 `try?` 静默跳过
+    /// 编译失败的规则——写错一条正则会**无声地少一条防线**。这里启动时编译一次,
+    /// 编译不过的直接在 DEBUG 断言出来。
+    static let compiledRules: [(regex: NSRegularExpression, reason: String)] = {
+        highRiskRules.compactMap { rule in
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern) else {
+                assertionFailure("高风险规则正则无法编译,该规则不会生效:\(rule.pattern)")
+                return nil
+            }
+            return (regex, rule.reason)
+        }
+    }()
+
     static let highRiskRules: [RiskRule] = [
         .init(pattern: #"\brm\b[^|;&]*\s-[a-z]*r[a-z]*f|\brm\b[^|;&]*\s-[a-z]*f[a-z]*r"#,
               reason: "递归强制删除(rm -rf)"),
@@ -107,12 +122,9 @@ struct PolicyEngine {
     static func highRiskReason(for rawCommand: String) -> String? {
         let command = normalize(rawCommand)
         guard !command.isEmpty else { return nil }
-        for rule in highRiskRules {
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern) else { continue }
-            let range = NSRange(command.startIndex..., in: command)
-            if regex.firstMatch(in: command, range: range) != nil {
-                return rule.reason
-            }
+        let range = NSRange(command.startIndex..., in: command)
+        for rule in compiledRules where rule.regex.firstMatch(in: command, range: range) != nil {
+            return rule.reason
         }
         return nil
     }

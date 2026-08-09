@@ -42,9 +42,11 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 1. **Citadel / NIOSSH 只允许在 `Core/SSH/CitadelSSHService.swift` 里 import。** 其余代码一律依赖 `SSHService` 协议。这是为了让版本升级时只需要修一个文件。
 
-2. **持久化模型只能加 Optional 或带默认值的字段。** 数据存在 JSON 文件里（`Core/Persistence/JSONStore.swift`）。加非可选字段会让老用户的文件解码失败。`JSONStore.loadResult` 在解码失败时把原文件隔离成 `.corrupt-<时间戳>.json` 并通过 `AppDatabase.storageWarning` 提示用户——**绝不能改回静默返回 nil**，那会导致下一次保存把用户数据整体覆盖。
+2. **持久化模型只能加 Optional 或带默认值的字段。** 数据存在 JSON 文件里（`Core/Persistence/JSONStore.swift`，位置是 **Application Support**／`sshfox-db`，并标记 `isExcludedFromBackup`——转录里有用户源码，放 Documents 会进 iCloud 备份，与设置页「任务记录只保存在本机」矛盾；老版本在 Documents 的数据由 `migrateIfPossible` 搬运，搬不动就继续用老位置，宁可不搬也不能丢）。加非可选字段会让老用户的文件解码失败。`JSONStore.loadResult` 在解码失败时把原文件隔离成 `.corrupt-<时间戳>.json` 并通过 `AppDatabase.storageWarning` 提示用户——**绝不能改回静默返回 nil**，那会导致下一次保存把用户数据整体覆盖。
 
 3. **文件类工具的路径必须走 `PathGuard.resolveCanonical`**（含远端 `realpath`，防符号链接逃逸），不能只用词法的 `resolve`。`search_files` 必须同时带 `PathGuard.grepExcludeArguments` 排除敏感文件，并对结果跑 `filterGrepOutput`（只读工具自动放行，不能把 `.env` 扫进模型上下文）。
+
+   创建**尚不存在**的文件走 `resolveCanonicalForNewFile`：`realpath` 对不存在的路径必然失败，所以它改为校验**父目录**的真实路径在工作区内、再把文件名拼回去。父目录必须已存在是刻意的——让边界校验只依赖一个能被 `realpath` 证实的真实目录，而不是去推断一串还不存在的路径段。不要为了"方便"改成自动 `mkdir -p` 一路创建。
 
 4. **审批是唯一真实的安全边界。** `run_command` 一旦被用户批准，在远端就是普通 shell 命令，PathGuard 的工作区沙盒管不了它（命令里可以 `cd /`）。`PolicyEngine` 的高危识别只是提示，**UI 文案不能暗示"没标红就是安全"**。
 
@@ -54,9 +56,15 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 6. **exec 与 PTY 是两条独立 SSH 连接**（`CitadelSSHService` 内部）。命令超时必须 `close()` 连接才能解除 NIO 阻塞，共用一条会掐断用户正开着的终端。不要合并。
 
+6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。工具调用与 `ServerMonitorView` 的 2 秒轮询共用 exec 连接，冷启动即触发。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。
+
 7. **裁剪上下文时不能删除 tool 消息**，只能截断正文。OpenAI 兼容接口要求每个 `assistant.tool_calls` 都有配对的 tool 结果，少一条整轮请求会被拒绝。见 `AgentRuntime.pruneForRequest`。
 
-8. **远端写文件用分块 base64 + `cat >` 覆盖**（`Core/Tools/PatchTool.swift`）。不要退回"整个文件 base64 塞进一条命令"（逼近 ARG_MAX），也不要用 `mv`（会丢掉目标文件原有的权限和属主）。
+8. **远端读写文件统一走 `Core/Tools/RemoteFile.swift`。** 写入是分块 base64 + `cat >` 覆盖：不要退回"整个文件 base64 塞进一条命令"（逼近 ARG_MAX），也不要用 `mv`（会丢掉目标文件原有的权限和属主）。
+
+   `RemoteFile` 的每个命令构造器都刻意把多步合成一条，**不要为了可读性拆回多次往返**：蜂窝网下一趟就是几百毫秒，而这些都在用户等待路径上。尤其 `commitCommand` 的「解码 + 字节校验 + 覆盖 + 清理」必须在同一条命令里——拆开的话连接抖动会让「校验通过」与「实际写入」错开。同理 `PathGuard.canonicalizeCommand` 一次解析根与目标。当前往返：`read_file` 2 次、`apply_patch` 6 次。
+
+8b. **`apply_patch` 的备份写在工作区 `.sshfox/backups`，不是 `/tmp`。** `/tmp` 在多用户服务器上共享，默认 umask 下备份对其他用户可读，固定名字还可能被抢先创建成符号链接。目录用 `mkdir -m 700`，里面放一个内容为 `*` 的 `.gitignore` 让它对 git 隐身，并滚动保留最近 50 份。`.sshfox` 也在 `grepExcludeDirectories` 里，否则 `search_files` 会命中备份里的旧副本。
 
 9. **`TerminalAccessoryBar` 必须用 `autoresizingMask = .flexibleHeight`**，不能关掉 autoresizing 改用约束，否则键盘上方会塌成 0 高。
 
@@ -85,12 +93,15 @@ SSHFox/
     ModelProvider/ OpenAI-compatible 流式 Provider + OpenAIStreamDecoder（纯逻辑，可测）
     Agent/        AgentRuntime 多轮工具循环 + SystemPrompt
     Policy/       PolicyEngine 权限判定
-    Tools/        ToolRouter + PathGuard + File/Exec/Patch/Job 各工具
+    Tools/        ToolRouter + PathGuard + RemoteFile（远端读写共用层）
+                  + File/Exec/Patch/CreateFile/Job 各工具
   Features/       Hosts / Workspaces / Tasks / Terminal / DiffViewer / Settings / Onboarding
 tests/SSHFoxTests/  纯逻辑单元测试
 ```
 
-工具集：`read_file` `list_directory` `search_files` `run_command` `apply_patch` `git_status` `git_diff` `start_background_job` `read_job_log` `kill_job` `list_skills` `load_skill`。只读工具自动放行，写入与命令执行需用户批准。
+工具集：`read_file` `list_directory` `search_files` `run_command` `apply_patch` `create_file` `git_status` `git_diff` `start_background_job` `read_job_log` `kill_job` `list_skills` `load_skill`。只读工具自动放行，写入与命令执行需用户批准。
+
+`apply_patch` 只改已有文件，`create_file` 只建新文件（不覆盖，父目录须已存在）——分成两个工具是因为它们的路径校验方式不同（见硬约束 3），不要合并。
 
 ### Skills（混合模式）
 
@@ -107,8 +118,9 @@ tests/SSHFoxTests/  纯逻辑单元测试
 **P0 — 先做**
 
 1. 保持模拟器构建与单元测试通过；依赖升级后优先核对上表 API。
-2. 真机端到端验证四件事：连接 Mac mini 跑 `git status` → DeepSeek 流式 tool call → Agent 读文件回传 → `apply_patch` + Diff。
-3. TOFU 实测：已有主机先「重置指纹」再连一次，确认多把公钥都被记录；改错主机地址确认拒绝连接的文案正确。
+2. 真机端到端验证五件事：连接 Mac mini 跑 `git status` → DeepSeek 流式 tool call → Agent 读文件回传 → `apply_patch` + Diff → `create_file` 建一个新文件。
+3. TOFU 实测：已有主机先「重置指纹」再连一次，确认多把公钥都被记录；改错主机地址确认拒绝连接的文案正确。新建主机时先点「测试连接」再保存，确认指纹这时就已记录（`draftID` 保证测试与保存是同一个 host id）。
+3b. 顺带验证本轮改动在真机上的表现：`.sshfox/backups` 生成且 `git status` 干净；一边开监控页一边跑任务，确认只建一条 exec 连接（服务器 `ss -tnp | grep ssh` 或 `who` 看会话数）。
 
 **P1 — 已知欠账**
 
@@ -127,7 +139,7 @@ tests/SSHFoxTests/  纯逻辑单元测试
 
 ## 给 agent 的工作方式建议
 
-- 改动前先看本文件的「硬约束」，那 10 条每一条背后都有一个已经踩过的坑。
+- 改动前先看本文件的「硬约束」，每一条背后都有一个已经踩过的坑。
 - 纯逻辑改动请同步补 `tests/SSHFoxTests/` 用例；`PathGuard` 是安全边界，改它必须加测试。
 - 新增 Swift 文件后提醒用户跑 `xcodegen generate`。
 - 不确定 Citadel / SwiftTerm 的 API 时，直接读 `Vendor/SwiftTerm/Sources/` 和 SPM 检出的 Citadel 源码确认签名，不要猜。

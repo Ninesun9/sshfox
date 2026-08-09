@@ -40,16 +40,20 @@ final class AppState: ObservableObject {
     }
 
     /// 写入凭据后必须丢弃该主机的内存会话,否则会继续使用旧 secret。
-    func setHostSecret(_ secret: String, for host: SSHHost) {
-        keychain.save(key: SecretKey.host(host.id), value: secret)
+    /// 返回是否写入成功——失败时调用方要如实告诉用户,不能让人以为已经存好。
+    @discardableResult
+    func setHostSecret(_ secret: String, for host: SSHHost) -> Bool {
+        let saved = keychain.save(key: SecretKey.host(host.id), value: secret)
         Task { await sshSessions.dropSession(hostID: host.id) }
+        return saved
     }
 
     func modelAPIKey(for config: ModelConfiguration) -> String? {
         keychain.read(key: SecretKey.model(config.id))
     }
 
-    func setModelAPIKey(_ key: String, for config: ModelConfiguration) {
+    @discardableResult
+    func setModelAPIKey(_ key: String, for config: ModelConfiguration) -> Bool {
         keychain.save(key: SecretKey.model(config.id), value: key)
     }
 
