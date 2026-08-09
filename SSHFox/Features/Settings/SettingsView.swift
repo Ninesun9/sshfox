@@ -126,6 +126,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .keyboardDismissBar()
             .navigationTitle("设置")
             .sheet(isPresented: $showingAddModel) {
                 NavigationStack { ModelConfigEditView(config: nil) }
@@ -205,6 +206,7 @@ struct ModelConfigEditView: View {
                 }
             }
         }
+        .keyboardDismissBar()
         .navigationTitle(existing == nil ? "添加模型" : "编辑模型")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {

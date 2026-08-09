@@ -47,6 +47,7 @@ struct SkillImportView: View {
                 previewSections
             }
         }
+        .keyboardDismissBar()
         .navigationTitle("从链接导入")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {

@@ -118,6 +118,7 @@ private struct NewTaskSheet: View {
                     Text("AI 在手机端运行，通过 SSH 读取和操作所选工作区；远端无需安装或扫描任何 AI CLI。")
                 }
             }
+            .keyboardDismissBar()
             .navigationTitle("新任务")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
