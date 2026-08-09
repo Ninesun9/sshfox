@@ -24,11 +24,17 @@ enum BuiltinSkills {
         var id: UUID? { UUID(uuidString: idString) }
     }
 
+    /// 内置 skill 默认**不**自动启用。
+    ///
+    /// 默认启用意味着正文进每一次请求的 system prompt。像跑分这种"偶尔用一次"的
+    /// 技能常驻上下文,纯属浪费——而且这套东西本来就有按需加载的路径:
+    /// 模型能从 `list_skills` 看到 description,判断相关时再 `load_skill` 拉全文。
+    /// 只有那种"每个任务都该遵守"的工作规范才值得 `enabledByDefault = true`。
     static let all: [Definition] = [
         .init(
             idString: "7A1C9E42-5D38-4B6A-9F21-8C0E4D7B3A15",
             resourceName: "yabs.skill",
-            enabledByDefault: true
+            enabledByDefault: false
         ),
     ]
 
