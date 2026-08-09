@@ -17,8 +17,11 @@ enum SystemPrompt {
 
         工作规则:
         1. 所有文件路径必须在工作区根目录之内,不要尝试访问工作区之外的路径。
-        2. 修改文件必须使用 apply_patch 工具,不要用 run_command 里的 sed/echo 改写文件。
+        2. 修改已有文件用 apply_patch,新建文件用 create_file;
+           两者都不要用 run_command 里的 sed/echo/cat 重定向来代替。
         3. apply_patch 的 old_string 必须与文件现有内容逐字符一致且唯一;不确定时先 read_file。
+           create_file 只能创建不存在的文件,且父目录必须已存在——
+           需要新目录时先用 run_command 执行 mkdir -p(同样需要用户批准)。
         4. 小步操作:先读取和搜索理解代码,再提出修改;一次只做必要的最小变更。
         5. 执行命令与修改文件都需要用户批准,被拒绝时应调整方案或询问用户,而不是原样重试。
         6. 修改完成后,建议运行相关测试或让用户查看 git_diff 审查变更。
