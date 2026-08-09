@@ -1,0 +1,71 @@
+import Foundation
+import Combine
+
+/// 全局依赖容器:数据库、Keychain、SSH 会话管理。
+@MainActor
+final class AppState: ObservableObject {
+    let database: AppDatabase
+    let keychain: KeychainStore
+    let sshSessions: SSHSessionManager
+
+    init() {
+        let keychain = KeychainStore(service: "dev.ninesun.sshfox")
+        self.keychain = keychain
+        // 数据库持有 Keychain,删除主机/模型配置时才能连带清掉凭据。
+        let database = AppDatabase(keychain: keychain)
+        self.database = database
+        let sessions = SSHSessionManager()
+        self.sshSessions = sessions
+
+        // TOFU:SSH 层捕获到主机公钥后写回数据库(供 UI 展示与后续强校验)。
+        // 捕获失败也必须上抛到 UI,否则会永久停留在 acceptAnything。
+        Task {
+            await sessions.setHostKeyHandler { hostID, keys in
+                Task { @MainActor in
+                    database.recordHostKeys(hostID: hostID, keys: keys)
+                }
+            }
+            await sessions.setHostKeyFailureHandler { hostID, message in
+                Task { @MainActor in
+                    database.noteHostKeyCaptureFailure(hostID: hostID, message: message)
+                }
+            }
+        }
+    }
+
+    // MARK: - Secrets 便捷方法
+
+    func hostSecret(for host: SSHHost) -> String? {
+        keychain.read(key: SecretKey.host(host.id))
+    }
+
+    /// 写入凭据后必须丢弃该主机的内存会话,否则会继续使用旧 secret。
+    func setHostSecret(_ secret: String, for host: SSHHost) {
+        keychain.save(key: SecretKey.host(host.id), value: secret)
+        Task { await sshSessions.dropSession(hostID: host.id) }
+    }
+
+    func modelAPIKey(for config: ModelConfiguration) -> String? {
+        keychain.read(key: SecretKey.model(config.id))
+    }
+
+    func setModelAPIKey(_ key: String, for config: ModelConfiguration) {
+        keychain.save(key: SecretKey.model(config.id), value: key)
+    }
+
+    func deleteSecrets(for host: SSHHost) {
+        keychain.delete(key: SecretKey.host(host.id))
+        Task { await sshSessions.dropSession(hostID: host.id) }
+    }
+
+    /// 重置指纹后丢弃会话,下次连接重新走 TOFU。
+    func resetHostKey(hostID: UUID) {
+        database.resetHostKey(hostID: hostID)
+        Task { await sshSessions.dropSession(hostID: hostID) }
+    }
+
+    /// 主机配置或凭据变更后统一使会话失效。
+    func invalidateSSHSession(hostID: UUID) {
+        Task { await sshSessions.dropSession(hostID: hostID) }
+    }
+}

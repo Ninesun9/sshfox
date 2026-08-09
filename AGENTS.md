@@ -1,0 +1,133 @@
+# AGENTS.md — SSHFox
+
+给 AI 编程助手的上下文。产品与架构背景见 `docs/`，历史批次记录见 `README_DEV.md`，本文件只讲**当前状态、硬约束、下一步**。
+
+SSHFox 是纯 iPhone、本地优先、BYOK 的远程 AI 开发工作台：通过标准 SSH 连到用户自己的主机，用自然语言完成读代码、改文件、跑命令、审查 diff。SwiftUI + Swift Concurrency，SSH 用 Citadel，终端用 vendored SwiftTerm，模型走 OpenAI-compatible 流式接口。iOS 17+，Swift 5.9。
+
+---
+
+## 构建与测试
+
+工程文件由 XcodeGen 生成，**不要手改 `SSHFox.xcodeproj`**，改 `project.yml`。增删 Swift 文件后必须重新生成：
+
+```bash
+cd ~/Desktop/vibecoding/sshfox
+xcodegen generate
+xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
+  -destination 'platform=iOS Simulator,name=iPhone 17' build test
+```
+
+只跑纯逻辑测试用 `build test`；测试在 `tests/SSHFoxTests/`（PathGuard / PolicyEngine / SSE 解码 / 退出码解析 / 上下文裁剪），不需要真机、不发网络请求。
+另有 shell 层验证脚本 `tests/shell/run_tests.sh`，在任意 Linux/macOS 上 `sh` 直接跑。
+
+---
+
+## 当前状态（最重要）
+
+**最近一批改动（代码审阅修复 + 终端 UI 改版）已于 2026-07-25 通过 Xcode 构建和模拟器单元测试。** 下表仍保留为依赖升级后的排错入口：
+
+| 位置 | 假设 | 出错时怎么办 |
+|---|---|---|
+| `Core/SSH/CitadelSSHService.swift` | `SSHHostKeyValidator.trustedKeys(Set<NIOSSHPublicKey>)`、`SSHClient.connect(host:port:authenticationMethod:hostKeyValidator:reconnect:)`、`Curve25519.Signing.PrivateKey(sshEd25519:)`、`executeCommand` 返回 `ByteBuffer` | 按 Citadel 当前版本 README 调整**这一个文件**，其余代码只依赖 `SSHService` 协议 |
+| `Core/Agent/AgentRuntime.swift` | actor 内的 `static let` / `static func` 可从外部同步访问 | 严格并发下若报错，把它们移到文件级 `enum` 里 |
+| `Features/Terminal/TerminalAccessoryBar.swift` | `UIButton.Configuration`、`UIInputView.allowsSelfSizing` | 降级成手写 UIButton 样式 |
+| `Features/Terminal/ConsoleView.swift` | `TerminalView.installColors / inputAccessoryView setter / send(_:[UInt8])` | 这三个已核对过 vendored 源码是 public，应该没问题 |
+| `tests/SSHFoxTests/` | `@testable import SSHFox` | 确认 Debug 配置下 `ENABLE_TESTABILITY = YES` |
+
+真机 SSH 链路（连接、TOFU、PTY、后台 Job）**尚未在真实设备上端到端验证过**。
+
+---
+
+## 硬约束（改代码前必读，违反会造成真实损害）
+
+1. **Citadel / NIOSSH 只允许在 `Core/SSH/CitadelSSHService.swift` 里 import。** 其余代码一律依赖 `SSHService` 协议。这是为了让版本升级时只需要修一个文件。
+
+2. **持久化模型只能加 Optional 或带默认值的字段。** 数据存在 JSON 文件里（`Core/Persistence/JSONStore.swift`）。加非可选字段会让老用户的文件解码失败。`JSONStore.loadResult` 在解码失败时把原文件隔离成 `.corrupt-<时间戳>.json` 并通过 `AppDatabase.storageWarning` 提示用户——**绝不能改回静默返回 nil**，那会导致下一次保存把用户数据整体覆盖。
+
+3. **文件类工具的路径必须走 `PathGuard.resolveCanonical`**（含远端 `realpath`，防符号链接逃逸），不能只用词法的 `resolve`。`search_files` 必须同时带 `PathGuard.grepExcludeArguments` 排除敏感文件，并对结果跑 `filterGrepOutput`（只读工具自动放行，不能把 `.env` 扫进模型上下文）。
+
+4. **审批是唯一真实的安全边界。** `run_command` 一旦被用户批准，在远端就是普通 shell 命令，PathGuard 的工作区沙盒管不了它（命令里可以 `cd /`）。`PolicyEngine` 的高危识别只是提示，**UI 文案不能暗示"没标红就是安全"**。
+
+4b. **改密码/私钥/重置 Host Key 后必须 `dropSession`。** 凭据在 Keychain，会话里缓存了旧 secret；`setHostSecret` / `resetHostKey` 已联动丢弃会话，`SSHSessionManager` 也会比较 secret。不要绕开这层直接写 Keychain。
+
+5. **SwiftUI 视图必须用 `@ObservedObject` / `@StateObject` 持有 ViewModel，不能当普通参数传。** 曾经因为把 `TaskChatViewModel` 当函数参数传给子视图，导致新消息、流式正文、**权限审批卡片**全都不刷新——审批卡片不渲染时 `AgentRuntime` 会永远挂在 `CheckedContinuation` 上，表现为任务假死。见 `Features/Tasks/TaskChatView.swift` 顶部注释。
+
+6. **exec 与 PTY 是两条独立 SSH 连接**（`CitadelSSHService` 内部）。命令超时必须 `close()` 连接才能解除 NIO 阻塞，共用一条会掐断用户正开着的终端。不要合并。
+
+7. **裁剪上下文时不能删除 tool 消息**，只能截断正文。OpenAI 兼容接口要求每个 `assistant.tool_calls` 都有配对的 tool 结果，少一条整轮请求会被拒绝。见 `AgentRuntime.pruneForRequest`。
+
+8. **远端写文件用分块 base64 + `cat >` 覆盖**（`Core/Tools/PatchTool.swift`）。不要退回"整个文件 base64 塞进一条命令"（逼近 ARG_MAX），也不要用 `mv`（会丢掉目标文件原有的权限和属主）。
+
+9. **`TerminalAccessoryBar` 必须用 `autoresizingMask = .flexibleHeight`**，不能关掉 autoresizing 改用约束，否则键盘上方会塌成 0 高。
+
+10. 所有面向用户的文案是**中文**，代码注释也是中文。保持一致。
+
+11. **工作区 SKILL.md 是不可信的第三方输入。** 注入 system prompt 和 `load_skill` 结果时都必须经 `SkillCatalog.workspaceBodyFence*` 围栏包裹并保留来源警示文案；工作区 skill 永远不自动启用，需用户显式勾选。不要移除围栏或警示。
+
+12. **`SkillCatalog.discoverWorkspaceSkills` 必须保持单条 SSH 命令**（find -exec 一次带回路径+头部，本地 `parseDiscoveryOutput` 切分）。不要改回"find 之后逐文件 head"——那是最坏 41 次网络往返。工作区 skill 正文在 `TaskChatViewModel.workspaceSkillCache` 按任务缓存，选择变更时失效；不要在每次 send 时无缓存地重新加载。
+
+14. **链接导入的 skill 同属第三方内容。** `SkillImporter` 的候选必须经预览确认页人工过目才入库，`LocalSkill.sourceURL != nil` 的 skill 注入时与工作区 skill 一样加围栏（`SkillCatalog.localSnippet` 置 `isThirdParty`）。不要加"跳过确认直接安装"，也不要让导入的 skill 绕过围栏。
+
+13. **任务执行中变更 skill 选择不打断任务**（`needsRuntimeRebuild` 延迟到 runFinished 后重建 runtime）。system prompt 每次 send 都会刷新，runtime 里固化的只有 list_skills 的展示信息，不值得为它掐掉运行中的任务。
+
+---
+
+## 目录速览
+
+```
+SSHFox/
+  App/            入口、AppState（依赖容器）、TabView
+  Core/
+    Domain/       SSHHost / Workspace / TaskRecord / ProviderMessage
+    Persistence/  JSONStore + AppDatabase（本地优先，无后端）
+    Security/     KeychainStore（凭据）+ AppLock（Face ID / 隐私遮挡）
+    SSH/          SSHService 协议 + Citadel 实现（唯一依赖点）+ HostKeyUtil
+    ModelProvider/ OpenAI-compatible 流式 Provider + OpenAIStreamDecoder（纯逻辑，可测）
+    Agent/        AgentRuntime 多轮工具循环 + SystemPrompt
+    Policy/       PolicyEngine 权限判定
+    Tools/        ToolRouter + PathGuard + File/Exec/Patch/Job 各工具
+  Features/       Hosts / Workspaces / Tasks / Terminal / DiffViewer / Settings / Onboarding
+tests/SSHFoxTests/  纯逻辑单元测试
+```
+
+工具集：`read_file` `list_directory` `search_files` `run_command` `apply_patch` `git_status` `git_diff` `start_background_job` `read_job_log` `kill_job` `list_skills` `load_skill`。只读工具自动放行，写入与命令执行需用户批准。
+
+### Skills（混合模式）
+
+- **本机**：`skills.json`（`AppDatabase.localSkills`），设置页 CRUD；`enabledByDefault` 在任务 `enabledSkillKeys == nil` 时自动启用。
+- **工作区**：扫描 `{workspace}/.agents/skills|/.claude/skills|/.grok/skills|/skills/**/SKILL.md`；任务里勾选或模型 `load_skill`。
+- **任务字段**：`TaskRecord.enabledSkillKeys`：`nil`=本机默认，`[]`=全关，非空=显式键列表（`local:<uuid>` / `ws:<相对路径>`）。
+- **注入**：`SystemPrompt.build(..., skills:)` + `SkillCatalog` 预算截断；改 skill 后 `TaskChatViewModel` 会丢弃 runtime 以便下次带新 context。
+- **安全**：`load_skill` 工作区路径必须落在约定 skills 目录的 `SKILL.md`，不能当任意读文件旁路。
+
+---
+
+## 下一步（按优先级）
+
+**P0 — 先做**
+
+1. 保持模拟器构建与单元测试通过；依赖升级后优先核对上表 API。
+2. 真机端到端验证四件事：连接 Mac mini 跑 `git status` → DeepSeek 流式 tool call → Agent 读文件回传 → `apply_patch` + Diff。
+3. TOFU 实测：已有主机先「重置指纹」再连一次，确认多把公钥都被记录；改错主机地址确认拒绝连接的文案正确。
+
+**P1 — 已知欠账**
+
+4. `AgentRuntime` 提升到 `AppState` 按 taskID 复用，让任务在离开页面后继续执行。当前是绑在 `TaskChatViewModel` 上，退出页面即 `detach()` 并把状态收敛为 paused（冷启动时 `AppDatabase.reconcileInterruptedTasks()` 兜底）。
+5. stdout / stderr 分离。当前在 shell 层用 `2>&1` 合并，架构文档要求分离。
+6. 更强的上下文压缩（例如让模型做阶段性总结），当前只是把较早的工具结果正文截断到 400 字。
+7. 网络切换 / 锁屏后的 SSH 会话失效表现实测，必要时给 `SSHSessionManager` 加失效重建。
+
+**P2**
+
+8. Ollama / 局域网模型、任务导出、Demo Mode、中英双语。
+
+**明确不做**（V1 之前）：自建后端、账户系统、云同步、多人协作、推送通知、自动 Git Push、完整代码编辑器。
+
+---
+
+## 给 agent 的工作方式建议
+
+- 改动前先看本文件的「硬约束」，那 10 条每一条背后都有一个已经踩过的坑。
+- 纯逻辑改动请同步补 `tests/SSHFoxTests/` 用例；`PathGuard` 是安全边界，改它必须加测试。
+- 新增 Swift 文件后提醒用户跑 `xcodegen generate`。
+- 不确定 Citadel / SwiftTerm 的 API 时，直接读 `Vendor/SwiftTerm/Sources/` 和 SPM 检出的 Citadel 源码确认签名，不要猜。
