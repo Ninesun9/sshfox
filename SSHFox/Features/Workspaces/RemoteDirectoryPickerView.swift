@@ -26,6 +26,13 @@ struct RemoteDirectoryPickerView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
+                if currentPath == "/" {
+                    // 整个根目录当工作区,等于沙盒形同虚设,而且 PathGuard 也无法
+                    // 在这上面建立有意义的边界。这里直接挡住,比事后报错友好。
+                    Label("不能把整个根目录作为工作区,请进入具体的项目目录。", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             } header: {
                 Text("当前目录")
             }
@@ -60,10 +67,14 @@ struct RemoteDirectoryPickerView: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("选用此目录") { Task { await confirm() } }
-                    .disabled(currentPath.isEmpty || loading)
+                    .disabled(!canConfirm)
             }
         }
         .task { await start() }
+    }
+
+    private var canConfirm: Bool {
+        !currentPath.isEmpty && !loading && currentPath != "/"
     }
 
     private func parentPath(of path: String) -> String {

@@ -12,8 +12,16 @@ struct HostEditView: View {
     @State private var authMethod: AuthMethodKind
     @State private var secret: String = ""
     @State private var testState: TestState = .idle
+    @State private var saveError: String?
 
     private let existingHost: SSHHost?
+    /// 新建主机时先固定一个 id。
+    ///
+    /// 原先 `buildHost()` 每次调用都 `SSHHost(...)` 生成新 UUID,于是「测试连接」
+    /// 用的 id 和「保存」用的 id 不是同一个——TOFU 采集到的公钥写进了一个
+    /// 数据库里并不存在的 id,直接被丢掉,新主机的测试连接永远显示
+    /// 「连接成功,但主机指纹未记录」。
+    private let draftID = UUID()
 
     enum TestState: Equatable {
         case idle, testing
@@ -125,6 +133,14 @@ struct HostEditView: View {
             } footer: {
                 Text("凭据只保存在本机 Keychain,不经过任何第三方服务器。")
             }
+
+            if let saveError {
+                Section {
+                    Label(saveError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
         }
         .navigationTitle(existingHost == nil ? "添加主机" : "编辑主机")
         .toolbar {
@@ -148,7 +164,8 @@ struct HostEditView: View {
         if let existing = existingHost {
             host = db.host(id: existing.id) ?? existing
         } else {
-            host = SSHHost(name: "", hostname: "", username: "")
+            // 已经测试过连接的话,数据库里可能已有这个 draftID 的记录(含采集到的公钥)。
+            host = db.host(id: draftID) ?? SSHHost(id: draftID, name: "", hostname: "", username: "")
         }
         host.name = name
         host.hostname = hostname
@@ -159,6 +176,7 @@ struct HostEditView: View {
     }
 
     private func save() {
+        saveError = nil
         let host = buildHost()
         // 只比较影响连接的字段(不含指纹/时间戳),避免「仅更新展示信息」也误杀会话。
         let connectionChanged = existingHost.map {
@@ -170,7 +188,13 @@ struct HostEditView: View {
         db.upsertHost(host)
         if !secret.isEmpty {
             // setHostSecret 内部会 dropSession。
-            appState.setHostSecret(secret, for: host)
+            guard appState.setHostSecret(secret, for: host) else {
+                // 主机记录已经写进去了,但凭据没进 Keychain。此时直接 dismiss
+                // 会让用户以为一切正常,下次连接才发现「缺少凭据」。
+                saveError = "凭据没能写入 Keychain,主机信息已保存但密码/私钥没有。"
+                    + "请重试;若持续失败,检查设备存储空间或重启 App。"
+                return
+            }
         } else if connectionChanged {
             // 地址/用户名/认证方式变更后旧连接不可再用。
             appState.invalidateSSHSession(hostID: host.id)

@@ -1,6 +1,19 @@
 import UIKit
 import SwiftTerm
 
+/// 终端的行为开关(与外观分开,便于设置页与 Coordinator 共用同一个键)。
+enum TerminalPreferences {
+    static let allowRemoteClipboardKey = "sshfox.allowRemoteClipboardWrite"
+
+    /// 是否允许远端主机通过 OSC 52 写本机剪贴板。
+    ///
+    /// 默认关闭:这个动作由远端单方面发起,用户无感知。开启后 tmux / vim 里
+    /// 的「复制到系统剪贴板」才会生效,代价是信任这台服务器不会滥用它。
+    static var allowRemoteClipboardWrite: Bool {
+        UserDefaults.standard.bool(forKey: allowRemoteClipboardKey)
+    }
+}
+
 /// 终端外观主题(现代深色)。
 ///
 /// 默认的 xterm 16 色在手机小屏上过于刺眼(纯红纯绿),长时间读 diff / 日志很累。

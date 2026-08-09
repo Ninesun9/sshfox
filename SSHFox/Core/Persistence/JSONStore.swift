@@ -32,12 +32,76 @@ enum JSONStore {
         }
     }
 
+    /// 数据目录。
+    ///
+    /// 放在 Application Support 而不是 Documents:Documents 默认参与 iCloud 备份,
+    /// 而任务转录里有用户的源码内容、grep 结果、命令输出和远端路径——
+    /// 设置页写的是「任务记录只保存在本机」,同步进 iCloud 备份与这句话矛盾。
+    /// 所以换到 Application Support 并显式标记不参与备份。
+    ///
+    /// 老版本的数据在 Documents/sshfox-db,首次访问时整体迁移过来;
+    /// 迁移失败则继续用老位置,宁可不搬也不能丢。
     static var baseDirectory: URL = {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("sshfox-db", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        let fm = FileManager.default
+        let legacy = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("sshfox-db", isDirectory: true)
+
+        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        else {
+            return prepared(legacy)
+        }
+        let target = support.appendingPathComponent("sshfox-db", isDirectory: true)
+
+        if migrateIfPossible(from: legacy, to: target) {
+            return prepared(target)
+        }
+        return prepared(legacy)
     }()
+
+    /// 确保目录存在并标记为不参与 iCloud / iTunes 备份。
+    private static func prepared(_ dir: URL) -> URL {
+        var dir = dir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
+        return dir
+    }
+
+    /// 把旧目录搬到新位置。返回是否可以使用新位置。
+    ///
+    /// 三种情况都要能安全落地:没有旧数据(直接用新位置)、只有旧数据(整体搬)、
+    /// 两边都有(逐个补齐新位置缺失的文件,已存在的不覆盖——新位置的更新)。
+    private static func migrateIfPossible(from legacy: URL, to target: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: legacy.path) else { return true }
+
+        if !fm.fileExists(atPath: target.path) {
+            do {
+                try fm.createDirectory(
+                    at: target.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try fm.moveItem(at: legacy, to: target)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        guard let entries = try? fm.contentsOfDirectory(atPath: legacy.path) else { return false }
+        var allMoved = true
+        for name in entries {
+            let destination = target.appendingPathComponent(name)
+            guard !fm.fileExists(atPath: destination.path) else { continue }
+            do {
+                try fm.moveItem(at: legacy.appendingPathComponent(name), to: destination)
+            } catch {
+                allMoved = false
+            }
+        }
+        // 有文件没搬成功就继续留在旧位置,避免出现「一半数据在这、一半在那」。
+        return allMoved
+    }
 
     /// 记录当前 schema 版本。未来的不兼容迁移在这里分支处理。
     static func migrateIfNeeded() {
@@ -99,6 +163,9 @@ enum JSONStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(value) else { return }
+        // 文件保护沿用系统默认的 UntilFirstUserAuthentication,刻意不升到 complete:
+        // complete 在锁屏后连写入都会失败,而任务转录恰恰可能在用户锁屏时被保存,
+        // 静默写失败就是丢对话。这与 Keychain 用 AfterFirstUnlock 是同一个取舍。
         try? data.write(to: url, options: .atomic)
     }
 

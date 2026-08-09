@@ -8,6 +8,8 @@ struct SettingsView: View {
     @State private var showingAddModel = false
     @AppStorage("sshfox.priceInPerM") private var priceInPerM: Double = 0
     @AppStorage("sshfox.priceOutPerM") private var priceOutPerM: Double = 0
+    @AppStorage(TerminalPreferences.allowRemoteClipboardKey)
+    private var allowRemoteClipboard: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -89,10 +91,13 @@ struct SettingsView: View {
                     )) {
                         Label("解锁需要 Face ID", systemImage: "faceid")
                     }
+                    Toggle(isOn: $allowRemoteClipboard) {
+                        Label("允许终端写入剪贴板", systemImage: "doc.on.clipboard")
+                    }
                 } header: {
                     Text("安全")
                 } footer: {
-                    Text("开启后,启动 App 和回到前台都需要 Face ID(或设备密码)。离开前台时,App 切换器中的内容会自动遮挡。")
+                    Text("开启 Face ID 后,启动 App 和回到前台都需要 Face ID(或设备密码)。离开前台时,App 切换器中的内容会自动遮挡。\n\n剪贴板开关对应终端的 OSC 52:tmux、vim 里的「复制到系统剪贴板」需要它。这个动作由远程主机单方面发起、你不会收到提示,所以默认关闭——只在你信任该服务器时打开。")
                 }
 
                 Section {
@@ -145,6 +150,7 @@ struct ModelConfigEditView: View {
     @State private var apiKey: String = ""
     @State private var isDefault: Bool
     @State private var testState: String?
+    @State private var saveError: String?
 
     private let existing: ModelConfiguration?
 
@@ -190,6 +196,14 @@ struct ModelConfigEditView: View {
             if let testState {
                 Section { Text(testState).font(.caption) }
             }
+
+            if let saveError {
+                Section {
+                    Label(saveError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
         }
         .navigationTitle(existing == nil ? "添加模型" : "编辑模型")
         .toolbar {
@@ -205,6 +219,7 @@ struct ModelConfigEditView: View {
     }
 
     private func save() {
+        saveError = nil
         var config = existing ?? ModelConfiguration(name: "", baseURL: "", modelID: "")
         config.name = name
         config.baseURL = baseURL
@@ -212,7 +227,10 @@ struct ModelConfigEditView: View {
         config.isDefault = isDefault
         db.upsertModelConfig(config)
         if !apiKey.isEmpty {
-            appState.setModelAPIKey(apiKey, for: config)
+            guard appState.setModelAPIKey(apiKey, for: config) else {
+                saveError = "API Key 没能写入 Keychain,模型配置已保存但密钥没有。请重试。"
+                return
+            }
         }
         dismiss()
     }
