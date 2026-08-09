@@ -53,6 +53,13 @@ final class BuiltinSkillsTests: XCTestCase {
         }
     }
 
+    /// 跑分是"偶尔用一次"的技能,不该常驻每一次请求的 system prompt。
+    /// 它靠 list_skills 的 description 被发现、靠 load_skill 按需拉全文。
+    func testYabsIsNotEnabledByDefault() {
+        let yabs = BuiltinSkills.all.first { $0.resourceName == "yabs.skill" }
+        XCTAssertEqual(yabs?.enabledByDefault, false)
+    }
+
     /// 默认启用的 skill 每次请求都会进 system prompt。正文超预算会被截断,
     /// 等于用户以为启用了完整技能、实际拿到半截。
     func testBuiltinBodyFitsInjectionBudget() {
