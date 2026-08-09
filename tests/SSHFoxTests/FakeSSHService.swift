@@ -26,4 +26,33 @@ final class FakeSSHService: SSHService, @unchecked Sendable {
     ) async throws {}
 
     func disconnect() async {}
+
+    // MARK: - 按生产代码的命令构造器登记响应
+    //
+    // 直接写命令字面量会让测试和实现的字符串拼接强耦合——改一个空格就要改一堆测试,
+    // 而且改错了测试也只是"没命中"而不是报错。这里统一走生产代码的构造器,
+    // 命令形状变化时测试自动跟随,只有构造器本身的行为需要单独测。
+
+    /// 登记 `PathGuard.resolveCanonical` 的一次往返。
+    func stubCanonicalize(
+        root: String,
+        target: String,
+        canonicalRoot: String? = nil,
+        canonicalTarget: String
+    ) {
+        let command = PathGuard.canonicalizeCommand(root: root, target: target)
+        if target == root {
+            responses[command] = canonicalTarget
+        } else {
+            responses[command] = "\(canonicalRoot ?? root)\n\(canonicalTarget)"
+        }
+    }
+
+    /// 登记 `RemoteFile.readText` 的一次往返(正常读到文本)。
+    func stubRead(path: String, maxBytes: Int, content: String) {
+        let command = RemoteFile.readCommand(path: path, maxBytes: maxBytes)
+        let size = Data(content.utf8).count
+        responses[command] = "\(RemoteFile.sizeMarker)\(size)\n"
+            + Data(content.utf8).base64EncodedString()
+    }
 }

@@ -30,11 +30,21 @@ enum ExecTools {
     }
 
     static func gitDiff(args: [String: Any], context: ToolContext) async throws -> String {
+        var canonicalPath: String?
+        if let path = args["path"] as? String, !path.isEmpty {
+            canonicalPath = try await context.pathGuard.resolveCanonical(path, ssh: context.ssh)
+        }
+        return try await gitDiff(canonicalPath: canonicalPath, context: context)
+    }
+
+    /// 路径已经过 `resolveCanonical` 时走这里。
+    /// `apply_patch` 在写完之后要回一份 diff,它手里的路径本来就是 canonical 的,
+    /// 再走一遍 `resolveCanonical` 等于白白多一次 SSH 往返。
+    static func gitDiff(canonicalPath: String?, context: ToolContext) async throws -> String {
         let root = context.workspaceRoot
         var cmd = "git -C \(shellQuoted(root)) diff --no-color"
-        if let path = args["path"] as? String, !path.isEmpty {
-            let resolved = try await context.pathGuard.resolveCanonical(path, ssh: context.ssh)
-            cmd += " -- \(shellQuoted(resolved))"
+        if let canonicalPath, !canonicalPath.isEmpty {
+            cmd += " -- \(shellQuoted(canonicalPath))"
         }
         cmd += " | head -c 60000"
         let result = try await context.ssh.run(cmd)

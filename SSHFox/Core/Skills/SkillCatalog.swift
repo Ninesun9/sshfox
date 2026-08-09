@@ -158,21 +158,18 @@ enum SkillCatalog {
         }
 
         let path = try await context.pathGuard.resolveCanonical(normalized, ssh: context.ssh)
-        let sizeResult = try await context.ssh.run("wc -c < \(shellQuoted(path))", cwd: nil, timeout: 15)
-        guard sizeResult.succeeded else {
-            throw ToolError.badArguments("无法读取 skill:\(sizeResult.output)")
-        }
-        let size = Int(sizeResult.output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        guard size <= maxRemoteSkillBytes else {
+        let text: String
+        switch try await RemoteFile.readText(
+            path: path, maxBytes: maxRemoteSkillBytes, ssh: context.ssh
+        ) {
+        case .text(let value, _):
+            text = value
+        case .tooLarge(let size):
             throw ToolError.badArguments("skill 文件过大(\(size) 字节),上限 \(maxRemoteSkillBytes)")
-        }
-
-        let read = try await context.ssh.run("base64 < \(shellQuoted(path))", cwd: nil, timeout: 60)
-        guard read.succeeded,
-              let data = Data(base64Encoded: read.output.replacingOccurrences(of: "\n", with: "")),
-              let text = String(data: data, encoding: .utf8)
-        else {
+        case .notUTF8:
             throw ToolError.badArguments("skill 不是合法 UTF-8 文本")
+        case .unreadable(let detail):
+            throw ToolError.badArguments("无法读取 skill:\(detail)")
         }
 
         let parsed = SkillParser.parse(text)
