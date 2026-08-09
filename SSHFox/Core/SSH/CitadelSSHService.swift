@@ -36,6 +36,9 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     private var execClient: SSHClient?
     /// 交互式终端用的连接,与 execClient 完全独立。
     private var terminalClient: SSHClient?
+    /// 正在建立中的连接。并发调用共享同一个 Task,避免建出两条连接、泄漏其中一条。
+    private var execConnectTask: Task<SSHClient, Error>?
+    private var terminalConnectTask: Task<SSHClient, Error>?
     private let lock = NSLock()
 
     private static let exitMarkerPrefix = "__SSHFOX_EXIT_"
@@ -60,9 +63,68 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
         case terminal
     }
 
+    /// 取得(必要时建立)指定用途的连接。
+    ///
+    /// ⚠️ 这里**不能**写成「读锁拿到 nil → await connect → 写锁存回」:
+    /// 读锁和写锁之间隔着一个 await,两个并发调用会各自建一条 TCP/SSH 连接,
+    /// 后者覆盖前者,先建的那条永远不会 close()——服务器上留一个悬空会话,
+    /// 还会触发两次 TOFU 捕获。工具调用与 `ServerMonitorView` 的定时轮询
+    /// 共用 exec 连接,冷启动那一刻就会撞上。
+    ///
+    /// 正确做法是把「正在连接」本身作为共享状态:第一个调用者创建 Task 并存进
+    /// `*ConnectTask`,后来者直接 await 同一个 Task。
     private func connectedClient(for kind: ChannelKind) async throws -> SSHClient {
-        let existing = lock.withLock { kind == .exec ? execClient : terminalClient }
-        if let existing { return existing }
+        enum Acquisition {
+            case ready(SSHClient)
+            case pending(Task<SSHClient, Error>)
+        }
+
+        let acquisition: Acquisition = lock.withLock {
+            if let existing = clientLocked(kind) { return .ready(existing) }
+            if let inflight = connectTaskLocked(kind) { return .pending(inflight) }
+            let task = Task { try await self.establishClient(for: kind) }
+            setConnectTaskLocked(task, for: kind)
+            return .pending(task)
+        }
+
+        switch acquisition {
+        case .ready(let client):
+            return client
+        case .pending(let task):
+            // 失败会一并抛给所有等待者;`establishClient` 已在 defer 里清掉 in-flight,
+            // 所以下一次调用会重新发起连接,不会被一次失败永久卡住。
+            return try await task.value
+        }
+    }
+
+    // MARK: 连接状态存取(全部要求已持有 lock)
+
+    private func clientLocked(_ kind: ChannelKind) -> SSHClient? {
+        kind == .exec ? execClient : terminalClient
+    }
+
+    private func setClientLocked(_ client: SSHClient?, for kind: ChannelKind) {
+        switch kind {
+        case .exec: execClient = client
+        case .terminal: terminalClient = client
+        }
+    }
+
+    private func connectTaskLocked(_ kind: ChannelKind) -> Task<SSHClient, Error>? {
+        kind == .exec ? execConnectTask : terminalConnectTask
+    }
+
+    private func setConnectTaskLocked(_ task: Task<SSHClient, Error>?, for kind: ChannelKind) {
+        switch kind {
+        case .exec: execConnectTask = task
+        case .terminal: terminalConnectTask = task
+        }
+    }
+
+    private func establishClient(for kind: ChannelKind) async throws -> SSHClient {
+        // 无论成功失败都要清掉 in-flight 标记。成功路径上客户端已经先写入
+        // `*Client`,后来者会在第一个分支就命中,不会看到中间态。
+        defer { lock.withLock { setConnectTaskLocked(nil, for: kind) } }
 
         let auth: SSHAuthenticationMethod
         switch host.authMethod {
@@ -106,12 +168,13 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
                 hostKeyValidator: validator,
                 reconnect: .never
             )
-            lock.withLock {
-                switch kind {
-                case .exec: execClient = newClient
-                case .terminal: terminalClient = newClient
-                }
+            // 连接期间收到 disconnect():这条连接已经没有归属了,直接关掉,
+            // 否则它会在 disconnect 之后被写回 `*Client`,变成一条谁也管不到的活连接。
+            if Task.isCancelled {
+                try? await newClient.close()
+                throw CancellationError()
             }
+            lock.withLock { setClientLocked(newClient, for: kind) }
 
             if !enforcing {
                 await captureHostKeys(client: newClient)
@@ -119,6 +182,8 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
             return newClient
         } catch let error as SSHServiceError {
             throw error
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             if enforcing {
                 throw SSHServiceError.connectionFailed(
@@ -186,11 +251,8 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     /// 丢弃指定用途的连接(下次调用会自动重建)。只影响该用途,不波及另一条连接。
     private func dropClient(_ kind: ChannelKind, ifIdentityMatches client: SSHClient?) {
         lock.withLock {
-            switch kind {
-            case .exec:
-                if client == nil || execClient === client { execClient = nil }
-            case .terminal:
-                if client == nil || terminalClient === client { terminalClient = nil }
+            if client == nil || clientLocked(kind) === client {
+                setClientLocked(nil, for: kind)
             }
         }
     }
@@ -332,12 +394,18 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     }
 
     func disconnect() async {
-        let (exec, terminal) = lock.withLock {
-            let pair = (execClient, terminalClient)
+        // 正在建立中的连接也要取消,否则它会在 disconnect 之后把新 client 写回来。
+        // `establishClient` 在写回前检查 Task.isCancelled,那里会负责 close()。
+        let (exec, terminal, execTask, terminalTask) = lock.withLock {
+            let snapshot = (execClient, terminalClient, execConnectTask, terminalConnectTask)
             execClient = nil
             terminalClient = nil
-            return pair
+            execConnectTask = nil
+            terminalConnectTask = nil
+            return snapshot
         }
+        execTask?.cancel()
+        terminalTask?.cancel()
         try? await exec?.close()
         try? await terminal?.close()
     }
