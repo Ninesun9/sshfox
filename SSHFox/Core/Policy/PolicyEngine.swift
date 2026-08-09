@@ -72,6 +72,10 @@ struct PolicyEngine {
             let path = arguments["path"] as? String ?? "?"
             return .ask(risk: .medium, reason: "修改文件 \(path)")
 
+        case "create_file":
+            let path = arguments["path"] as? String ?? "?"
+            return .ask(risk: .medium, reason: "创建文件 \(path)")
+
         case "run_command":
             return Self.evaluateCommand(
                 arguments["command"] as? String ?? "",

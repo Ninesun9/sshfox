@@ -97,6 +97,18 @@ struct ToolRouter {
                 ] as [String: Any],
             ],
             [
+                "name": "create_file",
+                "description": "在工作区内创建一个新的文本文件。只能创建不存在的文件——要修改已有文件请用 apply_patch。父目录必须已存在,不存在时请先用 run_command 执行 mkdir -p。需要用户批准。",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "新文件路径,相对工作区根目录"],
+                        "content": ["type": "string", "description": "文件完整内容"],
+                    ],
+                    "required": ["path", "content"],
+                ] as [String: Any],
+            ],
+            [
                 "name": "start_background_job",
                 "description": "把预计超过 60 秒的长命令(测试套件、构建、依赖安装等)作为远程后台任务启动,立即返回 job_id。手机断开连接后任务仍会继续运行。需要用户批准。",
                 "parameters": [
@@ -200,6 +212,8 @@ struct ToolRouter {
             return try await ExecTools.gitDiff(args: args, context: context)
         case "apply_patch":
             return try await PatchTool.applyPatch(args: args, context: context)
+        case "create_file":
+            return try await CreateFileTool.createFile(args: args, context: context)
         case "start_background_job":
             return try await JobTools.startBackgroundJob(args: args, context: context)
         case "read_job_log":

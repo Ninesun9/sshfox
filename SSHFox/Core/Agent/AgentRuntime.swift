@@ -313,6 +313,10 @@ actor AgentRuntime {
             let path = args["path"] as? String ?? "?"
             let count = (args["edits"] as? [[String: Any]])?.count ?? 0
             return "修改 \(path)(\(count) 处变更)"
+        case "create_file":
+            let path = args["path"] as? String ?? "?"
+            let bytes = Data((args["content"] as? String ?? "").utf8).count
+            return "新建 \(path)(\(bytes) 字节)"
         case "read_file":
             return "读取 \(args["path"] as? String ?? "?")"
         case "search_files":
