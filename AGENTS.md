@@ -117,7 +117,7 @@ tests/SSHFoxTests/  纯逻辑单元测试
 
 ### Skills（混合模式）
 
-- **本机**：`skills.json`（`AppDatabase.localSkills`），第二页 Skills Tab 里 CRUD（**唯一入口**，设置里那条已删）；`enabledByDefault` 在任务 `enabledSkillKeys == nil` 时自动启用。内置 skill 见 `BuiltinSkills`，首次启动播种一次，默认都不自动启用。
+- **本机**：`skills.json`（`AppDatabase.localSkills`），第三页 Skills Tab 里 CRUD（**唯一入口**，设置里那条已删）；`enabledByDefault` 在任务 `enabledSkillKeys == nil` 时自动启用。内置 skill 见 `BuiltinSkills`，首次启动播种一次，默认都不自动启用。
 - **工作区**：扫描 `{workspace}/.agents/skills|/.claude/skills|/.grok/skills|/skills/**/SKILL.md`；任务里勾选或模型 `load_skill`。
 - **任务字段**：`TaskRecord.enabledSkillKeys`：`nil`=本机默认，`[]`=全关，非空=显式键列表（`local:<uuid>` / `ws:<相对路径>`）。
 - **注入**：`SystemPrompt.build(..., skills:)` + `SkillCatalog` 预算截断；改 skill 后 `TaskChatViewModel` 会丢弃 runtime 以便下次带新 context。
