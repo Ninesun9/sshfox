@@ -63,7 +63,7 @@ struct SettingsView: View {
                 } header: {
                     Text("模型供应商")
                 } footer: {
-                    Text("你自带 API Key。发送给模型的代码内容会由所选模型供应商处理,请只在信任的项目上使用。")
+                    Text("代码内容会发送给你选择的模型供应商,请只在信任的项目上使用。")
                 }
 
                 Section {
@@ -79,7 +79,7 @@ struct SettingsView: View {
                 } header: {
                     Text("安全")
                 } footer: {
-                    Text("开启 Face ID 后,启动 App 和回到前台都需要 Face ID(或设备密码)。离开前台时,App 切换器中的内容会自动遮挡。\n\n剪贴板开关对应终端的 OSC 52:tmux、vim 里的「复制到系统剪贴板」需要它。这个动作由远程主机单方面发起、你不会收到提示,所以默认关闭——只在你信任该服务器时打开。")
+                    Text("离开前台时,App 切换器里的内容始终会被遮挡。\n\n剪贴板开关对应终端的 OSC 52(tmux、vim 的「复制到系统剪贴板」)。它由远程主机单方面发起、不会提示你,所以默认关闭。")
                 }
 
                 Section {
@@ -98,12 +98,12 @@ struct SettingsView: View {
                 } header: {
                     Text("用量估算(¥ / 百万 token)")
                 } footer: {
-                    Text("按你所用模型的定价填写,任务页会显示估算费用;保持为 0 则只显示 token 数。")
+                    Text("填 0 则只显示 token 数,不估算费用。")
                 }
 
                 Section("关于") {
                     LabeledContent("版本", value: "0.1 (骨架)")
-                    Text("SSHFox 是本地优先的远程 AI 开发工作台。SSH 凭据与 API Key 只保存在本机 Keychain,任务记录只保存在本机。")
+                    Text("凭据只存在本机 Keychain。任务记录默认只在本机,可按主机开启同步。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -159,7 +159,7 @@ struct ModelConfigEditView: View {
                         Label("使用 DeepSeek 预设", systemImage: "wand.and.stars")
                     }
                 } footer: {
-                    Text("填入 DeepSeek 的 Base URL 与模型名,你只需要补一个 API Key。也支持任何 OpenAI-compatible 服务。")
+                    Text("也支持任何 OpenAI-compatible 服务。")
                 }
             }
 

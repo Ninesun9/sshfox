@@ -82,12 +82,7 @@ struct SkillImportView: View {
             }
             .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
         } footer: {
-            Text("""
-            支持:GitHub 仓库(自动查找其中全部 SKILL.md)、仓库子目录、单个 \
-            SKILL.md 链接。仓库里没有 SKILL.md 时,会把 README 交给你配置的模型\
-            自动整理成 skill。出于安全考虑不抓取 GitHub 之外的网站;导入内容属于\
-            第三方,保存前请过目。
-            """)
+            Text("只抓取 GitHub。导入的是第三方内容,保存前请过目。")
         }
     }
 
@@ -112,7 +107,7 @@ struct SkillImportView: View {
         } header: {
             Text("找到 \(candidates.count) 个 Skill")
         } footer: {
-            Text("保存后可在 Skill 库里编辑;来源链接会一并记录。带 ✨ 标记的由 AI 从原文整理而来,请重点检查。")
+            Text("带 ✨ 的由 AI 从原文整理而来,请重点检查。")
         }
         Section {
             Button("重新输入链接") {

@@ -110,7 +110,7 @@ struct HostEditView: View {
                 } header: {
                     Text("主机身份(Host Key)")
                 } footer: {
-                    Text("首次连接时记录服务器提供的全部主机公钥,此后每次连接都会强校验;都不匹配才会拒绝连接。只有在你确认服务器重装过系统时才应重置。")
+                    Text("首次连接时记录服务器公钥,此后每次强校验。只有在你确认服务器重装过系统时才应重置。")
                 }
             }
 
@@ -119,7 +119,7 @@ struct HostEditView: View {
                     Label("同步任务上下文到这台服务器", systemImage: "arrow.triangle.2.circlepath")
                 }
             } footer: {
-                Text("开启后,任务的完整对话会写到这台服务器的 ~/.sshfox/tasks/(目录权限 700)。换一台设备连同一台服务器,就能接着之前的任务继续。\n\n对话正文里有源码片段和命令输出。自己独占的机器上无妨;和别人共用的机器上,root 与备份都能读到——请自行判断。")
+                Text("开启后,完整对话会写到这台服务器的 ~/.sshfox/tasks/,换设备连过来就能接着干。\n\n对话里有源码和命令输出——共用的机器上 root 与备份都能读到。")
             }
 
             Section {
@@ -141,7 +141,7 @@ struct HostEditView: View {
                 }
                 .disabled(testState == .testing || !isValid)
             } footer: {
-                Text("凭据只保存在本机 Keychain,不经过任何第三方服务器。")
+                Text("凭据只存在本机 Keychain。")
             }
 
             if let saveError {

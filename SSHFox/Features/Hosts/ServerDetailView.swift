@@ -62,8 +62,6 @@ struct ServerDetailView: View {
                     Label("打开终端", systemImage: "terminal.fill")
                         .font(.body.weight(.medium))
                 }
-            } footer: {
-                Text("原始 PTY 终端,用于排障和 AI 工具覆盖不到的操作。")
             }
 
             workbenchSections
@@ -75,7 +73,7 @@ struct ServerDetailView: View {
                     Label("添加工作区", systemImage: "plus")
                 }
             } footer: {
-                Text("在这台服务器上挑一个项目目录。AI 的所有文件操作都被限制在所选目录之内。")
+                Text("AI 只能读写你选定的目录。")
             }
 
             // 连不上时整节不渲染:只让内部返回空视图的话,
@@ -116,7 +114,7 @@ struct ServerDetailView: View {
     private var workbenchSections: some View {
         if workspaces.isEmpty {
             Section {
-                Text("还没有工作区。添加一个项目目录后,就可以在这里派任务给 AI。")
+                Text("还没有工作区,先添加一个项目目录。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } header: {
@@ -217,7 +215,7 @@ struct ServerDetailView: View {
             } header: {
                 Text("后台任务")
             } footer: {
-                Text("这些命令用 nohup 起在服务器上,手机断开也会继续跑。状态是上次查询的结果,点「刷新状态」一次查全部。")
+                Text("手机断开后仍在服务器上运行。状态为上次查询的结果。")
             }
         }
     }
@@ -307,7 +305,7 @@ struct ServerDetailView: View {
             } header: {
                 Text("服务器上的任务")
             } footer: {
-                Text("其他设备同步上来的任务会出现在这里,拉下来就能接着聊。工作区按远端路径认领,本机没有的会自动补上。")
+                Text("从其他设备同步上来的任务,拉下来即可继续。")
             }
         }
     }
