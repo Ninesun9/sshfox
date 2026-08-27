@@ -25,27 +25,9 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("连接") {
-                    NavigationLink {
-                        HostListView()
-                    } label: {
-                        Label("SSH 主机", systemImage: "server.rack")
-                            .badge(db.hosts.count)
-                    }
-                }
-
-                Section {
-                    NavigationLink {
-                        SkillListView()
-                    } label: {
-                        Label("Skills", systemImage: "books.vertical")
-                            .badge(db.localSkills.count)
-                    }
-                } header: {
-                    Text("能力扩展")
-                } footer: {
-                    Text("本机 Skill 可默认注入任务;工作区 `.agents/skills` 等需在任务里扫描并显式启用。")
-                }
+                // 服务器与 Skills 各有自己的一级页面,这里不再重复入口。
+                // 一个对象只有一个家:重复入口意味着两条独立导航栈,
+                // 用户在其中一条里编辑完返回,另一条的状态无从预期。
 
                 Section {
                     ForEach(db.modelConfigs) { config in

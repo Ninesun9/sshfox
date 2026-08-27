@@ -1,7 +1,14 @@
 import SwiftUI
 import Charts
 
-struct ServerMonitorView: View {
+/// 服务器实时状态区。
+///
+/// 这是**整个 App 里唯一主动发起连接去采数据的地方**:服务器列表页是纯本地渲染,
+/// 只有用户点进某台机器才会连上去,并随页面消失停止轮询(见动线设计)。
+///
+/// 刻意做成可嵌入的区块而不是一个独立页面:它没有自己的 ScrollView、导航标题和工具栏,
+/// 由 `ServerDetailView` 提供外层容器。原本它是个完整页面,但全工程没有任何地方能打开它。
+struct ServerMetricsSection: View {
     @EnvironmentObject private var appState: AppState
 
     let host: SSHHost
@@ -15,43 +22,32 @@ struct ServerMonitorView: View {
     private let refreshInterval: TimeInterval = 2
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                statusHeader
+        VStack(spacing: 16) {
+            statusHeader
 
-                if let snapshot {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                        MetricCard(title: "CPU", value: snapshot.cpuPercent.formatted(.number.precision(.fractionLength(1))) + "%", detail: "系统负载", icon: "cpu", tint: .blue)
-                        MetricCard(title: "内存", value: percent(snapshot.memoryUsed, snapshot.memoryTotal), detail: "\(bytes(snapshot.memoryUsed)) / \(bytes(snapshot.memoryTotal))", icon: "memorychip", tint: .purple)
-                        MetricCard(title: "磁盘", value: percent(snapshot.diskUsed, snapshot.diskTotal), detail: "\(bytes(snapshot.diskUsed)) / \(bytes(snapshot.diskTotal))", icon: "internaldrive", tint: .orange)
-                        MetricCard(title: "运行时间", value: uptime(snapshot.uptimeSeconds), detail: snapshot.osName, icon: "clock.arrow.circlepath", tint: .green)
-                    }
-
-                    loadCard(snapshot)
-                    trafficCard(snapshot)
-                    cpuChart
-                    trafficChart
-                } else if refreshing {
-                    ProgressView("正在连接服务器…")
-                        .frame(maxWidth: .infinity, minHeight: 220)
+            if let snapshot {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                    MetricCard(title: "CPU", value: snapshot.cpuPercent.formatted(.number.precision(.fractionLength(1))) + "%", detail: "系统负载", icon: "cpu", tint: .blue)
+                    MetricCard(title: "内存", value: percent(snapshot.memoryUsed, snapshot.memoryTotal), detail: "\(bytes(snapshot.memoryUsed)) / \(bytes(snapshot.memoryTotal))", icon: "memorychip", tint: .purple)
+                    MetricCard(title: "磁盘", value: percent(snapshot.diskUsed, snapshot.diskTotal), detail: "\(bytes(snapshot.diskUsed)) / \(bytes(snapshot.diskTotal))", icon: "internaldrive", tint: .orange)
+                    MetricCard(title: "运行时间", value: uptime(snapshot.uptimeSeconds), detail: snapshot.osName, icon: "clock.arrow.circlepath", tint: .green)
                 }
 
-                if let errorMessage {
-                    ContentUnavailableView(
-                        "监控暂时不可用",
-                        systemImage: "exclamationmark.triangle",
-                        description: Text(errorMessage)
-                    )
-                }
+                loadCard(snapshot)
+                trafficCard(snapshot)
+                cpuChart
+                trafficChart
+            } else if errorMessage == nil {
+                ProgressView("正在连接服务器…")
+                    .frame(maxWidth: .infinity, minHeight: 200)
             }
-            .padding()
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("\(host.name) 监控")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if refreshing { ProgressView().controlSize(.small) }
+
+            if let errorMessage {
+                ContentUnavailableView(
+                    "监控暂时不可用",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text(errorMessage)
+                )
             }
         }
         .task { await monitorLoop() }
@@ -65,11 +61,14 @@ struct ServerMonitorView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(errorMessage == nil && snapshot != nil ? "实时监控中" : "等待数据")
                     .font(.headline)
-                Text("每 \(Int(refreshInterval)) 秒通过 SSH 刷新 · \(host.username)@\(host.hostname)")
+                Text("每 \(Int(refreshInterval)) 秒刷新 · 离开本页即停止")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if refreshing && snapshot != nil {
+                ProgressView().controlSize(.small)
+            }
             if let date = snapshot?.capturedAt {
                 Text(date, style: .time)
                     .font(.caption.monospacedDigit())
