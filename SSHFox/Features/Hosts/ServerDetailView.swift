@@ -21,6 +21,9 @@ struct ServerDetailView: View {
     @State private var loadingRemoteTasks = false
     @State private var remoteTaskError: String?
     @State private var pullingTaskID: UUID?
+    @State private var refreshingJobs = false
+    @State private var killingJobID: String?
+    @State private var jobError: String?
 
     /// 始终以数据库里的最新记录为准:编辑连接、TOFU 采集指纹之后,
     /// 传进来的这份 `host` 就是旧快照了。
@@ -61,6 +64,8 @@ struct ServerDetailView: View {
             } footer: {
                 Text("在这台服务器上挑一个项目目录。AI 的所有文件操作都被限制在所选目录之内。")
             }
+
+            jobsSection
 
             remoteTasksSection
 
@@ -143,6 +148,88 @@ struct ServerDetailView: View {
         let task = TaskRecord(workspaceID: workspace.id, title: "", status: .paused)
         db.upsertTask(task)
         path.append(.task(taskID: task.id))
+    }
+
+    // MARK: - 后台任务
+
+    /// 「我这台机器上现在有什么在跑」。
+    ///
+    /// 显示的是**最后一次已知**的状态,不是实时的——真实状态在服务器上,
+    /// 要连上去才知道。所以这一节默认只渲染本地登记,刷新由用户点。
+    /// 这与第一页不发 SSH 是同一条原则:代价只在你主动要看的时候才付。
+    @ViewBuilder
+    private var jobsSection: some View {
+        let items = db.jobs(hostID: live.id)
+        if !items.isEmpty {
+            Section {
+                ForEach(items) { job in
+                    JobRowView(job: job, isKilling: killingJobID == job.id) {
+                        Task { await kill(job) }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        // 只删本地登记,不动远端进程——那是两件事,别混在一个手势里。
+                        Button("移除记录", role: .destructive) { db.deleteJob(job) }
+                    }
+                }
+
+                Button {
+                    Task { await refreshJobs() }
+                } label: {
+                    if refreshingJobs {
+                        HStack { ProgressView(); Text("正在查询…") }
+                    } else {
+                        Label("刷新状态", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(refreshingJobs)
+
+                if let jobError {
+                    Text(jobError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } header: {
+                Text("后台任务")
+            } footer: {
+                Text("这些命令用 nohup 起在服务器上,手机断开也会继续跑。状态是上次查询的结果,点「刷新状态」一次查全部。")
+            }
+        }
+    }
+
+    private func refreshJobs() async {
+        refreshingJobs = true
+        jobError = nil
+        defer { refreshingJobs = false }
+        guard let secret = appState.hostSecret(for: live) else {
+            jobError = "找不到该主机的凭据。"
+            return
+        }
+        let ssh = await appState.sshSessions.service(for: live, secret: secret)
+        do {
+            let states = try await JobTools.fetchStatuses(ssh: ssh)
+            // 查询没提到的 Job 说明远端目录没了,交给 db 标成「记录已清理」。
+            db.updateJobStates(states, onHostJobIDs: Set(db.jobs(hostID: live.id).map(\.id)))
+        } catch {
+            jobError = error.localizedDescription
+        }
+    }
+
+    private func kill(_ job: JobRecord) async {
+        killingJobID = job.id
+        jobError = nil
+        defer { killingJobID = nil }
+        guard let secret = appState.hostSecret(for: live) else {
+            jobError = "找不到该主机的凭据。"
+            return
+        }
+        let ssh = await appState.sshSessions.service(for: live, secret: secret)
+        do {
+            _ = try await ssh.run(JobTools.killScript(jobID: job.id), cwd: nil, timeout: 15)
+            // 终止信号发出去不代表进程立刻没了,拉一次真实状态再更新,别自己猜。
+            await refreshJobs()
+        } catch {
+            jobError = error.localizedDescription
+        }
     }
 
     // MARK: - 服务器上的任务(跨设备接续)
@@ -343,5 +430,76 @@ private struct RemoteTaskRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+// MARK: - 后台任务行
+
+private struct JobRowView: View {
+    let job: JobRecord
+    let isKilling: Bool
+    let onKill: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(job.command)
+                .font(.caption.monospaced())
+                .lineLimit(2)
+
+            HStack(spacing: 8) {
+                Label(stateText, systemImage: icon)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(tint)
+                Text(job.startedAt.formatted(.relative(presentation: .named)) + "启动")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+                if job.state.isActive {
+                    if isKilling {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("终止", role: .destructive) { onKill() }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            if let checkedAt = job.checkedAt {
+                Text("状态更新于 " + checkedAt.formatted(.relative(presentation: .named)))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text("尚未查询过状态")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var stateText: String {
+        if job.state == .finished, let code = job.exitCode {
+            return code == 0 ? "已结束 · 成功" : "已结束 · 退出码 \(code)"
+        }
+        return job.state.displayName
+    }
+
+    private var icon: String {
+        switch job.state {
+        case .running: return "circle.dotted"
+        case .finished: return job.didFail ? "xmark.circle.fill" : "checkmark.circle.fill"
+        case .zombie, .unknown: return "questionmark.circle"
+        case .gone: return "trash.circle"
+        }
+    }
+
+    private var tint: Color {
+        switch job.state {
+        case .running: return .blue
+        case .finished: return job.didFail ? .red : .green
+        case .zombie, .unknown: return .orange
+        case .gone: return .secondary
+        }
     }
 }

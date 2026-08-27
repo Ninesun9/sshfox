@@ -239,6 +239,71 @@ n=$(printf '%s' "$out" | grep -c '===SSHFOX_TASK_META===')
 check "sync list finds both metas" 2 "$n"
 case "$out" in *FULLTRANSCRIPT*) check "sync list excludes full transcripts" ok "LEAKED full text into list" ;; *) check "sync list excludes full transcripts" ok ok ;; esac
 
+# 14. 后台 Job 新形态:家目录 + 700 + 批量状态查询(完整生命周期)
+JHOME="$ROOT/jobhome"; mkdir -p "$JHOME"
+JID="a1b2c3d4"
+export HOME_BAK="$HOME"
+
+# 启动(与 JobTools.startBackgroundJob 同形)
+HOME="$JHOME" sh -c "
+mkdir -p -m 700 \"\$HOME/.sshfox/jobs/$JID\" \
+ && chmod 700 \"\$HOME/.sshfox\" \"\$HOME/.sshfox/jobs\" \
+ && cd '$ROOT/ws' \
+ && { nohup sh -c '( sleep 1; echo job-output; exit 3 ); echo \$? > \"\$HOME/.sshfox/jobs/$JID/exit-code\"' > \"\$HOME/.sshfox/jobs/$JID/stdout.log\" 2>&1 & echo \$! > \"\$HOME/.sshfox/jobs/$JID/pid\"; }; cat \"\$HOME/.sshfox/jobs/$JID/pid\"
+" > "$ROOT/jobpid.out" 2>/dev/null
+pid=$(cat "$ROOT/jobpid.out" | tr -d ' \n')
+case "$pid" in ''|*[!0-9]*) check "job pid captured (home)" numeric "BAD: [$pid]" ;; *) check "job pid captured (home)" ok ok ;; esac
+perm=$(ls -ld "$JHOME/.sshfox/jobs/$JID" | cut -c1-10)
+check "job dir is 700" "drwx------" "$perm"
+perm=$(ls -ld "$JHOME/.sshfox/jobs" | cut -c1-10)
+check "job parent dir is 700" "drwx------" "$perm"
+
+# 批量状态:此刻应为 running
+status_cmd='for d in "$HOME"/.sshfox/jobs/*/; do
+  [ -d "$d" ] || continue
+  id=$(basename "$d")
+  if [ -f "$d/exit-code" ]; then
+    printf "%s finished %s\n" "$id" "$(cat "$d/exit-code" 2>/dev/null | tr -d " \n")"
+  else
+    p=$(cat "$d/pid" 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+      st=$(ps -o stat= -p "$p" 2>/dev/null)
+      case "$st" in
+        Z*) printf "%s zombie -\n" "$id" ;;
+        *) printf "%s running -\n" "$id" ;;
+      esac
+    else
+      printf "%s unknown -\n" "$id"
+    fi
+  fi
+done 2>/dev/null'
+out=$(HOME="$JHOME" sh -c "$status_cmd")
+check "batch status reports running" "$JID running -" "$out"
+
+sleep 2
+
+# 结束后:退出码必须落盘并被批量查询读到
+out=$(HOME="$JHOME" sh -c "$status_cmd")
+# 命令以 `exit 3` 结尾:子 shell 包裹让退出码照样落盘(不包的话这里会是 unknown)
+case "$out" in "$JID finished 3") check "batch status reports finished with exit code" ok ok ;; *) check "batch status reports finished with exit code" ok "BAD: $out" ;; esac
+check "job log captured" "job-output" "$(cat "$JHOME/.sshfox/jobs/$JID/stdout.log")"
+
+# 空目录时安静返回(还没起过任何 Job)
+EMPTYHOME="$ROOT/emptyhome"; mkdir -p "$EMPTYHOME/.sshfox/jobs"
+out=$(HOME="$EMPTYHOME" sh -c "$status_cmd")
+check "batch status empty when no jobs" "" "$out"
+
+# 15. kill 脚本:必须先杀子进程,否则真正干活的那个会被 init 收养继续跑
+KID="deadbeef"
+mkdir -p -m 700 "$JHOME/.sshfox/jobs/$KID"
+HOME="$JHOME" sh -c "{ nohup sh -c 'sleep 30' > /dev/null 2>&1 & echo \$! > \"\$HOME/.sshfox/jobs/$KID/pid\"; }"
+sleep 0.3
+kpid=$(cat "$JHOME/.sshfox/jobs/$KID/pid")
+HOME="$JHOME" sh -c "p=\$(cat \"\$HOME/.sshfox/jobs/$KID/pid\" 2>/dev/null); if [ -n \"\$p\" ]; then pkill -TERM -P \"\$p\" 2>/dev/null; kill \"\$p\" 2>/dev/null; echo 'sent'; else echo 'no pid'; fi" > /dev/null
+sleep 0.5
+kill -0 "$kpid" 2>/dev/null
+check "kill script stops the job" 1 "$?"
+
 echo ""
 echo "=== $PASS passed, $FAIL failed ==="
 rm -rf "$ROOT"

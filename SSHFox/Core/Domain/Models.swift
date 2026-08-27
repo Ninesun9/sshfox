@@ -114,6 +114,67 @@ struct TaskRecord: Codable, Identifiable, Hashable {
     var enabledSkillKeys: [String]?
 }
 
+// MARK: - 后台 Job
+
+/// 后台 Job 在远端的运行状态。
+enum JobState: String, Codable {
+    /// 还在跑。
+    case running
+    /// 已结束,`exitCode` 有值。
+    case finished
+    /// 进程成了僵尸,但没有退出码。
+    case zombie
+    /// 进程不在、也没有退出码——多半是被系统杀掉了。
+    case unknown
+    /// 远端目录已经不存在:日志被清理,或者机器重装过。
+    case gone
+
+    var displayName: String {
+        switch self {
+        case .running: return "运行中"
+        case .finished: return "已结束"
+        case .zombie: return "僵尸进程"
+        case .unknown: return "状态未知"
+        case .gone: return "记录已清理"
+        }
+    }
+
+    var isActive: Bool { self == .running }
+}
+
+/// 一个远端后台 Job 的本地登记。
+///
+/// 为什么要在本地存一份:Job 用 `nohup` 起在远端,手机断线、锁屏、App 被杀之后它照跑不误——
+/// 可原先 job_id 只出现在对话转录的一段文本里,除了让模型再去读一次日志,
+/// 用户没有任何界面能知道"我的机器上现在有什么在跑"。
+///
+/// 这里存的状态是**最后一次已知**的,不是实时的:真实状态在服务器上,
+/// 要连上去才知道。列表页照样不发 SSH,进到有连接的页面再刷新(见 AGENTS.md 硬约束 4c)。
+struct JobRecord: Codable, Identifiable, Hashable {
+    /// 远端目录名,同时是模型看到的 job_id。
+    var id: String
+    var taskID: UUID
+    var workspaceID: UUID
+    var command: String
+    /// 启动时的工作目录。
+    var cwd: String
+    var startedAt: Date = Date()
+    var pid: String?
+
+    var state: JobState = .running
+    var exitCode: Int?
+    /// 上次刷新状态的时间。用来如实告诉用户这份状态有多旧。
+    var checkedAt: Date?
+
+    var succeeded: Bool? {
+        guard state == .finished, let exitCode else { return nil }
+        return exitCode == 0
+    }
+
+    /// 结束且退出码非 0——这是用户真正需要被提醒的情况。
+    var didFail: Bool { succeeded == false }
+}
+
 // MARK: - Skills(混合:本机 + 工作区)
 
 /// Skill 引用。本机用 UUID,工作区用相对工作区根的 SKILL.md 路径。

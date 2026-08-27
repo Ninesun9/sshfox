@@ -12,6 +12,8 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var tasks: [TaskRecord] = []
     @Published private(set) var modelConfigs: [ModelConfiguration] = []
     @Published private(set) var localSkills: [LocalSkill] = []
+    /// 远端后台 Job 的本地登记。新增文件,老用户读不到就是空数组,不涉及迁移。
+    @Published private(set) var jobs: [JobRecord] = []
 
     /// 有数据文件损坏并被隔离时的提示文案(设置页展示,避免用户以为数据凭空消失)。
     @Published private(set) var storageWarning: String?
@@ -36,6 +38,9 @@ final class AppDatabase: ObservableObject {
         ) ?? []
         localSkills = Self.loadOrWarn(
             [LocalSkill].self, "skills.json", label: "本机 Skills", into: &corrupted
+        ) ?? []
+        jobs = Self.loadOrWarn(
+            [JobRecord].self, "jobs.json", label: "后台任务", into: &corrupted
         ) ?? []
 
         if !corrupted.isEmpty {
@@ -194,8 +199,10 @@ final class AppDatabase: ObservableObject {
             JSONStore.delete(filename: "transcript-\(task.id.uuidString).json")
         }
         tasks.removeAll { $0.workspaceID == ws.id }
+        jobs.removeAll { $0.workspaceID == ws.id }
         JSONStore.save(workspaces, to: "workspaces.json")
         JSONStore.save(tasks, to: "tasks.json")
+        JSONStore.save(jobs, to: "jobs.json")
     }
 
     func workspace(id: UUID?) -> Workspace? {
@@ -219,6 +226,12 @@ final class AppDatabase: ObservableObject {
         tasks.removeAll { $0.id == task.id }
         JSONStore.delete(filename: "transcript-\(task.id.uuidString).json")
         JSONStore.save(tasks, to: "tasks.json")
+        // 只删本地登记,不去远端杀进程:删任务是整理列表,不该顺手掐掉
+        // 一个可能正跑到一半的构建。要停就显式点「终止」。
+        if jobs.contains(where: { $0.taskID == task.id }) {
+            jobs.removeAll { $0.taskID == task.id }
+            JSONStore.save(jobs, to: "jobs.json")
+        }
     }
 
     func updateTaskStatus(_ taskID: UUID, status: TaskStatus) {
@@ -235,6 +248,56 @@ final class AppDatabase: ObservableObject {
 
     func saveTranscript(_ messages: [ProviderMessage], taskID: UUID) {
         JSONStore.save(messages, to: "transcript-\(taskID.uuidString).json")
+    }
+
+    // MARK: - 后台 Job
+
+    /// 登记一个刚启动的 Job。
+    func recordJob(_ job: JobRecord) {
+        if let idx = jobs.firstIndex(where: { $0.id == job.id }) {
+            jobs[idx] = job
+        } else {
+            jobs.append(job)
+        }
+        JSONStore.save(jobs, to: "jobs.json")
+    }
+
+    /// 用一次远端查询的结果批量更新状态。
+    ///
+    /// 查询回来没提到的 Job 说明远端目录已经没了(日志被清理、机器重装),
+    /// 标成 `.gone` 而不是留在「运行中」——那会是个谎。
+    func updateJobStates(_ states: [String: (state: JobState, exitCode: Int?)], onHostJobIDs: Set<String>) {
+        var changed = false
+        let now = Date()
+        for index in jobs.indices where onHostJobIDs.contains(jobs[index].id) {
+            let resolved = states[jobs[index].id]
+            let newState = resolved?.state ?? .gone
+            let newExit = resolved?.exitCode
+            if jobs[index].state != newState || jobs[index].exitCode != newExit {
+                jobs[index].state = newState
+                jobs[index].exitCode = newExit
+                changed = true
+            }
+            jobs[index].checkedAt = now
+            changed = true
+        }
+        if changed { JSONStore.save(jobs, to: "jobs.json") }
+    }
+
+    func deleteJob(_ job: JobRecord) {
+        jobs.removeAll { $0.id == job.id }
+        JSONStore.save(jobs, to: "jobs.json")
+    }
+
+    func jobs(taskID: UUID) -> [JobRecord] {
+        jobs.filter { $0.taskID == taskID }.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// 某台服务器上的全部 Job(经 workspace 归属)。
+    func jobs(hostID: UUID) -> [JobRecord] {
+        let ids = Set(workspaces.filter { $0.hostID == hostID }.map(\.id))
+        return jobs.filter { ids.contains($0.workspaceID) }
+            .sorted { $0.startedAt > $1.startedAt }
     }
 
     // MARK: - Model Configurations

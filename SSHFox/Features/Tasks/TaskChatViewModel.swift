@@ -88,12 +88,30 @@ final class TaskChatViewModel: ObservableObject {
             taskKeys: task.enabledSkillKeys,
             localSkills: appState.database.localSkills
         )
+        // Job 登记:工具层只报告"起了一个 Job",taskID / workspaceID 只有这里知道。
+        let taskID = task.id
+        let workspaceID = workspace.id
+        let database = appState.database
         let router = ToolRouter(
             context: ToolContext(
                 ssh: ssh,
                 workspaceRoot: workspace.remotePath,
                 localSkills: appState.database.localSkills,
-                activeSkillKeys: activeKeys
+                activeSkillKeys: activeKeys,
+                onJobStarted: { launch in
+                    Task { @MainActor in
+                        database.recordJob(
+                            JobRecord(
+                                id: launch.jobID,
+                                taskID: taskID,
+                                workspaceID: workspaceID,
+                                command: launch.command,
+                                cwd: launch.cwd,
+                                pid: launch.pid
+                            )
+                        )
+                    }
+                }
             )
         )
         let newRuntime = AgentRuntime(
