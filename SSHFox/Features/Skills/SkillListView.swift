@@ -23,7 +23,7 @@ struct SkillListView: View {
                     Label("手动新建", systemImage: "square.and.pencil")
                 }
             } footer: {
-                Text("粘贴 GitHub 仓库链接可自动找出其中全部 SKILL.md;没有标准文件时会用你配置的模型整理 README。")
+                Text("支持 GitHub 仓库或单个 SKILL.md 链接。")
             }
 
             Section {
@@ -81,7 +81,7 @@ struct SkillListView: View {
             } header: {
                 Text("本机 Skills")
             } footer: {
-                Text("本机 Skill 保存在手机上,所有工作区可用。新建任务会默认勾选标记为「默认」的项。工作区里的 `.agents/skills/**/SKILL.md` 等可在任务中扫描启用。")
+                Text("所有工作区可用。标记为「默认」的会自动加入新任务。")
             }
 
             Section("约定路径(远端)") {
@@ -148,8 +148,6 @@ struct SkillEditView: View {
                     .frame(minHeight: 220)
             } header: {
                 Text("正文")
-            } footer: {
-                Text("可写完整流程与约束。注入模型时过长会截断,模型仍可用 load_skill 拉全文。")
             }
 
             Section {
@@ -163,7 +161,7 @@ struct SkillEditView: View {
             } header: {
                 Text("导入")
             } footer: {
-                Text("支持 ---\nname: …\ndescription: …\n--- 形式的 frontmatter。")
+                Text("会自动识别 frontmatter 里的 name 与 description。")
             }
         }
         .keyboardDismissBar()

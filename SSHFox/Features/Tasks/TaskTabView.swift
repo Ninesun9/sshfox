@@ -55,7 +55,7 @@ private struct TaskListPage: View {
                     ContentUnavailableView {
                         Label("还没有任务", systemImage: "sparkles")
                     } description: {
-                        Text("任务从服务器上的工作区开始:选一台机器,在项目目录那一组点「新任务」。")
+                        Text("在服务器的工作区里点「新任务」开始。")
                     } actions: {
                         // 空状态就地给动作,不写「请到某某页面去…」。
                         // 建任务必须带着工作区上下文,所以这里只能把人送过去,不能就地创建。

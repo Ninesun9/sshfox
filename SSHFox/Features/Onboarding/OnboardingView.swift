@@ -73,9 +73,9 @@ struct OnboardingView: View {
             Text("你的数据只在两个地方")
                 .font(.title2.weight(.bold))
             row(icon: "iphone", title: "你的 iPhone",
-                text: "SSH 凭据与 API Key 保存在本机 Keychain;任务与对话记录保存在本机。没有 SSHFox 服务器。")
+                text: "SSH 凭据与 API Key 只存在本机 Keychain。任务记录默认也只在本机——没有 SSHFox 服务器。")
             row(icon: "server.rack", title: "你自己的主机",
-                text: "所有命令只在你添加的 SSH 主机上执行,App 不会在手机本地运行远端代码。")
+                text: "所有命令只在你添加的 SSH 主机上执行。开启同步后,任务记录也会存到那台机器上。")
             row(icon: "sparkles", title: "你选择的模型",
                 text: "发送给 AI 的代码内容会由你自己配置的模型供应商(如 DeepSeek)处理,请只在信任的项目上使用。")
             Spacer()

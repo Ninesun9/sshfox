@@ -43,7 +43,7 @@ struct TaskSkillPickerView: View {
             Section {
                 Toggle("自定义本任务 Skills", isOn: $useCustomSelection)
                 if !useCustomSelection {
-                    Text("将使用本机标记为「默认」的 Skills;工作区 Skill 不会自动启用，需打开本开关后显式勾选。")
+                    Text("使用本机标记为「默认」的 Skills。工作区 Skill 需打开本开关后显式勾选。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -52,7 +52,7 @@ struct TaskSkillPickerView: View {
             if useCustomSelection {
                 Section("本机") {
                     if db.localSkills.isEmpty {
-                        Text("还没有本机 Skill,可在设置中添加。")
+                        Text("还没有本机 Skill,可在「Skills」页添加。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -109,7 +109,7 @@ struct TaskSkillPickerView: View {
                 } header: {
                     Text("工作区")
                 } footer: {
-                    Text("扫描 \(SkillCatalog.discoveryRoots.joined(separator: "、")) 下的 SKILL.md。启用后发送消息时会注入正文(有长度预算)。")
+                    Text("扫描 \(SkillCatalog.discoveryRoots.joined(separator: "、")) 下的 SKILL.md。")
                 }
             }
         }
