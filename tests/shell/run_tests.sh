@@ -105,6 +105,140 @@ mkdir -p "$ROOT/ws/subdir"
 listing=$(sh -c "ls -1Ap '$ROOT/ws' | head -300")
 case "$listing" in *"subdir/"*) check "ls -1Ap dir suffix" ok ok ;; *) check "ls -1Ap dir suffix" ok "BAD: $listing" ;; esac
 
+# ---------------------------------------------------------------------------
+# 以下对应改版后的命令构造器。每一条都必须与 Swift 里的拼接逐字一致,
+# 改了 Swift 就要改这里——单元测试只能验字符串,验不了它在真 shell 上跑不跑得通。
+# 测试机 /bin/sh 常常是 dash,比 bash 严格,正是要覆盖的场景。
+# ---------------------------------------------------------------------------
+
+# 9. PathGuard.canonicalizeCommand:根与目标合并成一次解析,失败回哨兵
+mkdir -p "$ROOT/ws/real"
+ln -sfn /etc "$ROOT/ws/escape"
+ln -sfn "$ROOT/ws/real" "$ROOT/ws/inside"
+
+canon() { # root target
+  sh -c "{ realpath '$1' 2>/dev/null || echo __SSHFOX_UNRESOLVED__; realpath '$2' 2>/dev/null || echo __SSHFOX_UNRESOLVED__; }"
+}
+out=$(canon "$ROOT/ws" "$ROOT/ws/inside")
+lines=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+check "canonicalize returns two lines" 2 "$lines"
+case "$out" in *"/real"*) check "canonicalize resolves inside symlink" ok ok ;; *) check "canonicalize resolves inside symlink" ok "BAD: $out" ;; esac
+
+out=$(canon "$ROOT/ws" "$ROOT/ws/escape")
+case "$out" in *"/etc"*) check "canonicalize exposes escaping symlink" ok ok ;; *) check "canonicalize exposes escaping symlink" ok "BAD: $out" ;; esac
+
+# 不存在的路径:BSD realpath 直接失败(回哨兵),GNU realpath 会把最后一段原样接上并成功。
+# 两种都可以接受——安全性要求的是"绝不能解析成工作区之外",而不是"必须失败"。
+out=$(canon "$ROOT/ws" "$ROOT/ws/ghost")
+tgt=$(printf '%s\n' "$out" | tail -1)
+case "$tgt" in
+  __SSHFOX_UNRESOLVED__|"$ROOT/ws"/*) check "canonicalize keeps missing path inside root" ok ok ;;
+  *) check "canonicalize keeps missing path inside root" ok "ESCAPED: $tgt" ;;
+esac
+
+# 关键的一条:经由逃逸符号链接的**不存在**路径,两个平台都必须被挡下——
+# BSD 回哨兵,GNU 解析成 /etc/ghost。无论哪种,都不能落在工作区内。
+out=$(canon "$ROOT/ws" "$ROOT/ws/escape/ghost")
+tgt=$(printf '%s\n' "$out" | tail -1)
+case "$tgt" in
+  "$ROOT/ws"|"$ROOT/ws"/*) check "canonicalize rejects escape via missing tail" ok "LEAKED INSIDE: $tgt" ;;
+  *) check "canonicalize rejects escape via missing tail" ok ok ;;
+esac
+
+# 目标即根时只解析一次
+out=$(sh -c "realpath '$ROOT/ws' 2>/dev/null || echo __SSHFOX_UNRESOLVED__")
+lines=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+check "canonicalize root-only is single line" 1 "$lines"
+
+# 10. RemoteFile.readCommand:大小判定与内容读取合并成一条
+rf="$ROOT/ws/read.txt"
+printf 'hello 世界' > "$rf"
+expected_sz=$(wc -c < "$rf" | tr -d ' ')
+out=$(sh -c "sz=\$(wc -c < '$rf' | tr -d ' ') || exit 1; echo \"__SSHFOX_SIZE__:\$sz\"; if [ \"\$sz\" -le 1000 ]; then base64 < '$rf'; fi")
+case "$out" in "__SSHFOX_SIZE__:$expected_sz"*) check "read command emits size marker" ok ok ;; *) check "read command emits size marker" ok "BAD: $out" ;; esac
+body=$(printf '%s\n' "$out" | tail -n +2 | tr -d '\n')
+check "read command body decodes" "hello 世界" "$(printf '%s' "$body" | base64 -d)"
+
+# 超限时只回大小,不传正文(否则几十 MB 会被拖过手机网络)
+out=$(sh -c "sz=\$(wc -c < '$rf' | tr -d ' ') || exit 1; echo \"__SSHFOX_SIZE__:\$sz\"; if [ \"\$sz\" -le 2 ]; then base64 < '$rf'; fi")
+lines=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+check "read command withholds body when too large" 1 "$lines"
+
+# 文件不存在时必须非零退出,不能把 stderr 当成内容
+sh -c "sz=\$(wc -c < '$ROOT/ws/nope.txt') || exit 1; echo ok" >/dev/null 2>&1
+check "read command fails on missing file" 1 "$?"
+
+# 11. RemoteFile.commitCommand:解码 + 字节校验 + 覆盖 + 清理,一条命令
+payload='patched 内容 with $(dollar) and `tick`'
+b64file="$ROOT/up.b64"; binfile="$ROOT/up.bin"; dst="$ROOT/ws/commit.txt"
+printf 'original' > "$dst"
+printf '%s' "$payload" | base64 | tr -d '\n' > "$b64file"
+n=$(printf '%s' "$payload" | wc -c | tr -d ' ')
+sh -c "
+if base64 -d < '$b64file' > '$binfile' 2>/dev/null || base64 -D < '$b64file' > '$binfile' 2>/dev/null; then
+  actual=\$(wc -c < '$binfile' | tr -d ' ')
+  if [ \"\$actual\" = \"$n\" ]; then
+    if cat '$binfile' > '$dst'; then echo '__SSHFOX_WROTE_OK__'; else echo 'write failed'; fi
+  else
+    echo \"__SSHFOX_SIZE_MISMATCH__:\$actual\"
+  fi
+else
+  echo '__SSHFOX_DECODE_FAILED__'
+fi
+rm -f '$b64file' '$binfile' 2>/dev/null
+" > "$ROOT/commit.out"
+check "commit writes payload" "$payload" "$(cat "$dst")"
+case "$(cat "$ROOT/commit.out")" in *__SSHFOX_WROTE_OK__*) check "commit reports ok" ok ok ;; *) check "commit reports ok" ok "BAD: $(cat "$ROOT/commit.out")" ;; esac
+[ -f "$b64file" ] || [ -f "$binfile" ]; check "commit cleans temp files" 1 "$?"
+
+# 字节数不符时必须放弃写入,目标文件保持原样
+printf 'keepme' > "$dst"
+printf '%s' "$payload" | base64 | tr -d '\n' > "$b64file"
+sh -c "
+if base64 -d < '$b64file' > '$binfile' 2>/dev/null || base64 -D < '$b64file' > '$binfile' 2>/dev/null; then
+  actual=\$(wc -c < '$binfile' | tr -d ' ')
+  if [ \"\$actual\" = \"999999\" ]; then cat '$binfile' > '$dst'; echo ok; else echo \"__SSHFOX_SIZE_MISMATCH__:\$actual\"; fi
+else
+  echo '__SSHFOX_DECODE_FAILED__'
+fi
+rm -f '$b64file' '$binfile' 2>/dev/null
+" > "$ROOT/commit2.out"
+check "commit aborts on size mismatch" "keepme" "$(cat "$dst")"
+case "$(cat "$ROOT/commit2.out")" in *__SSHFOX_SIZE_MISMATCH__*) check "commit reports mismatch" ok ok ;; *) check "commit reports mismatch" ok "BAD" ;; esac
+
+# 12. PatchTool 备份目录:700 权限、自忽略 .gitignore、滚动清理
+bdir="$ROOT/ws/.sshfox/backups"
+src="$ROOT/ws/read.txt"
+sh -c "mkdir -p -m 700 '$bdir' && { [ -f '$bdir/.gitignore' ] || printf '*\n' > '$bdir/.gitignore'; } && cp -p '$src' '$bdir/1-aaa-read.txt'"
+perm=$(ls -ld "$bdir" | cut -c1-10)
+check "backup dir is 700" "drwx------" "$perm"
+check "backup dir self-ignores" "*" "$(cat "$bdir/.gitignore")"
+# 造 5 个备份,只保留最近 3 份(生产是 50,这里缩小验证逻辑)
+i=1; while [ $i -le 5 ]; do printf 'x' > "$bdir/bak$i"; sleep 0.05; i=$((i+1)); done
+sh -c "(cd '$bdir' && ls -1t 2>/dev/null | grep -v '^\.gitignore\$' | tail -n +4 | while IFS= read -r f; do rm -f -- \"\$f\"; done) 2>/dev/null; true"
+kept=$(ls -1 "$bdir" | grep -v '^\.gitignore$' | wc -l | tr -d ' ')
+check "backup rotation keeps newest N" 3 "$kept"
+check "backup rotation spares .gitignore" 1 "$([ -f "$bdir/.gitignore" ] && echo 1 || echo 0)"
+
+# 13. RemoteTaskStore:同步目录与列表(用隔离的 HOME,不碰真实家目录)
+FAKEHOME="$ROOT/home"; mkdir -p "$FAKEHOME"
+home_out=$(HOME="$FAKEHOME" sh -c 'mkdir -p -m 700 "$HOME/.sshfox/tasks" && printf "%s" "$HOME"')
+check "sync ensureDirectory returns home" "$FAKEHOME" "$home_out"
+perm=$(ls -ld "$FAKEHOME/.sshfox/tasks" | cut -c1-10)
+check "sync dir is 700" "drwx------" "$perm"
+
+# 目录为空时必须安静返回空,不能让通配符泄漏成字面量
+out=$(HOME="$FAKEHOME" sh -c 'for f in "$HOME"/.sshfox/tasks/*.meta.json; do [ -f "$f" ] || continue; printf "\n===SSHFOX_TASK_META===\n"; cat "$f"; done 2>/dev/null | head -c 400000')
+check "sync list is empty before first push" "" "$out"
+
+printf '{"schema":1,"title":"甲"}' > "$FAKEHOME/.sshfox/tasks/a.meta.json"
+printf '{"schema":1,"title":"乙"}' > "$FAKEHOME/.sshfox/tasks/b.meta.json"
+printf 'FULLTRANSCRIPT' > "$FAKEHOME/.sshfox/tasks/a.json"
+out=$(HOME="$FAKEHOME" sh -c 'for f in "$HOME"/.sshfox/tasks/*.meta.json; do [ -f "$f" ] || continue; printf "\n===SSHFOX_TASK_META===\n"; cat "$f"; done 2>/dev/null | head -c 400000')
+n=$(printf '%s' "$out" | grep -c '===SSHFOX_TASK_META===')
+check "sync list finds both metas" 2 "$n"
+case "$out" in *FULLTRANSCRIPT*) check "sync list excludes full transcripts" ok "LEAKED full text into list" ;; *) check "sync list excludes full transcripts" ok ok ;; esac
+
 echo ""
 echo "=== $PASS passed, $FAIL failed ==="
 rm -rf "$ROOT"

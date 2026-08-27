@@ -26,9 +26,14 @@ enum RemoteFile {
     ///
     /// `wc -c` 失败(文件不存在/无权限)时直接退出,不再尝试 base64;
     /// 超过上限时只回大小、不传内容,避免把几十 MB 拽过手机网络。
+    /// ⚠️ `| tr -d ' '` 不能省。BSD 的 `wc` 会把数字右对齐补空格
+    /// (macOS 上 `wc -c < f` 输出 `"       5"`),GNU 的不补。
+    /// 少了它,连 Mac mini 时 `read_file` / `apply_patch` / `load_skill`
+    /// 会全部误报「无法读取文件」——而 Mac mini 恰恰是这个产品的头号目标机器。
+    /// 真机 shell 测试(`tests/shell/run_tests.sh` 第 10 组)会守住这一条。
     static func readCommand(path: String, maxBytes: Int) -> String {
         let quoted = shellQuoted(path)
-        return "sz=$(wc -c < \(quoted)) || exit 1; "
+        return "sz=$(wc -c < \(quoted) | tr -d ' ') || exit 1; "
             + "echo \"\(sizeMarker)$sz\"; "
             + "if [ \"$sz\" -le \(maxBytes) ]; then base64 < \(quoted); fi"
     }
@@ -54,7 +59,9 @@ enum RemoteFile {
         guard let markerRange = trimmed.range(of: sizeMarker) else {
             return .unreadable(trimmed)
         }
-        let afterMarker = trimmed[markerRange.upperBound...]
+        // 命令里已经 tr 掉空格了,这里再宽容一次:不同实现的 wc 对齐方式不一样,
+        // 解析层不该因为多几个空格就把整份文件判成读不出来。
+        let afterMarker = trimmed[markerRange.upperBound...].drop { $0 == " " || $0 == "\t" }
         let digits = afterMarker.prefix { $0.isNumber }
         guard let size = Int(digits) else {
             return .unreadable(trimmed)

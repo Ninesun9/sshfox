@@ -17,6 +17,10 @@ struct ServerDetailView: View {
     @State private var showingTerminal = false
     @State private var showingEdit = false
     @State private var pickingWorkspace = false
+    @State private var remoteTasks: [RemoteTaskStore.Meta]?
+    @State private var loadingRemoteTasks = false
+    @State private var remoteTaskError: String?
+    @State private var pullingTaskID: UUID?
 
     /// 始终以数据库里的最新记录为准:编辑连接、TOFU 采集指纹之后,
     /// 传进来的这份 `host` 就是旧快照了。
@@ -57,6 +61,8 @@ struct ServerDetailView: View {
             } footer: {
                 Text("在这台服务器上挑一个项目目录。AI 的所有文件操作都被限制在所选目录之内。")
             }
+
+            remoteTasksSection
 
             connectionSection
         }
@@ -139,6 +145,130 @@ struct ServerDetailView: View {
         path.append(.task(taskID: task.id))
     }
 
+    // MARK: - 服务器上的任务(跨设备接续)
+
+    /// 刻意做成**按需加载**而不是进页面就拉。
+    ///
+    /// 大多数时候用户进详情页是要看状态或开终端,不是来找旧任务的。
+    /// 自动拉一次等于给每次进页面加一趟往返,换来一个多数时候没人看的列表。
+    @ViewBuilder
+    private var remoteTasksSection: some View {
+        if live.syncsTasksToServer {
+            Section {
+                if let remoteTasks {
+                    if remoteTasks.isEmpty {
+                        Text("这台服务器上还没有同步过的任务。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(remoteTasks) { meta in
+                        RemoteTaskRow(
+                            meta: meta,
+                            existsLocally: db.tasks.contains { $0.id == meta.taskID },
+                            isPulling: pullingTaskID == meta.taskID
+                        ) {
+                            Task { await pull(meta) }
+                        }
+                    }
+                }
+
+                Button {
+                    Task { await loadRemoteTasks() }
+                } label: {
+                    if loadingRemoteTasks {
+                        HStack { ProgressView(); Text("正在读取…") }
+                    } else {
+                        Label(
+                            remoteTasks == nil ? "查看服务器上的任务" : "刷新",
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                }
+                .disabled(loadingRemoteTasks)
+
+                if let remoteTaskError {
+                    Text(remoteTaskError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } header: {
+                Text("服务器上的任务")
+            } footer: {
+                Text("其他设备同步上来的任务会出现在这里,拉下来就能接着聊。工作区按远端路径认领,本机没有的会自动补上。")
+            }
+        }
+    }
+
+    private func loadRemoteTasks() async {
+        loadingRemoteTasks = true
+        remoteTaskError = nil
+        defer { loadingRemoteTasks = false }
+        guard let secret = appState.hostSecret(for: live) else {
+            remoteTaskError = "找不到该主机的凭据。"
+            return
+        }
+        let ssh = await appState.sshSessions.service(for: live, secret: secret)
+        do {
+            remoteTasks = try await RemoteTaskStore.list(ssh: ssh)
+        } catch {
+            remoteTaskError = error.localizedDescription
+        }
+    }
+
+    /// 拉一条远端任务到本机。
+    ///
+    /// 本地已有同一个任务时**合并**而不是覆盖:转录是只追加的,
+    /// 取公共前缀加两边的尾巴就不会丢消息(见 `RemoteTaskStore.mergeTranscripts`)。
+    private func pull(_ meta: RemoteTaskStore.Meta) async {
+        pullingTaskID = meta.taskID
+        remoteTaskError = nil
+        defer { pullingTaskID = nil }
+
+        guard let secret = appState.hostSecret(for: live) else {
+            remoteTaskError = "找不到该主机的凭据。"
+            return
+        }
+        let ssh = await appState.sshSessions.service(for: live, secret: secret)
+        do {
+            let record = try await RemoteTaskStore.pull(taskID: meta.taskID, ssh: ssh)
+            // 跨设备靠**路径**认工作区:同一个目录在另一台设备上是另一个 UUID。
+            let workspace = db.workspaces.first {
+                $0.hostID == live.id && $0.remotePath == record.workspacePath
+            } ?? {
+                let created = Workspace(
+                    hostID: live.id,
+                    name: record.workspaceName,
+                    remotePath: record.workspacePath,
+                    gitRoot: record.gitRoot
+                )
+                db.upsertWorkspace(created)
+                return created
+            }()
+
+            let merged = RemoteTaskStore.mergeTranscripts(
+                local: db.loadTranscript(taskID: record.taskID),
+                remote: record.messages
+            )
+            db.saveTranscript(merged, taskID: record.taskID)
+
+            var task = db.tasks.first { $0.id == record.taskID }
+                ?? TaskRecord(id: record.taskID, workspaceID: workspace.id, title: record.title)
+            task.workspaceID = workspace.id
+            if task.title.isEmpty { task.title = record.title }
+            task.tokensIn = record.tokensIn
+            task.tokensOut = record.tokensOut
+            task.enabledSkillKeys = record.enabledSkillKeys
+            // 拉下来的任务一律是暂停态:那台设备上的 AgentRuntime 不在这里,
+            // 直接标成「执行中」会是个谎。用户发下一条消息就会重新起来。
+            task.status = .paused
+            db.upsertTask(task)
+
+            path.append(.task(taskID: task.id))
+        } catch {
+            remoteTaskError = error.localizedDescription
+        }
+    }
+
     // MARK: - 连接
 
     private var connectionSection: some View {
@@ -179,6 +309,40 @@ struct ServerDetailView: View {
         } header: {
             Text("连接")
         }
+    }
+}
+
+// MARK: - 远端任务行
+
+private struct RemoteTaskRow: View {
+    let meta: RemoteTaskStore.Meta
+    let existsLocally: Bool
+    let isPulling: Bool
+    let onPull: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(meta.displayTitle)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                Text("\(meta.workspaceName) · \(meta.messageCount) 条消息")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("来自 \(meta.deviceLabel) · \(meta.updatedAt.formatted(.relative(presentation: .named)))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 0)
+            if isPulling {
+                ProgressView().controlSize(.small)
+            } else {
+                Button(existsLocally ? "合并" : "拉取") { onPull() }
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.bordered)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
