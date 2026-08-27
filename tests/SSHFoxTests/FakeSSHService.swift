@@ -12,11 +12,18 @@ final class FakeSSHService: SSHService, @unchecked Sendable {
         self.responses = responses
     }
 
+    /// 未命中时的兜底结果。
+    ///
+    /// 有些命令含随机成分(比如后台 Job 的 id、上传用的临时文件名),
+    /// 没法提前按原文登记。这时给一个兜底成功结果,让测试能走到后面的断言。
+    var defaultResult: CommandResult?
+
     func run(_ command: String, cwd: String?, timeout: TimeInterval) async throws -> CommandResult {
         executed.append(command)
         if let output = responses[command] {
             return CommandResult(output: output, exitCode: 0)
         }
+        if let defaultResult { return defaultResult }
         return CommandResult(output: "no such response: \(command)", exitCode: 1)
     }
 

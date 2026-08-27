@@ -18,7 +18,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 ```
 
 只跑纯逻辑测试用 `build test`；测试在 `tests/SSHFoxTests/`（PathGuard / PolicyEngine / SSE 解码 / 退出码解析 / 上下文裁剪），不需要真机、不发网络请求。
-另有 shell 层验证脚本 `tests/shell/run_tests.sh`，在任意 Linux/macOS 上 `sh` 直接跑。
+另有 shell 层验证脚本 `tests/shell/run_tests.sh`（44 项），在任意 Linux/macOS 上 `sh` 直接跑，也可以 `./testlab/run_remote_tests.sh` 送到测试机上跑。**两个平台都要跑**——BSD 与 GNU 的 `wc`／`realpath` 行为不同，只跑一边会漏。单元测试喂的是手工构造的字符串，验不出命令在真 shell 上跑不跑得通；已经这样逮到过两个真 bug。
 
 ---
 
@@ -73,6 +73,12 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 8b. **`apply_patch` 的备份写在工作区 `.sshfox/backups`，不是 `/tmp`。** `/tmp` 在多用户服务器上共享，默认 umask 下备份对其他用户可读，固定名字还可能被抢先创建成符号链接。目录用 `mkdir -m 700`，里面放一个内容为 `*` 的 `.gitignore` 让它对 git 隐身，并滚动保留最近 50 份。`.sshfox` 也在 `grepExcludeDirectories` 里，否则 `search_files` 会命中备份里的旧副本。
 
+8c. **后台 Job 在 `~/.sshfox/jobs`，不是 `/tmp`；命令必须包在子 shell 里。** Job 的全部意义是"活得比这次连接久"，放 `/tmp` 与之相抵：重启清空、tmp 清理器几天扫掉日志、多用户机器上构建输出对别人可读。
+
+   `inner` 写成 `( <命令> ); echo $? > exit-code`，那对括号不能去掉——写成 `<命令>; echo $?` 的话，任何以 `exit` 结尾的命令（`pytest || exit 1`、脚本末尾的 `exit 0`）会直接终止 shell，退出码永远不落盘，Job 永久停在「状态未知」。真机 shell 测试第 14 组守着这一条。
+
+   Job 启动后通过 `ToolContext.onJobStarted` 回调登记进 `jobs.json`（工具层不认识数据库，taskID 只有 `TaskChatViewModel` 知道）。UI 显示的是**最后已知状态**，刷新走 `JobTools.statusCommand` 一条命令查全部——不要改成逐个 job 查询。
+
 9. **`TerminalAccessoryBar` 必须用 `autoresizingMask = .flexibleHeight`**，不能关掉 autoresizing 改用约束，否则键盘上方会塌成 0 高。
 
 10. 所有面向用户的文案是**中文**，代码注释也是中文。保持一致。
@@ -93,7 +99,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 SSHFox/
   App/            入口、AppState（依赖容器 + MainTab 选页）、RootTabView（四页）
   Core/
-    Domain/       SSHHost / Workspace / TaskRecord / ProviderMessage
+    Domain/       SSHHost / Workspace / TaskRecord / JobRecord / ProviderMessage
     Persistence/  JSONStore + AppDatabase（本地优先，无后端）
     Security/     KeychainStore（凭据）+ AppLock（Face ID / 隐私遮挡）
     SSH/          SSHService 协议 + Citadel 实现（唯一依赖点）+ HostKeyUtil

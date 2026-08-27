@@ -34,6 +34,7 @@ func taskLocationText(_ task: TaskRecord, in db: AppDatabase) -> String {
 /// 服务器详情页里用的任务行:不带位置。
 /// 那一页本身就属于某台机器的某个工作区分组,再写一遍是噪音。
 struct TaskRowView: View {
+    @EnvironmentObject private var db: AppDatabase
     let task: TaskRecord
 
     var body: some View {
@@ -43,6 +44,7 @@ struct TaskRowView: View {
                 .lineLimit(2)
             HStack(spacing: 8) {
                 StatusBadge(status: task.status)
+                RunningJobsBadge(taskID: task.id)
                 Spacer()
                 Text(task.updatedAt.formatted(.relative(presentation: .named)))
                     .font(.caption2)
@@ -67,6 +69,7 @@ struct TaskLocationRowView: View {
                 .lineLimit(2)
             HStack(spacing: 8) {
                 StatusBadge(status: task.status)
+                RunningJobsBadge(taskID: task.id)
                 Text(taskLocationText(task, in: db))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -85,5 +88,35 @@ struct TaskLocationRowView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// 任务行上的后台 Job 标记。
+///
+/// 显示的是**本地登记的最后已知状态**,不查服务器——任务列表必须保持零网络。
+/// 所以这里只回答"我起过、上次看还在跑",要确认现在到底如何,
+/// 去服务器详情页点一下「刷新状态」。失败过的也标出来:
+/// Job 跑挂了原本除了翻对话没有别的地方能看见。
+private struct RunningJobsBadge: View {
+    @EnvironmentObject private var db: AppDatabase
+    let taskID: UUID
+
+    var body: some View {
+        let jobs = db.jobs(taskID: taskID)
+        let running = jobs.filter { $0.state.isActive }.count
+        let failed = jobs.filter(\.didFail).count
+
+        HStack(spacing: 6) {
+            if running > 0 {
+                Label("\(running) 个后台任务", systemImage: "circle.dotted")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.blue)
+            }
+            if failed > 0 {
+                Label("\(failed) 个失败", systemImage: "xmark.circle")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.red)
+            }
+        }
     }
 }
