@@ -52,7 +52,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 4b. **改密码/私钥/重置 Host Key 后必须 `dropSession`。** 凭据在 Keychain，会话里缓存了旧 secret；`setHostSecret` / `resetHostKey` 已联动丢弃会话，`SSHSessionManager` 也会比较 secret。不要绕开这层直接写 Keychain。
 
-4c. **服务器列表页（第一页）不许发任何 SSH 请求。** 卡片上每一项都来自本地：连接状态是 `SSHSessionManager.connectedHostIDs()` 的内存快照、上次连接是 `SSHHost` 已有字段、工作区与任务从数据库聚合。机器指标只在**服务器详情页**采集（`ServerMetricsSection`，2 秒轮询，随页面消失而停）。不要为了"顺手看一眼负载"在列表页偷偷拉一次——一台连不上就要处理超时与失败态，多台就要处理并发，再为了冷启动不空白加缓存，一路滑到不必要的复杂度。要么在详情页拉，要么不拉。
+4c. **服务器列表页（第一页）不许发任何 SSH 请求。** 卡片上每一项都来自本地：连接状态是 `SSHSessionManager.connectedHostIDs()` 的内存快照、上次连接是 `SSHHost` 已有字段、工作区与任务从数据库聚合。机器指标只在**服务器详情页**采集（`ServerMetricsModel`，2 秒轮询，由详情页的 `.task` 驱动，随页面消失而停）。监控被拆成两段渲染——概览（到系统负载为止）在终端与工作台之上，流量与趋势图在其下——所以状态必须由 `@StateObject` 持有在详情页，**不能退回视图内的 @State**：那会变成两个各自采集的实例，每 2 秒发两条命令。不要为了"顺手看一眼负载"在列表页偷偷拉一次——一台连不上就要处理超时与失败态，多台就要处理并发，再为了冷启动不空白加缓存，一路滑到不必要的复杂度。要么在详情页拉，要么不拉。
 
 4d. **导航路由只存 id，不存值。** `ServerRoute` 是 `.server(hostID:)` / `.task(taskID:)`，任务页的栈直接用 `taskID`。`SSHHost` / `TaskRecord` 是值类型，放进导航路径后用户在详情页改了名字，路径里那份就成了旧快照；存 id 在目标页现查，顺带能优雅处理"页面还开着但对象已被删除"。
 
