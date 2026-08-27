@@ -144,8 +144,9 @@ enum JSONStore {
             try FileManager.default.moveItem(at: url, to: backup)
             return backup
         } catch {
+            // Set.insert 返回 (inserted:memberAfterInsert:),不丢掉的话 withLock 的返回值会告警。
             protectionLock.withLock {
-                writeProtectedFilenames.insert(url.lastPathComponent)
+                _ = writeProtectedFilenames.insert(url.lastPathComponent)
             }
             return nil
         }
