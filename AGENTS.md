@@ -52,11 +52,16 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 4b. **改密码/私钥/重置 Host Key 后必须 `dropSession`。** 凭据在 Keychain，会话里缓存了旧 secret；`setHostSecret` / `resetHostKey` 已联动丢弃会话，`SSHSessionManager` 也会比较 secret。不要绕开这层直接写 Keychain。
 
+4c. **服务器列表页（第一页）不许发任何 SSH 请求。** 卡片上每一项都来自本地：连接状态是 `SSHSessionManager.connectedHostIDs()` 的内存快照、上次连接是 `SSHHost` 已有字段、工作区与任务从数据库聚合。机器指标只在**服务器详情页**采集（`ServerMetricsSection`，2 秒轮询，随页面消失而停）。不要为了"顺手看一眼负载"在列表页偷偷拉一次——一台连不上就要处理超时与失败态，多台就要处理并发，再为了冷启动不空白加缓存，一路滑到不必要的复杂度。要么在详情页拉，要么不拉。
+
+4d. **导航路由只存 id，不存值。** `ServerRoute` 是 `.server(hostID:)` / `.task(taskID:)`。`SSHHost` / `TaskRecord` 是值类型，放进导航路径后用户在详情页改了名字，路径里那份就成了旧快照；存 id 在目标页现查，顺带能优雅处理"页面还开着但对象已被删除"。
+
 5. **SwiftUI 视图必须用 `@ObservedObject` / `@StateObject` 持有 ViewModel，不能当普通参数传。** 曾经因为把 `TaskChatViewModel` 当函数参数传给子视图，导致新消息、流式正文、**权限审批卡片**全都不刷新——审批卡片不渲染时 `AgentRuntime` 会永远挂在 `CheckedContinuation` 上，表现为任务假死。见 `Features/Tasks/TaskChatView.swift` 顶部注释。
 
 6. **exec 与 PTY 是两条独立 SSH 连接**（`CitadelSSHService` 内部）。命令超时必须 `close()` 连接才能解除 NIO 阻塞，共用一条会掐断用户正开着的终端。不要合并。
 
-6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。工具调用与 `ServerMonitorView` 的 2 秒轮询共用 exec 连接，冷启动即触发。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。
+6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。
+   按当前架构这更接近保险而非止血——工具调用是串行的，监控与对话也不会同时开着；它真正会被踩到是在 P1「`AgentRuntime` 提升到 `AppState`、多任务并行」之后。不要因为"现在触发不了"就把它改回简单写法。
 
 7. **裁剪上下文时不能删除 tool 消息**，只能截断正文。OpenAI 兼容接口要求每个 `assistant.tool_calls` 都有配对的 tool 结果，少一条整轮请求会被拒绝。见 `AgentRuntime.pruneForRequest`。
 
@@ -95,7 +100,11 @@ SSHFox/
     Policy/       PolicyEngine 权限判定
     Tools/        ToolRouter + PathGuard + RemoteFile（远端读写共用层）
                   + File/Exec/Patch/CreateFile/Job 各工具
-  Features/       Hosts / Workspaces / Tasks / Terminal / DiffViewer / Settings / Onboarding
+  Features/
+    Hosts/        ServerListView（第一页）+ ServerDetailView + ServerMetricsSection + HostEditView
+    Workspaces/   RemoteDirectoryPickerView（选工作区目录）
+    Tasks/        TaskChatView + TaskChatViewModel + ChatComponents
+    Terminal / DiffViewer / Skills / Settings / Onboarding
 tests/SSHFoxTests/  纯逻辑单元测试
 ```
 
@@ -105,7 +114,7 @@ tests/SSHFoxTests/  纯逻辑单元测试
 
 ### Skills（混合模式）
 
-- **本机**：`skills.json`（`AppDatabase.localSkills`），设置页 CRUD；`enabledByDefault` 在任务 `enabledSkillKeys == nil` 时自动启用。
+- **本机**：`skills.json`（`AppDatabase.localSkills`），第二页 Skills Tab 里 CRUD（**唯一入口**，设置里那条已删）；`enabledByDefault` 在任务 `enabledSkillKeys == nil` 时自动启用。内置 skill 见 `BuiltinSkills`，首次启动播种一次，默认都不自动启用。
 - **工作区**：扫描 `{workspace}/.agents/skills|/.claude/skills|/.grok/skills|/skills/**/SKILL.md`；任务里勾选或模型 `load_skill`。
 - **任务字段**：`TaskRecord.enabledSkillKeys`：`nil`=本机默认，`[]`=全关，非空=显式键列表（`local:<uuid>` / `ws:<相对路径>`）。
 - **注入**：`SystemPrompt.build(..., skills:)` + `SkillCatalog` 预算截断；改 skill 后 `TaskChatViewModel` 会丢弃 runtime 以便下次带新 context。
@@ -125,6 +134,7 @@ tests/SSHFoxTests/  纯逻辑单元测试
 **P1 — 已知欠账**
 
 4. `AgentRuntime` 提升到 `AppState` 按 taskID 复用，让任务在离开页面后继续执行。当前是绑在 `TaskChatViewModel` 上，退出页面即 `detach()` 并把状态收敛为 paused（冷启动时 `AppDatabase.reconcileInterruptedTasks()` 兜底）。
+   **这条会顺带点亮第一页的「需要你处理」**：`waitingApproval` 现在只在对话页开着时存在，所以"任务在另一台服务器上等你确认"这个场景今天不可能出现，那一条目前只能靠 `failed` 撑着。`tasksNeedingAttention` 里的分支已经写好，运行时一改就会自动生效，不用动 UI。
 5. stdout / stderr 分离。当前在 shell 层用 `2>&1` 合并，架构文档要求分离。
 6. 更强的上下文压缩（例如让模型做阶段性总结），当前只是把较早的工具结果正文截断到 400 字。
 7. 网络切换 / 锁屏后的 SSH 会话失效表现实测，必要时给 `SSHSessionManager` 加失效重建。

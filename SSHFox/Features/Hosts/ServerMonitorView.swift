@@ -39,15 +39,28 @@ struct ServerMetricsSection: View {
                 trafficChart
             } else if errorMessage == nil {
                 ProgressView("正在连接服务器…")
-                    .frame(maxWidth: .infinity, minHeight: 200)
+                    .frame(maxWidth: .infinity, minHeight: 120)
             }
 
             if let errorMessage {
-                ContentUnavailableView(
-                    "监控暂时不可用",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(errorMessage)
-                )
+                // 刻意用一行紧凑提示,而不是 ContentUnavailableView。
+                // 这是嵌在详情页里的一个区块,不是整屏空状态:
+                // 连不上的时候用户多半正想去下面开终端排查,
+                // 撑开一屏高度只会把工作台和终端按钮推到看不见的地方。
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("监控暂时不可用")
+                            .font(.subheadline.weight(.medium))
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
             }
         }
         .task { await monitorLoop() }
