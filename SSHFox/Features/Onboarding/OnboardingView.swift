@@ -126,8 +126,16 @@ struct OnboardingView: View {
         !db.hosts.isEmpty && !db.modelConfigs.isEmpty && !db.workspaces.isEmpty
     }
 
+    /// 收尾要把用户送到第一个真实动作上。
+    ///
+    /// 原来这里只是 dismiss,用户刚配完主机、模型、工作区,抬头看到的却是一个空列表,
+    /// 还得自己找入口。现在如果已经加了服务器,就直接落到它的详情页——
+    /// 那里有终端、有工作区、有「新任务」。
     private func finish() {
         UserDefaults.standard.set(true, forKey: "sshfox.onboarded")
+        if let host = db.hosts.first {
+            appState.pendingServerID = host.id
+        }
         dismiss()
     }
 

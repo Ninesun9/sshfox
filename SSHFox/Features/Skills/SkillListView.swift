@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Skill 库主页(独立 Tab;设置里也保留入口)。
+/// Skill 库主页。第二页,也是这个库唯一的入口——设置里那条重复入口已经删掉,
+/// 一个对象只有一个家(两个入口意味着两条独立导航栈,状态互相不可预期)。
 struct SkillListView: View {
     @EnvironmentObject private var db: AppDatabase
     @State private var editing: LocalSkill?

@@ -8,6 +8,13 @@ final class AppState: ObservableObject {
     let keychain: KeychainStore
     let sshSessions: SSHSessionManager
 
+    /// 请求第一页打开某台服务器的详情。
+    ///
+    /// 用来把引导流程的收尾接到真实动作上:三步清单勾完之后,原本只是 dismiss 回一个空列表,
+    /// 用户还得自己找入口。现在直接落在刚配好的那台机器上。
+    /// 存 UUID 而不是导航路由,免得 App 层反过来依赖 Features 层的类型。
+    @Published var pendingServerID: UUID?
+
     init() {
         let keychain = KeychainStore(service: "dev.ninesun.sshfox")
         self.keychain = keychain
