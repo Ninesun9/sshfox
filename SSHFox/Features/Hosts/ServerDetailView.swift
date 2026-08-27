@@ -25,6 +25,16 @@ struct ServerDetailView: View {
     @State private var killingJobID: String?
     @State private var jobError: String?
 
+    /// 监控状态由详情页持有:概览与流量被拆成两段渲染(中间夹着终端和工作台),
+    /// 两段必须共用同一份轮询数据,否则会变成每 2 秒两条 SSH 命令。
+    @StateObject private var metrics: ServerMetricsModel
+
+    init(host: SSHHost, path: Binding<[ServerRoute]>) {
+        self.host = host
+        self._path = path
+        self._metrics = StateObject(wrappedValue: ServerMetricsModel(host: host))
+    }
+
     /// 始终以数据库里的最新记录为准:编辑连接、TOFU 采集指纹之后,
     /// 传进来的这份 `host` 就是旧快照了。
     private var live: SSHHost { db.host(id: host.id) ?? host }
@@ -35,8 +45,11 @@ struct ServerDetailView: View {
 
     var body: some View {
         List {
+            // 顺序是刻意的:一眼要看的指标(到系统负载为止)在最上,
+            // 紧接着是可操作的东西——终端与工作台,
+            // 流量数值和两张趋势图加起来接近一屏高、又不是每次都读,放到它们之后。
             Section {
-                ServerMetricsSection(host: live)
+                ServerMetricsOverviewSection(model: metrics)
                     .listRowInsets(EdgeInsets(top: 12, leading: 0, bottom: 12, trailing: 0))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -65,6 +78,17 @@ struct ServerDetailView: View {
                 Text("在这台服务器上挑一个项目目录。AI 的所有文件操作都被限制在所选目录之内。")
             }
 
+            // 连不上时整节不渲染:只让内部返回空视图的话,
+            // Section 本身还在,List 里会多出一条空白行。
+            if metrics.hasSnapshot {
+                Section {
+                    ServerMetricsTrafficSection(model: metrics)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+            }
+
             jobsSection
 
             remoteTasksSection
@@ -73,6 +97,8 @@ struct ServerDetailView: View {
         }
         .navigationTitle(live.name)
         .navigationBarTitleDisplayMode(.inline)
+        // 轮询绑在页面上,离开即取消。
+        .task { await metrics.run(appState: appState) }
         .sheet(isPresented: $showingTerminal) {
             NavigationStack { ConsoleView(host: live) }
         }

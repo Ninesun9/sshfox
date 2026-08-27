@@ -1,190 +1,43 @@
 import SwiftUI
 import Charts
 
-/// 服务器实时状态区。
+/// 服务器实时状态的采集与状态持有。
 ///
 /// 这是**整个 App 里唯一主动发起连接去采数据的地方**:服务器列表页是纯本地渲染,
-/// 只有用户点进某台机器才会连上去,并随页面消失停止轮询(见动线设计)。
+/// 只有用户点进某台机器才会连上去,并随页面消失停止轮询(见 AGENTS.md 硬约束 4c)。
 ///
-/// 刻意做成可嵌入的区块而不是一个独立页面:它没有自己的 ScrollView、导航标题和工具栏,
-/// 由 `ServerDetailView` 提供外层容器。原本它是个完整页面,但全工程没有任何地方能打开它。
-struct ServerMetricsSection: View {
-    @EnvironmentObject private var appState: AppState
+/// 为什么是一个 ObservableObject 而不是把 @State 塞在视图里:
+/// 监控被拆成了**两段**渲染——概览(系统负载及以上)在上,流量与趋势图在下,
+/// 中间夹着「打开终端」和工作台。两段共用同一份轮询数据;
+/// 状态若留在视图里,就会变成两个各自采集的实例,等于每 2 秒发两条 SSH 命令。
+@MainActor
+final class ServerMetricsModel: ObservableObject {
+    @Published private(set) var snapshot: ServerSnapshot?
+    @Published private(set) var history: [MonitorPoint] = []
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var refreshing = false
 
     let host: SSHHost
+    let refreshInterval: TimeInterval = 2
 
-    @State private var snapshot: ServerSnapshot?
-    @State private var previousCounters: ServerCounters?
-    @State private var history: [MonitorPoint] = []
-    @State private var errorMessage: String?
-    @State private var refreshing = false
+    /// 供详情页判断要不要整节渲染。空 Section 在 List 里会留下一条空白行。
+    var hasSnapshot: Bool { snapshot != nil }
 
-    private let refreshInterval: TimeInterval = 2
+    private var previousCounters: ServerCounters?
 
-    var body: some View {
-        VStack(spacing: 16) {
-            statusHeader
-
-            if let snapshot {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                    MetricCard(title: "CPU", value: snapshot.cpuPercent.formatted(.number.precision(.fractionLength(1))) + "%", detail: "系统负载", icon: "cpu", tint: .blue)
-                    MetricCard(title: "内存", value: percent(snapshot.memoryUsed, snapshot.memoryTotal), detail: "\(bytes(snapshot.memoryUsed)) / \(bytes(snapshot.memoryTotal))", icon: "memorychip", tint: .purple)
-                    MetricCard(title: "磁盘", value: percent(snapshot.diskUsed, snapshot.diskTotal), detail: "\(bytes(snapshot.diskUsed)) / \(bytes(snapshot.diskTotal))", icon: "internaldrive", tint: .orange)
-                    MetricCard(title: "运行时间", value: uptime(snapshot.uptimeSeconds), detail: snapshot.osName, icon: "clock.arrow.circlepath", tint: .green)
-                }
-
-                loadCard(snapshot)
-                trafficCard(snapshot)
-                cpuChart
-                trafficChart
-            } else if errorMessage == nil {
-                ProgressView("正在连接服务器…")
-                    .frame(maxWidth: .infinity, minHeight: 120)
-            }
-
-            if let errorMessage {
-                // 刻意用一行紧凑提示,而不是 ContentUnavailableView。
-                // 这是嵌在详情页里的一个区块,不是整屏空状态:
-                // 连不上的时候用户多半正想去下面开终端排查,
-                // 撑开一屏高度只会把工作台和终端按钮推到看不见的地方。
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("监控暂时不可用")
-                            .font(.subheadline.weight(.medium))
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(14)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-            }
-        }
-        .task { await monitorLoop() }
+    init(host: SSHHost) {
+        self.host = host
     }
 
-    private var statusHeader: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(errorMessage == nil && snapshot != nil ? Color.green : Color.gray)
-                .frame(width: 9, height: 9)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(errorMessage == nil && snapshot != nil ? "实时监控中" : "等待数据")
-                    .font(.headline)
-                Text("每 \(Int(refreshInterval)) 秒刷新 · 离开本页即停止")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if refreshing && snapshot != nil {
-                ProgressView().controlSize(.small)
-            }
-            if let date = snapshot?.capturedAt {
-                Text(date, style: .time)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func loadCard(_ value: ServerSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("系统负载", systemImage: "gauge.with.dots.needle.50percent")
-                .font(.headline)
-            HStack {
-                loadValue("1 分钟", value.load1)
-                Spacer()
-                loadValue("5 分钟", value.load5)
-                Spacer()
-                loadValue("15 分钟", value.load15)
-            }
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func loadValue(_ label: String, _ value: Double) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(value.formatted(.number.precision(.fractionLength(2))))
-                .font(.title3.bold().monospacedDigit())
-            Text(label).font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func trafficCard(_ value: ServerSnapshot) -> some View {
-        HStack(spacing: 12) {
-            trafficValue("下载", value.receiveRate, "arrow.down.circle.fill", .blue)
-            Divider()
-            trafficValue("上传", value.transmitRate, "arrow.up.circle.fill", .green)
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func trafficValue(_ title: String, _ rate: Double, _ icon: String, _ color: Color) -> some View {
-        HStack {
-            Image(systemName: icon).font(.title2).foregroundStyle(color)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.caption).foregroundStyle(.secondary)
-                Text(bytesPerSecond(rate)).font(.headline.monospacedDigit())
-            }
-            Spacer()
-        }
-    }
-
-    private var cpuChart: some View {
-        chartContainer(title: "CPU 趋势", icon: "waveform.path.ecg") {
-            Chart(history) { point in
-                AreaMark(x: .value("时间", point.date), y: .value("CPU", point.cpu))
-                    .foregroundStyle(.blue.opacity(0.12))
-                LineMark(x: .value("时间", point.date), y: .value("CPU", point.cpu))
-                    .foregroundStyle(.blue)
-                    .interpolationMethod(.catmullRom)
-            }
-            .chartYScale(domain: 0...100)
-            .chartYAxis { AxisMarks(position: .leading, values: [0, 50, 100]) { value in AxisGridLine(); AxisValueLabel { if let number = value.as(Int.self) { Text("\(number)%") } } } }
-            .chartXAxis(.hidden)
-            .frame(height: 150)
-        }
-    }
-
-    private var trafficChart: some View {
-        chartContainer(title: "网络流量", icon: "network") {
-            Chart(history) { point in
-                LineMark(x: .value("时间", point.date), y: .value("下载", point.receiveRate))
-                    .foregroundStyle(by: .value("方向", "下载"))
-                LineMark(x: .value("时间", point.date), y: .value("上传", point.transmitRate))
-                    .foregroundStyle(by: .value("方向", "上传"))
-            }
-            .chartForegroundStyleScale(["下载": Color.blue, "上传": Color.green])
-            .chartXAxis(.hidden)
-            .chartYAxis { AxisMarks(position: .leading) { value in AxisGridLine(); AxisValueLabel { if let number = value.as(Double.self) { Text(shortBytes(number) + "/s") } } } }
-            .frame(height: 160)
-        }
-    }
-
-    private func chartContainer<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(title, systemImage: icon).font(.headline)
-            content()
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func monitorLoop() async {
+    /// 由 `ServerDetailView` 的 `.task` 驱动,页面消失即取消。
+    func run(appState: AppState) async {
         while !Task.isCancelled {
-            await refresh()
+            await refresh(appState: appState)
             do { try await Task.sleep(for: .seconds(refreshInterval)) } catch { return }
         }
     }
 
-    private func refresh() async {
+    private func refresh(appState: AppState) async {
         refreshing = true
         defer { refreshing = false }
         guard let secret = appState.hostSecret(for: host) else {
@@ -222,20 +75,6 @@ struct ServerMetricsSection: View {
         current >= previous ? Double(current - previous) / elapsed : 0
     }
 
-    private func percent(_ used: UInt64, _ total: UInt64) -> String {
-        guard total > 0 else { return "—" }
-        return (100 * Double(used) / Double(total)).formatted(.number.precision(.fractionLength(0))) + "%"
-    }
-
-    private func bytes(_ value: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .memory) }
-    private func bytesPerSecond(_ value: Double) -> String { shortBytes(value) + "/s" }
-    private func shortBytes(_ value: Double) -> String { ByteCountFormatter.string(fromByteCount: Int64(max(0, value)), countStyle: .file) }
-    private func uptime(_ seconds: UInt64) -> String {
-        let days = seconds / 86_400
-        let hours = (seconds % 86_400) / 3_600
-        return days > 0 ? "\(days)天 \(hours)小时" : "\(hours)小时"
-    }
-
     private static let metricsCommand = #"""
     os=$(uname -s)
     echo "os=$os"
@@ -264,6 +103,205 @@ struct ServerMetricsSection: View {
     """#
 }
 
+// MARK: - 概览段(系统负载及以上)
+
+/// 状态条、四张指标卡、系统负载。
+///
+/// 排在「打开终端」与工作台**之前**:这几项是进页面一眼要看的。
+/// 而流量数值与两张趋势图加起来接近一屏高、又不是每次都读,
+/// 挡在终端按钮前面只会逼用户每次都先滚一段——所以它们被放到了工作台之后。
+struct ServerMetricsOverviewSection: View {
+    @ObservedObject var model: ServerMetricsModel
+
+    var body: some View {
+        VStack(spacing: 16) {
+            statusHeader
+
+            if let snapshot = model.snapshot {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                    MetricCard(title: "CPU", value: snapshot.cpuPercent.formatted(.number.precision(.fractionLength(1))) + "%", detail: "系统负载", icon: "cpu", tint: .blue)
+                    MetricCard(title: "内存", value: percent(snapshot.memoryUsed, snapshot.memoryTotal), detail: "\(bytes(snapshot.memoryUsed)) / \(bytes(snapshot.memoryTotal))", icon: "memorychip", tint: .purple)
+                    MetricCard(title: "磁盘", value: percent(snapshot.diskUsed, snapshot.diskTotal), detail: "\(bytes(snapshot.diskUsed)) / \(bytes(snapshot.diskTotal))", icon: "internaldrive", tint: .orange)
+                    MetricCard(title: "运行时间", value: uptime(snapshot.uptimeSeconds), detail: snapshot.osName, icon: "clock.arrow.circlepath", tint: .green)
+                }
+                loadCard(snapshot)
+            } else if model.errorMessage == nil {
+                ProgressView("正在连接服务器…")
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            }
+
+            if let errorMessage = model.errorMessage {
+                // 刻意用一行紧凑提示,而不是 ContentUnavailableView。
+                // 这是嵌在详情页里的一个区块,不是整屏空状态:
+                // 连不上的时候用户多半正想去下面开终端排查,
+                // 撑开一屏高度只会把工作台和终端按钮推到看不见的地方。
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("监控暂时不可用")
+                            .font(.subheadline.weight(.medium))
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+    }
+
+    private var statusHeader: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(model.errorMessage == nil && model.snapshot != nil ? Color.green : Color.gray)
+                .frame(width: 9, height: 9)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.errorMessage == nil && model.snapshot != nil ? "实时监控中" : "等待数据")
+                    .font(.headline)
+                Text("每 \(Int(model.refreshInterval)) 秒刷新 · 离开本页即停止")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if model.refreshing && model.snapshot != nil {
+                ProgressView().controlSize(.small)
+            }
+            if let date = model.snapshot?.capturedAt {
+                Text(date, style: .time)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func loadCard(_ value: ServerSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("系统负载", systemImage: "gauge.with.dots.needle.50percent")
+                .font(.headline)
+            HStack {
+                loadValue("1 分钟", value.load1)
+                Spacer()
+                loadValue("5 分钟", value.load5)
+                Spacer()
+                loadValue("15 分钟", value.load15)
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func loadValue(_ label: String, _ value: Double) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value.formatted(.number.precision(.fractionLength(2))))
+                .font(.title3.bold().monospacedDigit())
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func percent(_ used: UInt64, _ total: UInt64) -> String {
+        guard total > 0 else { return "—" }
+        return (100 * Double(used) / Double(total)).formatted(.number.precision(.fractionLength(0))) + "%"
+    }
+
+    private func bytes(_ value: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .memory)
+    }
+
+    private func uptime(_ seconds: UInt64) -> String {
+        let days = seconds / 86_400
+        let hours = (seconds % 86_400) / 3_600
+        return days > 0 ? "\(days)天 \(hours)小时" : "\(hours)小时"
+    }
+}
+
+// MARK: - 流量与趋势段(工作台之后)
+
+/// 网速数值与两张趋势图。
+struct ServerMetricsTrafficSection: View {
+    @ObservedObject var model: ServerMetricsModel
+
+    var body: some View {
+        if let snapshot = model.snapshot {
+            VStack(spacing: 16) {
+                trafficCard(snapshot)
+                cpuChart
+                trafficChart
+            }
+        }
+    }
+
+    private func trafficCard(_ value: ServerSnapshot) -> some View {
+        HStack(spacing: 12) {
+            trafficValue("下载", value.receiveRate, "arrow.down.circle.fill", .blue)
+            Divider()
+            trafficValue("上传", value.transmitRate, "arrow.up.circle.fill", .green)
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func trafficValue(_ title: String, _ rate: Double, _ icon: String, _ color: Color) -> some View {
+        HStack {
+            Image(systemName: icon).font(.title2).foregroundStyle(color)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.caption).foregroundStyle(.secondary)
+                Text(bytesPerSecond(rate)).font(.headline.monospacedDigit())
+            }
+            Spacer()
+        }
+    }
+
+    private var cpuChart: some View {
+        chartContainer(title: "CPU 趋势", icon: "waveform.path.ecg") {
+            Chart(model.history) { point in
+                AreaMark(x: .value("时间", point.date), y: .value("CPU", point.cpu))
+                    .foregroundStyle(.blue.opacity(0.12))
+                LineMark(x: .value("时间", point.date), y: .value("CPU", point.cpu))
+                    .foregroundStyle(.blue)
+                    .interpolationMethod(.catmullRom)
+            }
+            .chartYScale(domain: 0...100)
+            .chartYAxis { AxisMarks(position: .leading, values: [0, 50, 100]) { value in AxisGridLine(); AxisValueLabel { if let number = value.as(Int.self) { Text("\(number)%") } } } }
+            .chartXAxis(.hidden)
+            .frame(height: 150)
+        }
+    }
+
+    private var trafficChart: some View {
+        chartContainer(title: "网络流量", icon: "network") {
+            Chart(model.history) { point in
+                LineMark(x: .value("时间", point.date), y: .value("下载", point.receiveRate))
+                    .foregroundStyle(by: .value("方向", "下载"))
+                LineMark(x: .value("时间", point.date), y: .value("上传", point.transmitRate))
+                    .foregroundStyle(by: .value("方向", "上传"))
+            }
+            .chartForegroundStyleScale(["下载": Color.blue, "上传": Color.green])
+            .chartXAxis(.hidden)
+            .chartYAxis { AxisMarks(position: .leading) { value in AxisGridLine(); AxisValueLabel { if let number = value.as(Double.self) { Text(shortBytes(number) + "/s") } } } }
+            .frame(height: 160)
+        }
+    }
+
+    private func chartContainer<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(title, systemImage: icon).font(.headline)
+            content()
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func bytesPerSecond(_ value: Double) -> String { shortBytes(value) + "/s" }
+    private func shortBytes(_ value: Double) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(max(0, value)), countStyle: .file)
+    }
+}
+
 private struct MetricCard: View {
     let title: String
     let value: String
@@ -283,7 +321,7 @@ private struct MetricCard: View {
     }
 }
 
-private struct ServerSnapshot {
+struct ServerSnapshot {
     var capturedAt = Date()
     var osName = "Unknown"
     var cpuTotal: UInt64 = 0
@@ -343,7 +381,7 @@ private struct ServerCounters {
     }
 }
 
-private struct MonitorPoint: Identifiable {
+struct MonitorPoint: Identifiable {
     let id = UUID()
     let date: Date
     let cpu: Double
