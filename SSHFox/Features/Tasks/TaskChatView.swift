@@ -57,6 +57,7 @@ private struct TaskChatContentView: View {
     @State private var input: String = ""
     @State private var showingDiff = false
     @State private var showingSkills = false
+    @State private var showingTerminal = false
     @State private var didSendInitialGoal = false
     @FocusState private var inputFocused: Bool
 
@@ -134,9 +135,35 @@ private struct TaskChatContentView: View {
             Divider()
             inputBar
         }
-        .navigationTitle(vm.workspaceName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            // 标题做成菜单:对话里想确认工作区路径、或者临时开个终端看一眼,
+            // 不用退回服务器详情页再点。终端走独立的 PTY 连接,
+            // 与工具调用的 exec 连接互不影响。
+            ToolbarItem(placement: .principal) {
+                Menu {
+                    Section(vm.workspaceRoot) {
+                        Button {
+                            showingTerminal = true
+                        } label: {
+                            Label("打开终端", systemImage: "terminal")
+                        }
+                        Button {
+                            showingDiff = true
+                        } label: {
+                            Label("查看 Diff", systemImage: "plus.forwardslash.minus")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(vm.workspaceName)
+                            .font(.headline)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.primary)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 12) {
                     Button { showingSkills = true } label: {
@@ -151,6 +178,11 @@ private struct TaskChatContentView: View {
         .sheet(isPresented: $showingDiff) {
             NavigationStack {
                 DiffView(fetch: { await vm.fetchDiff() })
+            }
+        }
+        .sheet(isPresented: $showingTerminal) {
+            NavigationStack {
+                ConsoleView(host: vm.host)
             }
         }
         .sheet(isPresented: $showingSkills) {

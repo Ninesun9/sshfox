@@ -20,11 +20,19 @@ enum ServerRoute: Hashable {
 /// 多台就要处理并发,再为了冷启动不空白加缓存,一路滑回不必要的复杂度。
 struct ServerTabView: View {
     @State private var path: [ServerRoute] = []
+    @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var db: AppDatabase
 
     var body: some View {
         NavigationStack(path: $path) {
             ServerListView()
+                // 引导流程收尾时会把刚配好的服务器塞进来,直接落到它的详情页,
+                // 而不是把用户丢在一个空列表前自己找入口。
+                .onChange(of: appState.pendingServerID) { _, hostID in
+                    guard let hostID, db.host(id: hostID) != nil else { return }
+                    path = [.server(hostID: hostID)]
+                    appState.pendingServerID = nil
+                }
                 .navigationDestination(for: ServerRoute.self) { route in
                     switch route {
                     case .server(let hostID):
