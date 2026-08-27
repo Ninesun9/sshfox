@@ -13,6 +13,8 @@ final class TaskChatViewModel: ObservableObject {
     @Published var lastRunNote: String?
     @Published var tokensIn: Int
     @Published var tokensOut: Int
+    /// 同步到服务器的结果提示。成功不打扰,只在失败时说一声。
+    @Published var syncNote: String?
 
     private(set) var task: TaskRecord
     private(set) var workspace: Workspace
@@ -148,6 +150,8 @@ final class TaskChatViewModel: ObservableObject {
             pendingApproval = nil
             lastRunNote = note
             appState.database.updateTaskStatus(task.id, status: status)
+            // 一轮跑完是同步的自然时机:此刻转录是完整的,而且用户多半要走开了。
+            syncToServerIfEnabled()
             // 执行中收到过 skill 选择变更:此刻安全地重建 runtime(转录仍在 ViewModel)。
             if needsRuntimeRebuild {
                 needsRuntimeRebuild = false
@@ -308,6 +312,8 @@ final class TaskChatViewModel: ObservableObject {
     /// 如果不在这里收敛状态,任务列表会永远停在"执行中"/"等待确认",
     /// 而那个审批请求其实已经随 runtime 一起消失了。
     func detach() {
+        // 先同步再拆:离开页面是最可能"这台设备到此为止、换台设备接着干"的时刻。
+        syncToServerIfEnabled()
         let runtime = self.runtime
         self.runtime = nil
         eventTask?.cancel()
@@ -322,6 +328,53 @@ final class TaskChatViewModel: ObservableObject {
 
     private var isTaskActive: Bool {
         appState.database.tasks.first(where: { $0.id == task.id })?.status.isActive ?? false
+    }
+
+    // MARK: - 同步到服务器
+
+    /// 把当前上下文推到服务器,供其他设备接着干。
+    ///
+    /// 时机只有两个:一轮跑完、离开页面。**不按消息推**——每条消息一次
+    /// 就是每条消息三次 SSH 往返,而本地那份早就逐条落盘了,
+    /// 手机自己从来不会丢东西(见 `saveTranscript`)。同步是给别的设备用的,
+    /// 差几十秒无所谓。
+    ///
+    /// 失败不打断任何事:没网、服务器关机都属正常,下一轮跑完会再试。
+    func syncToServerIfEnabled() {
+        guard host.syncsTasksToServer,
+              let workspaceSnapshot = appState.database.workspace(id: task.workspaceID),
+              let hostSecret = appState.hostSecret(for: host)
+        else { return }
+
+        let record = RemoteTaskStore.Record(
+            taskID: task.id,
+            title: task.title,
+            status: task.status.rawValue,
+            workspacePath: workspaceSnapshot.remotePath,
+            workspaceName: workspaceSnapshot.name,
+            gitRoot: workspaceSnapshot.gitRoot,
+            tokensIn: tokensIn,
+            tokensOut: tokensOut,
+            enabledSkillKeys: task.enabledSkillKeys,
+            updatedAt: Date(),
+            deviceLabel: RemoteTaskStore.deviceLabel,
+            messages: transcript
+        )
+        let sessions = appState.sshSessions
+        let currentHost = host
+
+        // 不捕获 self:离开页面时 ViewModel 可能马上就被释放,
+        // 但这次推送应该继续跑完。
+        Task.detached {
+            let ssh = await sessions.service(for: currentHost, secret: hostSecret)
+            do {
+                try await RemoteTaskStore.push(record, ssh: ssh)
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.syncNote = "同步到服务器失败:\(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func fetchDiff() async -> String {

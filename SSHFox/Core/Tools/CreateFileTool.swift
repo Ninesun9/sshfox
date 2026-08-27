@@ -32,14 +32,24 @@ enum CreateFileTool {
             rawPath, ssh: context.ssh
         )
 
-        // 不覆盖已有文件。覆盖是 apply_patch 的职责,那条路径会先读回内容、
-        // 校验 old_string、并留下备份;走 create_file 覆盖等于绕开这三件事。
-        let existence = try await context.ssh.run(
-            "if [ -e \(shellQuoted(path)) ]; then echo EXISTS; else echo FREE; fi",
-            cwd: nil, timeout: 15
-        )
+        // 一次往返同时确认两件事:
+        //
+        // 1. 父目录确实存在。不能只靠上一步的 realpath——GNU 的 realpath 对
+        //    「最后一段不存在」是宽容的(会原样接上并返回成功),BSD 的则直接失败。
+        //    不显式检查的话,Linux 上父目录不存在会一路走到 `cat >` 才失败,
+        //    报出来的是"写入目标文件失败"而不是真正的原因。
+        // 2. 目标文件尚不存在。覆盖是 apply_patch 的职责,那条路径会先读回内容、
+        //    校验 old_string、并留下备份;走 create_file 覆盖等于绕开这三件事。
+        let parent = (path as NSString).deletingLastPathComponent
+        let probe = "if [ ! -d \(shellQuoted(parent)) ]; then echo NO_PARENT; "
+            + "elif [ -e \(shellQuoted(path)) ]; then echo EXISTS; else echo FREE; fi"
+        let existence = try await context.ssh.run(probe, cwd: nil, timeout: 15)
         guard existence.succeeded else {
             return "无法确认目标路径是否已存在:\(existence.output)"
+        }
+        if existence.output.contains("NO_PARENT") {
+            return "目录 \(parent) 不存在。create_file 不会自动建目录——"
+                + "请先用 run_command 执行 mkdir -p(需要你批准),再重试。"
         }
         guard existence.output.contains("FREE") else {
             return "\(path) 已存在。create_file 不会覆盖已有文件——"

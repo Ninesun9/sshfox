@@ -34,6 +34,15 @@ struct SSHHost: Codable, Identifiable, Hashable {
     /// 与 `hostPublicKeys` 一一对应的展示用指纹("ssh-ed25519 SHA256:xxx")。
     var hostKeyFingerprints: [String]?
     var lastConnectedAt: Date?
+    /// 是否把任务上下文同步到这台服务器的 `~/.sshfox/tasks/`。
+    ///
+    /// 默认关闭,而且是**按主机**而不是全局开关:同步意味着把对话正文
+    /// (含源码片段与命令输出)写到远端磁盘上。自己的 Mac mini 上无所谓,
+    /// 多人共用的机器上就是另一回事了——这个判断只有用户能做。
+    /// Optional 是为了老数据能继续解码(见 AGENTS.md 硬约束 2)。
+    var syncTasksToServer: Bool?
+
+    var syncsTasksToServer: Bool { syncTasksToServer ?? false }
 
     /// 连接时应当强校验的公钥集合(自动兼容旧的单 key 数据)。
     var trustedPublicKeys: [String] {

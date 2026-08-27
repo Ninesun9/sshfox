@@ -11,6 +11,7 @@ struct HostEditView: View {
     @State private var username: String
     @State private var authMethod: AuthMethodKind
     @State private var secret: String = ""
+    @State private var syncTasks: Bool
     @State private var testState: TestState = .idle
     @State private var saveError: String?
 
@@ -36,6 +37,7 @@ struct HostEditView: View {
         _port = State(initialValue: host.map { String($0.port) } ?? "22")
         _username = State(initialValue: host?.username ?? "")
         _authMethod = State(initialValue: host?.authMethod ?? .password)
+        _syncTasks = State(initialValue: host?.syncsTasksToServer ?? false)
     }
 
     var body: some View {
@@ -113,6 +115,14 @@ struct HostEditView: View {
             }
 
             Section {
+                Toggle(isOn: $syncTasks) {
+                    Label("同步任务上下文到这台服务器", systemImage: "arrow.triangle.2.circlepath")
+                }
+            } footer: {
+                Text("开启后,任务的完整对话会写到这台服务器的 ~/.sshfox/tasks/(目录权限 700)。换一台设备连同一台服务器,就能接着之前的任务继续。\n\n对话正文里有源码片段和命令输出。自己独占的机器上无妨;和别人共用的机器上,root 与备份都能读到——请自行判断。")
+            }
+
+            Section {
                 Button {
                     Task { await testConnection() }
                 } label: {
@@ -173,6 +183,7 @@ struct HostEditView: View {
         host.port = Int(port) ?? 22
         host.username = username
         host.authMethod = authMethod
+        host.syncTasksToServer = syncTasks
         return host
     }
 

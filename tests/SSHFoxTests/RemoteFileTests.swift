@@ -22,6 +22,27 @@ final class RemoteFileTests: XCTestCase {
         XCTAssertTrue(command.contains("4096"), "上限必须进命令,由远端决定要不要传内容")
     }
 
+    /// BSD 的 wc 会把数字右对齐补空格(macOS 上 `wc -c < f` 输出 `"       5"`),
+    /// GNU 的不补。命令里必须 tr 掉,否则连 Mac mini 时每次读文件都会误报读不出来。
+    func testReadCommandStripsWcPadding() {
+        XCTAssertTrue(
+            RemoteFile.readCommand(path: path, maxBytes: 4096).contains("tr -d ' '"),
+            "少了这一步,BSD wc 的前导空格会让大小解析失败"
+        )
+    }
+
+    /// 解析层也要能吃下带空格的大小行——真机上被这个坑过一次。
+    func testParsesSizeLineWithBSDPadding() {
+        let content = "hello"
+        let output = "\(RemoteFile.sizeMarker)       5\n"
+            + Data(content.utf8).base64EncodedString()
+        guard case .text(let text, let size) = RemoteFile.parse(output: output, maxBytes: 1000) else {
+            return XCTFail("带前导空格的大小行必须能解析")
+        }
+        XCTAssertEqual(text, content)
+        XCTAssertEqual(size, 5)
+    }
+
     func testParsesNormalText() {
         let content = "line1\nline2\n"
         let output = "\(RemoteFile.sizeMarker)\(content.utf8.count)\n"
