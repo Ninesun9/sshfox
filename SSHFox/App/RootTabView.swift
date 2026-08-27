@@ -15,6 +15,7 @@ struct RootTabView: View {
         TabView {
             ServerTabView()
                 .tabItem { Label("服务器", systemImage: "server.rack") }
+                .badge(tasksNeedingAttention(in: db).count)
 
             NavigationStack {
                 SkillListView()

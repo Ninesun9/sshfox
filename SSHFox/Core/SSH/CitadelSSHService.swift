@@ -249,6 +249,15 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     }
 
     /// 丢弃指定用途的连接(下次调用会自动重建)。只影响该用途,不波及另一条连接。
+    /// 当前是否持有任何一条已建立的连接。
+    ///
+    /// 只反映本 App 内存里的状态,不做探活——服务器列表页要靠它渲染状态点,
+    /// 而那一页的原则是一个网络请求都不发。网络中断后这里可能仍返回 true,
+    /// 直到下一次命令失败触发 `dropClient`。文案因此用「已连接」而不是「在线」。
+    var hasLiveConnection: Bool {
+        lock.withLock { execClient != nil || terminalClient != nil }
+    }
+
     private func dropClient(_ kind: ChannelKind, ifIdentityMatches client: SSHClient?) {
         lock.withLock {
             if client == nil || clientLocked(kind) === client {
@@ -448,6 +457,15 @@ actor SSHSessionManager {
         services[host.id] = service
         secrets[host.id] = secret
         return service
+    }
+
+    /// 当前持有活跃连接的主机。纯内存查询,不发任何网络请求。
+    func connectedHostIDs() -> Set<UUID> {
+        var result: Set<UUID> = []
+        for (id, service) in services where service.hasLiveConnection {
+            result.insert(id)
+        }
+        return result
     }
 
     func dropSession(hostID: UUID) async {
