@@ -1,6 +1,17 @@
 import Foundation
 import Combine
 
+/// 底部导航的四个位置。
+///
+/// 顺序按使用频率:服务器和任务是每天要碰的,Skills 一年改两次,设置更少。
+/// 高频的靠左,离拇指近。
+enum MainTab: Int, Hashable {
+    case servers
+    case tasks
+    case skills
+    case settings
+}
+
 /// 全局依赖容器:数据库、Keychain、SSH 会话管理。
 @MainActor
 final class AppState: ObservableObject {
@@ -14,6 +25,10 @@ final class AppState: ObservableObject {
     /// 用户还得自己找入口。现在直接落在刚配好的那台机器上。
     /// 存 UUID 而不是导航路由,免得 App 层反过来依赖 Features 层的类型。
     @Published var pendingServerID: UUID?
+
+    /// 当前选中的底部页。放在这里是为了让跨页跳转有个统一出口——
+    /// 比如任务页空状态上那个「去选一台服务器」。
+    @Published var selectedTab: MainTab = .servers
 
     init() {
         let keychain = KeychainStore(service: "dev.ninesun.sshfox")

@@ -61,26 +61,6 @@ struct ServerTabView: View {
     }
 }
 
-/// 需要用户处理的任务(跨全部服务器)。
-///
-/// `waitingApproval` 排在最前:审批一旦没人点,`AgentRuntime` 会一直挂在
-/// `CheckedContinuation` 上,表现成「AI 不动了」。
-///
-/// ⚠️ 但按当前架构,`waitingApproval` **只在对话页开着时存在**——
-/// 离开页面 `detach()` 会把它转成 paused,冷启动 `reconcileInterruptedTasks` 也会。
-/// 也就是说"任务在另一台服务器上等你确认"这个场景现在不可能出现,
-/// 这一条要等 `AgentRuntime` 提升到 `AppState`(见 AGENTS.md P1)之后才会真正亮起。
-/// 所以这里同时收集 `failed`:那是今天就会发生、而且第一页原本看不见的情况。
-@MainActor
-func tasksNeedingAttention(in db: AppDatabase) -> [TaskRecord] {
-    db.tasks
-        .filter { $0.status == .waitingApproval || $0.status == .failed }
-        .sorted { lhs, rhs in
-            if lhs.status != rhs.status { return lhs.status == .waitingApproval }
-            return lhs.updatedAt > rhs.updatedAt
-        }
-}
-
 struct ServerListView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var db: AppDatabase
@@ -132,7 +112,7 @@ struct ServerListView: View {
             Section {
                 ForEach(items) { task in
                     NavigationLink(value: ServerRoute.task(taskID: task.id)) {
-                        AttentionRowView(task: task)
+                        TaskLocationRowView(task: task, showsTime: false)
                     }
                 }
             } header: {
@@ -203,34 +183,5 @@ private struct ServerRowView: View {
                     .foregroundStyle(.red)
             }
         }
-    }
-}
-
-/// 「需要你处理」里的一行:除了任务本身,还要说清它在哪台机器的哪个工作区,
-/// 因为这一条是跨服务器聚合的。
-private struct AttentionRowView: View {
-    @EnvironmentObject private var db: AppDatabase
-    let task: TaskRecord
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(task.title.isEmpty ? "新对话" : task.title)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(2)
-            HStack(spacing: 8) {
-                StatusBadge(status: task.status)
-                Text(location)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private var location: String {
-        guard let workspace = db.workspace(id: task.workspaceID) else { return "工作区已删除" }
-        let hostName = db.host(id: workspace.hostID)?.name ?? "未知服务器"
-        return "\(hostName) · \(workspace.name)"
     }
 }
