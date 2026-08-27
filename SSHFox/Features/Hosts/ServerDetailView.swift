@@ -345,26 +345,3 @@ private struct RemoteTaskRow: View {
         .padding(.vertical, 2)
     }
 }
-
-// MARK: - 任务行
-
-struct TaskRowView: View {
-    @EnvironmentObject private var db: AppDatabase
-    let task: TaskRecord
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(task.title.isEmpty ? "新对话" : task.title)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(2)
-            HStack(spacing: 8) {
-                StatusBadge(status: task.status)
-                Spacer()
-                Text(task.updatedAt.formatted(.relative(presentation: .named)))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-}

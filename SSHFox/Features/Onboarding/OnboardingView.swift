@@ -134,6 +134,9 @@ struct OnboardingView: View {
     private func finish() {
         UserDefaults.standard.set(true, forKey: "sshfox.onboarded")
         if let host = db.hosts.first {
+            // 引导可能在任意 Tab 之上弹出,落点必须显式切回服务器页,
+            // 否则 push 发生在一个用户看不见的栈里。
+            appState.selectedTab = .servers
             appState.pendingServerID = host.id
         }
         dismiss()

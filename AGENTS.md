@@ -54,7 +54,9 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 4c. **服务器列表页（第一页）不许发任何 SSH 请求。** 卡片上每一项都来自本地：连接状态是 `SSHSessionManager.connectedHostIDs()` 的内存快照、上次连接是 `SSHHost` 已有字段、工作区与任务从数据库聚合。机器指标只在**服务器详情页**采集（`ServerMetricsSection`，2 秒轮询，随页面消失而停）。不要为了"顺手看一眼负载"在列表页偷偷拉一次——一台连不上就要处理超时与失败态，多台就要处理并发，再为了冷启动不空白加缓存，一路滑到不必要的复杂度。要么在详情页拉，要么不拉。
 
-4d. **导航路由只存 id，不存值。** `ServerRoute` 是 `.server(hostID:)` / `.task(taskID:)`。`SSHHost` / `TaskRecord` 是值类型，放进导航路径后用户在详情页改了名字，路径里那份就成了旧快照；存 id 在目标页现查，顺带能优雅处理"页面还开着但对象已被删除"。
+4d. **导航路由只存 id，不存值。** `ServerRoute` 是 `.server(hostID:)` / `.task(taskID:)`，任务页的栈直接用 `taskID`。`SSHHost` / `TaskRecord` 是值类型，放进导航路径后用户在详情页改了名字，路径里那份就成了旧快照；存 id 在目标页现查，顺带能优雅处理"页面还开着但对象已被删除"。
+
+4e. **任务页是「第二扇门」，不是「第二个家」。** 底部四页：服务器 / 任务 / Skills / 设置。任务页跨服务器平铺，**只能看和进，不能建**——新建任务仍然只有服务器详情页里工作区分组上的「＋ 新任务」这一个入口，因为工作区必须由按钮所在位置决定；脱离那个上下文就又得让用户先选工作区，被砍掉的四步表单会原样回来。两个入口指向同一件事正是之前 Skills 踩过的坑。
 
 5. **SwiftUI 视图必须用 `@ObservedObject` / `@StateObject` 持有 ViewModel，不能当普通参数传。** 曾经因为把 `TaskChatViewModel` 当函数参数传给子视图，导致新消息、流式正文、**权限审批卡片**全都不刷新——审批卡片不渲染时 `AgentRuntime` 会永远挂在 `CheckedContinuation` 上，表现为任务假死。见 `Features/Tasks/TaskChatView.swift` 顶部注释。
 
@@ -89,7 +91,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 ```
 SSHFox/
-  App/            入口、AppState（依赖容器）、TabView
+  App/            入口、AppState（依赖容器 + MainTab 选页）、RootTabView（四页）
   Core/
     Domain/       SSHHost / Workspace / TaskRecord / ProviderMessage
     Persistence/  JSONStore + AppDatabase（本地优先，无后端）
@@ -103,7 +105,8 @@ SSHFox/
   Features/
     Hosts/        ServerListView（第一页）+ ServerDetailView + ServerMetricsSection + HostEditView
     Workspaces/   RemoteDirectoryPickerView（选工作区目录）
-    Tasks/        TaskChatView + TaskChatViewModel + ChatComponents
+    Tasks/        TaskTabView（第二页，跨服务器列表）+ TaskRowViews（共用行）
+                  + TaskChatView + TaskChatViewModel + ChatComponents
     Terminal / DiffViewer / Skills / Settings / Onboarding
 tests/SSHFoxTests/  纯逻辑单元测试
 ```
