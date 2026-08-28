@@ -290,20 +290,26 @@ struct ProviderMessage: Codable, Hashable, Identifiable {
     var toolCalls: [ToolCallPayload]?
     var toolCallID: String?     // role == tool 时对应的调用 id
     var toolName: String?       // 冗余记录,便于 UI 展示
+    /// 消息创建时间,用于聊天页的时间戳与日期分隔线。
+    ///
+    /// Optional 而不是带默认值:Swift 的 `Codable` 自动合成不支持"字段缺失时用属性默认值",
+    /// 只有 Optional 才能让老转录(这个字段加入之前存的)继续解码成功(同 `SSHHost.syncTasksToServer`
+    /// 的先例)。老消息解出来是 nil——聊天页据此跳过它们的时间戳与日期分隔,不编造一个假时间。
+    var createdAt: Date? = nil
 
     var id: UUID { uid }
 
     static func system(_ text: String) -> ProviderMessage {
-        ProviderMessage(role: "system", content: text)
+        ProviderMessage(role: "system", content: text, createdAt: Date())
     }
     static func user(_ text: String) -> ProviderMessage {
-        ProviderMessage(role: "user", content: text)
+        ProviderMessage(role: "user", content: text, createdAt: Date())
     }
     static func assistant(_ text: String?, toolCalls: [ToolCallPayload]? = nil) -> ProviderMessage {
-        ProviderMessage(role: "assistant", content: text, toolCalls: toolCalls)
+        ProviderMessage(role: "assistant", content: text, toolCalls: toolCalls, createdAt: Date())
     }
     static func toolResult(callID: String, name: String, output: String) -> ProviderMessage {
-        ProviderMessage(role: "tool", content: output, toolCallID: callID, toolName: name)
+        ProviderMessage(role: "tool", content: output, toolCallID: callID, toolName: name, createdAt: Date())
     }
 
     /// 转成 OpenAI-compatible 请求报文字典。

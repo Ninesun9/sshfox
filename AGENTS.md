@@ -143,7 +143,7 @@ tests/SSHFoxTests/  纯逻辑单元测试
 **P1 — 已知欠账**
 
 4. `AgentRuntime` 提升到 `AppState` 按 taskID 复用，让任务在离开页面后继续执行。当前是绑在 `TaskChatViewModel` 上，退出页面即 `detach()` 并把状态收敛为 paused（冷启动时 `AppDatabase.reconcileInterruptedTasks()` 兜底）。
-   **这条会顺带点亮第一页的「需要你处理」**：`waitingApproval` 现在只在对话页开着时存在，所以"任务在另一台服务器上等你确认"这个场景今天不可能出现，那一条目前只能靠 `failed` 撑着。`tasksNeedingAttention` 里的分支已经写好，运行时一改就会自动生效，不用动 UI。
+   **这条会顺带点亮任务页角标与排序里的「需要你处理」**：`waitingApproval` 现在只在对话页开着时存在，所以"任务在另一台服务器上等你确认"这个场景今天不可能出现，`tasksNeedingAttention` 目前只能靠 `failed` 撑着。分支已经写好，运行时一改就会自动生效，不用动 UI。（这条信号原来在服务器页顶部也重复展示一份，已撤掉——两处渲染同一份数据没有必要，角标 + 任务页排到最前已经够用，见 `RootTabView` 的注释。）
 5. stdout / stderr 分离。当前在 shell 层用 `2>&1` 合并，架构文档要求分离。
 6. 更强的上下文压缩（例如让模型做阶段性总结），当前只是把较早的工具结果正文截断到 400 字。
 7. 网络切换 / 锁屏后的 SSH 会话失效表现实测，必要时给 `SSHSessionManager` 加失效重建。

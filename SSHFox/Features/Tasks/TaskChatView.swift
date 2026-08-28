@@ -68,23 +68,44 @@ private struct TaskChatContentView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(vm.transcript.filter { $0.role != "system" }) { message in
-                            MessageBubbleView(message: message)
+                        ForEach(renderPlan) { item in
+                            switch item.kind {
+                            case .dayDivider(let date):
+                                DayDividerView(date: date)
+                            case .message(let message, let isFirstInGroup, let isLastInGroup):
+                                MessageBubbleView(
+                                    message: message,
+                                    isFirstInGroup: isFirstInGroup,
+                                    isLastInGroup: isLastInGroup,
+                                    isDelivered: vm.syncEnabled && isDelivered(message)
+                                )
+                            }
                         }
 
+                        // 流式正文优先于"正在执行 X"——两者按设计不会同时非空
+                        // (文字回复和工具调用是同一轮里先后发生的两个阶段),
+                        // 这里的判断顺序只是个保险,不是真的会二选一。
                         if !vm.streamingText.isEmpty {
-                            HStack {
+                            HStack(alignment: .bottom, spacing: ChatMetrics.avatarSpacing) {
+                                AIAvatar()
                                 Text(vm.streamingText)
-                                    .padding(12)
-                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
-                                Spacer(minLength: 40)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous)
+                                            .fill(Color(.secondarySystemBackground))
+                                    )
+                                Spacer(minLength: 44)
                             }
+                        } else if let activity = vm.currentActivity {
+                            ActivityIndicatorBubble(text: activity)
                         }
 
                         if let approval = vm.pendingApproval {
                             ApprovalCardView(request: approval) { approved in
                                 vm.resolveApproval(approved: approved)
                             }
+                            .padding(.leading, ChatMetrics.avatarColumn)
                         }
 
                         if let error = vm.setupError {
@@ -226,6 +247,23 @@ private struct TaskChatContentView: View {
             .background(Color(.secondarySystemBackground))
         }
         .buttonStyle(.plain)
+    }
+
+    /// system 消息永远不进聊天流,过滤之后再规划分组与日期分隔线。
+    private var renderPlan: [ChatLayout.Item] {
+        ChatLayout.plan(for: vm.transcript.filter { $0.role != "system" })
+    }
+
+    /// 这条用户消息是否已经确认同步到了服务器。
+    ///
+    /// `syncedThroughUID` 记录的是"最后一次成功推送覆盖到哪条消息",转录只会追加、
+    /// 不会重排,所以拿它在数组里的位置和当前消息比较序号就够了——不需要维护一个集合。
+    private func isDelivered(_ message: ProviderMessage) -> Bool {
+        guard message.role == "user", let throughUID = vm.syncedThroughUID else { return false }
+        guard let throughIndex = vm.transcript.firstIndex(where: { $0.uid == throughUID }),
+              let messageIndex = vm.transcript.firstIndex(where: { $0.uid == message.uid })
+        else { return false }
+        return messageIndex <= throughIndex
     }
 
     private func sendInitialGoalIfNeeded() {

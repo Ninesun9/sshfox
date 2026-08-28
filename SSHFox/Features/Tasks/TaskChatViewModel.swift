@@ -15,6 +15,14 @@ final class TaskChatViewModel: ObservableObject {
     @Published var tokensOut: Int
     /// 同步到服务器的结果提示。成功不打扰,只在失败时说一声。
     @Published var syncNote: String?
+    /// 工具正在远端执行时的人类可读描述(例如"读取 routes/auth.js"),用于聊天页里
+    /// "对方正在输入"式的执行中反馈。工具执行完(不论成功/拒绝)或整轮结束就清空。
+    @Published private(set) var currentActivity: String?
+    /// 已经成功同步到服务器的转录,截止到这一条消息(含)。
+    ///
+    /// 只在 `push` 真正成功后才推进,不是乐观更新——避免网络失败时用户消息却带着
+    /// "已送达"的勾,那是在撒谎。`nil` 表示这台主机没开同步,或者还没同步成功过一次。
+    @Published private(set) var syncedThroughUID: UUID?
 
     private(set) var task: TaskRecord
     private(set) var workspace: Workspace
@@ -63,6 +71,9 @@ final class TaskChatViewModel: ObservableObject {
     var hostName: String { host.name }
     var workspaceRoot: String { workspace.remotePath }
     var modelName: String { appState.database.defaultModelConfig?.name ?? "未配置" }
+    /// 这台主机开没开任务同步。聊天页据此决定要不要显示"已送达"标记——
+    /// 没开的主机上显示打钩,等于承诺了一个不存在的能力。
+    var syncEnabled: Bool { host.syncsTasksToServer }
 
     // MARK: - Runtime 装配
 
@@ -145,8 +156,13 @@ final class TaskChatViewModel: ObservableObject {
         case .assistantMessage:
             streamingText = ""
 
-        case .toolStarted, .toolFinished:
-            break
+        case .toolStarted(_, _, let preview):
+            // 这里发生在审批(如果需要)已经通过之后——AgentRuntime 先拿到用户批准
+            // 才 emit toolStarted,所以不会和 pendingApproval 卡片同时出现。
+            currentActivity = preview
+
+        case .toolFinished:
+            currentActivity = nil
 
         case .approvalRequired(let request):
             pendingApproval = request
@@ -166,6 +182,7 @@ final class TaskChatViewModel: ObservableObject {
         case .runFinished(let status, let note):
             isRunning = false
             pendingApproval = nil
+            currentActivity = nil
             lastRunNote = note
             appState.database.updateTaskStatus(task.id, status: status)
             // 一轮跑完是同步的自然时机:此刻转录是完整的,而且用户多半要走开了。
@@ -319,6 +336,7 @@ final class TaskChatViewModel: ObservableObject {
         }
         isRunning = false
         pendingApproval = nil
+        currentActivity = nil
         if isTaskActive {
             appState.database.updateTaskStatus(task.id, status: .paused)
         }
@@ -378,6 +396,9 @@ final class TaskChatViewModel: ObservableObject {
             deviceLabel: RemoteTaskStore.deviceLabel,
             messages: transcript
         )
+        // 这次推送覆盖到哪条消息为止,在发起时就定下来——`transcript` 之后可能继续追加,
+        // 不能等 push 返回时再读「最新」的 last,那样会把这次并没有推上去的消息也标成已送达。
+        let pushedThroughUID = transcript.last?.uid
         let sessions = appState.sshSessions
         let currentHost = host
 
@@ -387,6 +408,9 @@ final class TaskChatViewModel: ObservableObject {
             let ssh = await sessions.service(for: currentHost, secret: hostSecret)
             do {
                 try await RemoteTaskStore.push(record, ssh: ssh)
+                await MainActor.run { [weak self] in
+                    self?.syncedThroughUID = pushedThroughUID
+                }
             } catch {
                 await MainActor.run { [weak self] in
                     self?.syncNote = "同步到服务器失败:\(error.localizedDescription)"
