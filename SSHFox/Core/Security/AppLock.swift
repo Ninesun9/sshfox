@@ -95,7 +95,7 @@ struct LockScreenView: View {
             VStack(spacing: 20) {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 52))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.accentColor)
                 Text("SSHFox 已锁定")
                     .font(.title3.weight(.semibold))
                 Text("你的主机凭据与任务记录受本机保护")

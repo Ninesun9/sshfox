@@ -40,6 +40,7 @@ targets:
         DEVELOPMENT_TEAM: F77N68HPKY
         INFOPLIST_KEY_UIRequiresFullScreen: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
 
   # 纯逻辑单元测试:PathGuard(安全边界)、PolicyEngine、SSE 解码、退出码解析、上下文裁剪。
   # 不需要真机、不发网络请求,可直接在模拟器上 Cmd+U 运行。

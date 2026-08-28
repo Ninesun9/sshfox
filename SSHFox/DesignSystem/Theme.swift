@@ -1,10 +1,15 @@
 import SwiftUI
 
+extension Color {
+    /// 警示/待处理语义色,独立于品牌强调色(现在是桔色),避免两者视觉混淆。
+    static var caution: Color { Color("CautionColor") }
+}
+
 extension TaskStatus {
     var color: Color {
         switch self {
         case .running: return .blue
-        case .waitingApproval: return .orange
+        case .waitingApproval: return .caution
         case .completed: return .green
         case .failed: return .red
         case .paused: return .gray
@@ -16,7 +21,7 @@ extension RiskLevel {
     var color: Color {
         switch self {
         case .low: return .green
-        case .medium: return .orange
+        case .medium: return .caution
         case .high: return .red
         }
     }

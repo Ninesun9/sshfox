@@ -229,7 +229,7 @@ struct ToolResultCard: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: isDenial ? "hand.raised.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(isDenial ? .orange : .green)
+                        .foregroundStyle(isDenial ? Color.caution : .green)
                     Text(message.toolName ?? "工具")
                         .font(.caption.weight(.semibold))
                     Spacer()
