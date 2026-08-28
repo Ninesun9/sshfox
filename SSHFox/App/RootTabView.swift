@@ -10,8 +10,9 @@ import SwiftUI
 ///
 /// 任务另开一页,是因为它回答的是另一个问题:服务器页回答「我的机器怎么样、
 /// 我要在哪台机器上开工」,任务页回答「我手上有什么在进行中」。
-/// 但它只是**第二扇门**——新建任务仍然只能从服务器详情的工作区分组发起,
-/// 一个对象只有一个家(见 TaskTabView 顶部注释)。
+/// 新建任务的入口也在这一页(右上角「＋」,见 `NewTaskFlowView`),
+/// 服务器详情页只留只读的任务列表——单入口原则没变,只是入口挪了地方
+/// (见 `TaskTabView` 顶部注释)。
 struct RootTabView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var db: AppDatabase

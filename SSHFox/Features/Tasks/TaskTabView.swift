@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 第二页:任务。跨全部服务器的平铺列表。
+/// 第二页:任务。跨全部服务器的平铺列表,也是新建任务的唯一入口。
 ///
 /// ## 为什么需要它
 ///
@@ -10,23 +10,26 @@ import SwiftUI
 /// 服务器 → 想起是哪台机器 → 进去 → 滚到对应工作区 → 点任务,
 /// 中间还夹着一道记忆题:不记得是哪台机器就得一台台翻。
 ///
-/// ## 它是「第二扇门」,不是「第二个家」
+/// ## 创建入口从服务器页搬了过来
 ///
-/// 这一页**只能看和进,不能建**。新建任务仍然只有一个入口——
-/// 服务器详情页里工作区分组上的「＋ 新任务」。
-/// 因为工作区必须由按钮所在的位置决定;脱离那个上下文就又得让用户先选工作区,
-/// 那个被砍掉的四步表单就会原样回来。
+/// 曾经的规则是「只能看和进,不能建」,新建只有服务器详情页工作区分组上的
+/// 「＋ 新任务」一个入口——理由是工作区必须由按钮所在位置决定,脱离那个上下文
+/// 就得先让用户选工作区。但这也正是问题本身:入口在服务器页、落点在任务页,
+/// 标签栏却不会跟着切换,跳转感觉像走错了地方。
 ///
-/// 两个入口指向同一个页面正是之前的 P2(Skills 曾经在 Tab 和设置里各有一个入口),
-/// 那会造成两条独立导航栈、状态互相不可预期。这里刻意不重蹈。
+/// 现在反过来,把"位置决定工作区"换成"向导里现选"——右上角「＋」打开一个
+/// 类似「加好友」的向导(见 `NewTaskFlowView`):选服务器 → 选/建工作区 → 直接
+/// 落地对话。单入口原则没有变,服务器详情页那个「＋新任务」按钮已经撤掉,
+/// 避免两个入口各自维护一套创建逻辑。
 struct TaskTabView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var db: AppDatabase
     @State private var path: [UUID] = []
+    @State private var showingNewTask = false
 
     var body: some View {
         NavigationStack(path: $path) {
-            TaskListPage()
+            TaskListPage(showingNewTask: $showingNewTask)
                 // 路由值就是 taskID。这个栈只有两层、只有一种目的地,
                 // 再包一层单成员枚举没有信息量。
                 .navigationDestination(for: UUID.self) { taskID in
@@ -41,12 +44,15 @@ struct TaskTabView: View {
                     }
                 }
         }
+        .sheet(isPresented: $showingNewTask) {
+            NewTaskFlowView { taskID in path.append(taskID) }
+        }
     }
 }
 
 private struct TaskListPage: View {
-    @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var db: AppDatabase
+    @Binding var showingNewTask: Bool
 
     var body: some View {
         List {
@@ -55,11 +61,9 @@ private struct TaskListPage: View {
                     ContentUnavailableView {
                         Label("还没有任务", systemImage: "sparkles")
                     } description: {
-                        Text("在服务器的工作区里点「新任务」开始。")
+                        Text("点右上角「＋」,选一台服务器开始。")
                     } actions: {
-                        // 空状态就地给动作,不写「请到某某页面去…」。
-                        // 建任务必须带着工作区上下文,所以这里只能把人送过去,不能就地创建。
-                        Button("去选一台服务器") { appState.selectedTab = .servers }
+                        Button("新任务") { showingNewTask = true }
                             .buttonStyle(.borderedProminent)
                     }
                 }
@@ -75,6 +79,9 @@ private struct TaskListPage: View {
             }
         }
         .navigationTitle("任务")
+        .toolbar {
+            Button { showingNewTask = true } label: { Image(systemName: "plus") }
+        }
     }
 
     /// 需要处理的排最前,其余按最近更新。
