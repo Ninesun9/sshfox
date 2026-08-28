@@ -7,6 +7,9 @@ struct RemoteDirectoryPickerView: View {
     @Environment(\.dismiss) private var dismiss
 
     let host: SSHHost
+    /// 建好之后除了写库,调用方还想接着做点什么(比如立刻开一个任务)时传入;
+    /// 默认 nil,单纯管理工作区的场景(服务器详情页的「添加工作区」)不需要关心这件事。
+    var onCreated: ((Workspace) -> Void)? = nil
 
     @State private var currentPath: String = ""
     @State private var entries: [String] = []
@@ -145,6 +148,7 @@ struct RemoteDirectoryPickerView: View {
             hostID: host.id, name: name, remotePath: currentPath, gitRoot: gitRoot
         )
         db.upsertWorkspace(workspace)
+        onCreated?(workspace)
         dismiss()
     }
 }

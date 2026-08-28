@@ -110,6 +110,9 @@ struct ServerDetailView: View {
 
     // MARK: - 工作台
 
+    /// 只读:看这台机器上有哪些工作区、每个工作区有哪些任务。
+    /// 新建任务的入口已经搬到任务页右上角的「＋」(见 `NewTaskFlowView`),
+    /// 这里不再重复放一个「新任务」按钮。
     @ViewBuilder
     private var workbenchSections: some View {
         if workspaces.isEmpty {
@@ -137,12 +140,6 @@ struct ServerDetailView: View {
                     .onDelete { indexSet in
                         for index in indexSet { db.deleteTask(items[index]) }
                     }
-                    Button {
-                        startTask(in: workspace)
-                    } label: {
-                        Label("新任务", systemImage: "plus")
-                            .font(.subheadline)
-                    }
                 } header: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(workspace.name)
@@ -162,16 +159,6 @@ struct ServerDetailView: View {
         db.tasks
             .filter { $0.workspaceID == workspace.id }
             .sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    /// 直接建任务并推进对话,不再经过表单。
-    ///
-    /// 工作区由「新任务」按钮所在的分组决定,所以没有可问的;标题留空,
-    /// `TaskChatViewModel.send` 会用第一条消息的前 60 字补上。
-    private func startTask(in workspace: Workspace) {
-        let task = TaskRecord(workspaceID: workspace.id, title: "", status: .paused)
-        db.upsertTask(task)
-        path.append(.task(taskID: task.id))
     }
 
     // MARK: - 后台任务
