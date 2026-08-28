@@ -210,7 +210,7 @@ struct ServerDetailView: View {
                 if let jobError {
                     Text(jobError)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.caution)
                 }
             } header: {
                 Text("后台任务")
@@ -300,7 +300,7 @@ struct ServerDetailView: View {
                 if let remoteTaskError {
                     Text(remoteTaskError)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.caution)
                 }
             } header: {
                 Text("服务器上的任务")
@@ -395,7 +395,7 @@ struct ServerDetailView: View {
                     systemImage: "exclamationmark.shield"
                 )
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.caution)
             } else {
                 ForEach(live.displayFingerprints, id: \.self) { fingerprint in
                     Text(fingerprint)
@@ -408,7 +408,7 @@ struct ServerDetailView: View {
             if let warning = db.hostKeyWarnings[live.id] {
                 Text(warning)
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.caution)
                 Button("知道了") { db.dismissHostKeyWarning(hostID: live.id) }
             }
 
@@ -522,7 +522,7 @@ private struct JobRowView: View {
         switch job.state {
         case .running: return .blue
         case .finished: return job.didFail ? .red : .green
-        case .zombie, .unknown: return .orange
+        case .zombie, .unknown: return .caution
         case .gone: return .secondary
         }
     }

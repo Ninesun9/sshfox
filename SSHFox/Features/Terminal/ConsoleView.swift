@@ -28,7 +28,7 @@ struct ConsoleView: View {
 
         var color: SwiftUI.Color {
             switch self {
-            case .connecting: return .orange
+            case .connecting: return .caution
             case .connected: return .green
             case .failed: return .red
             }
@@ -148,7 +148,7 @@ struct ConsoleView: View {
                         .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.accentColor)
             }
         }
         .padding(.horizontal, 12)

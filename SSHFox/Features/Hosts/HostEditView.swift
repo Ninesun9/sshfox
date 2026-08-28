@@ -87,7 +87,7 @@ struct HostEditView: View {
                             systemImage: "exclamationmark.shield"
                         )
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.caution)
                     } else {
                         ForEach(stored.displayFingerprints, id: \.self) { fingerprint in
                             Text(fingerprint)
@@ -102,7 +102,7 @@ struct HostEditView: View {
                     if let warning = db.hostKeyWarnings[hostID] {
                         Text(warning)
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.caution)
                         Button("知道了") {
                             db.dismissHostKeyWarning(hostID: hostID)
                         }

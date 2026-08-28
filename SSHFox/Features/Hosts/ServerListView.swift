@@ -156,7 +156,7 @@ private struct ServerRowView: View {
             if waiting > 0 {
                 Text("\(waiting) 个等待确认")
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.caution)
             }
             if failed > 0 {
                 Text("\(failed) 个失败")

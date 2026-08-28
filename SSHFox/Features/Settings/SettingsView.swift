@@ -18,7 +18,7 @@ struct SettingsView: View {
                     Section {
                         Label(warning, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.caution)
                         Button("我知道了") { db.dismissStorageWarning() }
                     } header: {
                         Text("数据读取异常")

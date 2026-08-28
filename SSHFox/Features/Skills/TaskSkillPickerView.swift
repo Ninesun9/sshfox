@@ -87,7 +87,7 @@ struct TaskSkillPickerView: View {
                     if let scanError {
                         Text(scanError)
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.caution)
                     }
                     ForEach(workspaceSkills) { info in
                         let key = SkillRef.workspace(relativePath: info.relativePath).stableKey

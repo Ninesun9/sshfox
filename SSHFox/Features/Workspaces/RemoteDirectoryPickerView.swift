@@ -31,7 +31,7 @@ struct RemoteDirectoryPickerView: View {
                     // 在这上面建立有意义的边界。这里直接挡住,比事后报错友好。
                     Label("不能把整个根目录作为工作区,请进入具体的项目目录。", systemImage: "exclamationmark.triangle")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.caution)
                 }
             } header: {
                 Text("当前目录")

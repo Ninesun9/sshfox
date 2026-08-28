@@ -54,7 +54,7 @@ struct OnboardingView: View {
             Spacer()
             Image(systemName: "terminal.fill")
                 .font(.system(size: 60))
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.accentColor)
             Text("欢迎使用 SSHFox")
                 .font(.largeTitle.weight(.bold))
             Text("连接你自己的 Mac 或服务器,\n用自然语言让 AI 读代码、改文件、跑测试,\n并在手机上审查每一处变更。")
@@ -146,7 +146,7 @@ struct OnboardingView: View {
         HStack(alignment: .top, spacing: 14) {
             Image(systemName: icon)
                 .font(.title2)
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.accentColor)
                 .frame(width: 34)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.headline)

@@ -137,7 +137,7 @@ struct ServerMetricsOverviewSection: View {
                 // 撑开一屏高度只会把工作台和终端按钮推到看不见的地方。
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.caution)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("监控暂时不可用")
                             .font(.subheadline.weight(.medium))

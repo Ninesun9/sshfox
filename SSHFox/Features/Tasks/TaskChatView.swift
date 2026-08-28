@@ -111,17 +111,17 @@ private struct TaskChatContentView: View {
                         if let error = vm.setupError {
                             Label(error, systemImage: "gearshape.arrow.triangle.2.circlepath")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Color.caution)
                                 .padding(10)
-                                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                                .background(Color.caution.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
                         }
 
                         if let warning = vm.skillLoadWarning {
                             Label(warning, systemImage: "exclamationmark.triangle")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Color.caution)
                                 .padding(10)
-                                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                                .background(Color.caution.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
                         }
 
                         if let note = vm.lastRunNote {
