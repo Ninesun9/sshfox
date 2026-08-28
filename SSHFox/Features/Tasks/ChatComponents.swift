@@ -1,33 +1,213 @@
 import SwiftUI
 
+/// 头像列宽度,气泡与系统卡片的左侧缩进都靠它对齐——头像 24pt + 间距 7pt。
+enum ChatMetrics {
+    static let avatarSize: CGFloat = 24
+    static let avatarSpacing: CGFloat = 7
+    static let avatarColumn: CGFloat = avatarSize + avatarSpacing
+    static let bubbleLargeRadius: CGFloat = 18
+    static let bubbleSmallRadius: CGFloat = 5
+}
+
+// MARK: - AI 头像
+
+/// AI 一侧固定的小头像。同一组连续消息只在第一条露出,其余用 `visible: false`
+/// 占位但不显示——保持左侧对齐,不是每条都露头像(那不是聊天软件的规矩)。
+struct AIAvatar: View {
+    var visible: Bool = true
+
+    var body: some View {
+        Circle()
+            .fill(
+                LinearGradient(
+                    colors: [Color.accentColor, Color.accentColor.opacity(0.55)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+            )
+            .frame(width: ChatMetrics.avatarSize, height: ChatMetrics.avatarSize)
+            .overlay {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .opacity(visible ? 1 : 0)
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - 日期分隔线
+
+func dayDividerLabel(_ date: Date) -> String {
+    let calendar = Calendar.current
+    if calendar.isDateInToday(date) { return "今天" }
+    if calendar.isDateInYesterday(date) { return "昨天" }
+    return date.formatted(.dateTime.month(.wide).day())
+}
+
+struct DayDividerView: View {
+    let date: Date
+
+    var body: some View {
+        Text(dayDividerLabel(date))
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(Color(.secondarySystemBackground), in: Capsule())
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+    }
+}
+
 // MARK: - 消息气泡
 
 struct MessageBubbleView: View {
     let message: ProviderMessage
+    /// 是否是同发送者连续消息里的第一条:决定要不要露头像、气泡朝头像那侧的角是不是收尖。
+    var isFirstInGroup: Bool = true
+    /// 是否是这一组的最后一条:决定要不要在气泡下方露出时间(与已送达标记)。
+    var isLastInGroup: Bool = true
+    /// 仅对 `role == "user"` 生效:这条消息是否已经确认同步到了远端服务器。
+    var isDelivered: Bool = false
 
     var body: some View {
         switch message.role {
         case "user":
-            HStack {
-                Spacer(minLength: 40)
-                Text(message.content ?? "")
-                    .padding(12)
-                    .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 14))
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack {
+                    Spacer(minLength: 44)
+                    Text(message.content ?? "")
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(userShape.fill(Color.accentColor))
+                }
+                if isLastInGroup { metaLine }
             }
+
         case "assistant":
             if let content = message.content, !content.isEmpty {
-                HStack {
-                    Text(content)
-                        .padding(12)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
-                        .textSelection(.enabled)
-                    Spacer(minLength: 40)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .bottom, spacing: ChatMetrics.avatarSpacing) {
+                        AIAvatar(visible: isFirstInGroup)
+                        Text(content)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .background(aiShape.fill(Color(.secondarySystemBackground)))
+                            .textSelection(.enabled)
+                        Spacer(minLength: 44)
+                    }
+                    if isLastInGroup {
+                        metaLine.padding(.leading, ChatMetrics.avatarColumn)
+                    }
                 }
             }
+
         case "tool":
-            ToolResultCard(message: message)
+            HStack(alignment: .top, spacing: ChatMetrics.avatarSpacing) {
+                AIAvatar(visible: isFirstInGroup)
+                ToolResultCard(message: message)
+            }
+
         default:
             EmptyView()
+        }
+    }
+
+    private var userShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: ChatMetrics.bubbleLargeRadius,
+            bottomLeadingRadius: ChatMetrics.bubbleLargeRadius,
+            bottomTrailingRadius: isFirstInGroup ? ChatMetrics.bubbleLargeRadius : ChatMetrics.bubbleSmallRadius,
+            topTrailingRadius: isFirstInGroup ? ChatMetrics.bubbleSmallRadius : ChatMetrics.bubbleLargeRadius,
+            style: .continuous
+        )
+    }
+
+    private var aiShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: isFirstInGroup ? ChatMetrics.bubbleSmallRadius : ChatMetrics.bubbleLargeRadius,
+            bottomLeadingRadius: isFirstInGroup ? ChatMetrics.bubbleLargeRadius : ChatMetrics.bubbleSmallRadius,
+            bottomTrailingRadius: ChatMetrics.bubbleLargeRadius,
+            topTrailingRadius: ChatMetrics.bubbleLargeRadius,
+            style: .continuous
+        )
+    }
+
+    @ViewBuilder
+    private var metaLine: some View {
+        // 两者都没有就不占位——不然会在气泡下面留一条空白窄缝。
+        if message.createdAt != nil || (message.role == "user" && isDelivered) {
+            HStack(spacing: 4) {
+                if let created = message.createdAt {
+                    Text(created, style: .time)
+                }
+                if message.role == "user" && isDelivered {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+        }
+    }
+}
+
+// MARK: - 执行中反馈(工具在远端跑的时候)
+
+/// 呼应聊天软件"对方正在输入"的效果,只是这里对方在执行一个具体动作。
+/// `text` 直接复用 `AgentRuntime` 给审批卡片用的同一份 preview 文案
+/// (例如"读取 routes/auth.js"、"npm test"),不额外拼语法。
+struct ActivityIndicatorBubble: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: ChatMetrics.avatarSpacing) {
+            AIAvatar()
+            HStack(spacing: 7) {
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                dots
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous)
+                    .fill(Color(.secondarySystemBackground))
+            )
+            Spacer(minLength: 44)
+        }
+    }
+
+    @ViewBuilder
+    private var dots: some View {
+        if reduceMotion {
+            staticDots
+        } else {
+            TimelineView(.animation) { context in
+                let t = context.date.timeIntervalSinceReferenceDate
+                HStack(spacing: 3) {
+                    ForEach(0..<3, id: \.self) { i in
+                        Circle()
+                            .frame(width: 5, height: 5)
+                            .foregroundStyle(.tertiary)
+                            .offset(y: CGFloat(sin(t * 4 + Double(i) * 0.6)) * -2.5)
+                    }
+                }
+            }
+        }
+    }
+
+    private var staticDots: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<3, id: \.self) { _ in
+                Circle().frame(width: 5, height: 5).foregroundStyle(.tertiary)
+            }
         }
     }
 }
@@ -75,7 +255,11 @@ struct ToolResultCard: View {
             }
         }
         .padding(10)
-        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color(.separator).opacity(0.3), lineWidth: 1)
+        )
     }
 }
 
@@ -141,9 +325,9 @@ struct ApprovalCardView: View {
             }
         }
         .padding(14)
-        .background(request.risk.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
+        .background(request.risk.color.opacity(0.08), in: RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16)
+            RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous)
                 .strokeBorder(request.risk.color.opacity(0.4), lineWidth: 1)
         )
     }

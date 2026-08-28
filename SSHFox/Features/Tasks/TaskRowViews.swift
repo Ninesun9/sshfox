@@ -31,63 +31,109 @@ func taskLocationText(_ task: TaskRecord, in db: AppDatabase) -> String {
 
 // MARK: - 行
 
-/// 服务器详情页里用的任务行:不带位置。
-/// 那一页本身就属于某台机器的某个工作区分组,再写一遍是噪音。
-struct TaskRowView: View {
-    @EnvironmentObject private var db: AppDatabase
-    let task: TaskRecord
+/// 任务列表的头像。复用聊天气泡同一个"sparkles"符号,颜色跟着状态走——
+/// 让任务列表和对话页读起来是同一套视觉语言,而不是两个各自设计的界面。
+private struct TaskAvatar: View {
+    let status: TaskStatus
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(task.title.isEmpty ? "新对话" : task.title)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(2)
-            HStack(spacing: 8) {
-                StatusBadge(status: task.status)
-                RunningJobsBadge(taskID: task.id)
-                Spacer()
-                Text(task.updatedAt.formatted(.relative(presentation: .named)))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+        Circle()
+            .fill(status.color.opacity(0.16))
+            .frame(width: 38, height: 38)
+            .overlay {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(status.color)
             }
-        }
-        .padding(.vertical, 2)
     }
 }
 
-/// 跨服务器场景用的任务行:带位置。
-/// 任务页和服务器页顶部的「需要你处理」共用这一个,两处显示保持一致。
-struct TaskLocationRowView: View {
+/// 最后一句消息预览,微信/Telegram 会话列表里名字下面那一行。
+///
+/// 直接在 `body` 里同步读——转录是磁盘上的小 JSON 文件,本地读取,不是网络请求,
+/// 这一点和同一行里 `StatusBadge`/`RunningJobsBadge` 已经在做的事(同步查
+/// `AppDatabase` 的内存状态)是同一类操作,没有理由单独为它发明一套异步加载。
+private struct LastMessagePreview: View {
     @EnvironmentObject private var db: AppDatabase
     let task: TaskRecord
-    var showsTime: Bool = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(task.title.isEmpty ? "新对话" : task.title)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(2)
-            HStack(spacing: 8) {
-                StatusBadge(status: task.status)
-                RunningJobsBadge(taskID: task.id)
-                Text(taskLocationText(task, in: db))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    // 尾部截断,不是头部。这里是「服务器名 · 工作区名」,
-                    // 服务器名在前且最需要辨认;头部截断会把它切成「…me Mac mini」。
-                    // (工作区路径那种才该头部截断——那种是尾巴更重要。)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-                if showsTime {
-                    Spacer(minLength: 4)
+        if let preview = ChatLayout.lastMessagePreview(db.loadTranscript(taskID: task.id)) {
+            Text(preview)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+}
+
+/// 服务器详情页里用的任务行:不带位置。
+/// 那一页本身就属于某台机器的某个工作区分组,再写一遍是噪音。
+struct TaskRowView: View {
+    let task: TaskRecord
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            TaskAvatar(status: task.status)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(task.title.isEmpty ? "新对话" : task.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
                     Text(task.updatedAt.formatted(.relative(presentation: .named)))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
+                LastMessagePreview(task: task)
+                HStack(spacing: 8) {
+                    StatusBadge(status: task.status)
+                    RunningJobsBadge(taskID: task.id)
+                }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
+    }
+}
+
+/// 跨服务器场景用的任务行:带位置。
+/// 目前只有任务页这一个调用点(服务器页顶部曾经的「需要你处理」重复了同一份数据,
+/// 已撤掉——角标已经是够用的信号,见 `RootTabView`)。
+struct TaskLocationRowView: View {
+    @EnvironmentObject private var db: AppDatabase
+    let task: TaskRecord
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            TaskAvatar(status: task.status)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(task.title.isEmpty ? "新对话" : task.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(task.updatedAt.formatted(.relative(presentation: .named)))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                LastMessagePreview(task: task)
+                HStack(spacing: 8) {
+                    StatusBadge(status: task.status)
+                    RunningJobsBadge(taskID: task.id)
+                    Text(taskLocationText(task, in: db))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        // 尾部截断,不是头部。这里是「服务器名 · 工作区名」,
+                        // 服务器名在前且最需要辨认;头部截断会把它切成「…me Mac mini」。
+                        // (工作区路径那种才该头部截断——那种是尾巴更重要。)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                }
+            }
+        }
+        .padding(.vertical, 3)
     }
 }
 

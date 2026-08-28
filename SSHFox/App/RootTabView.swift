@@ -25,9 +25,15 @@ struct RootTabView: View {
 
             TaskTabView()
                 .tabItem { Label("任务", systemImage: "sparkles") }
-                // 角标挂在任务页:它是任务的归属地。
-                // 服务器页顶部那条「需要你处理」不因此撤掉——那是启动即可见的最短路径,
-                // 而角标的职责是"你没在看这一页时也告诉你"。两者分工不同。
+                // 角标是"需要处理"这件事唯一的被动信号,不在服务器页重复一份。
+                //
+                // 原来两处都有:服务器页顶部一条列表 + 这个角标。撤掉服务器页那条是因为
+                // 两处渲染的是同一份 tasksNeedingAttention()、同一个 TaskLocationRowView,
+                // 而任务页本来就把它们排到最前面、还带着预览——服务器页那条纯属重复维护。
+                // 当初留着它的理由是"服务器页是默认落地页,零点击可见",但按当前架构站不住:
+                // waitingApproval(真正紧急、AI 卡住等你点的那种)离开页面就被清成 paused,
+                // 这里今天只会出现 failed——一个已经跑完但失败的任务,不会因为晚一分钟
+                // 看见而变得更糟,不值得为它单独占服务器页一块地方。
                 .badge(tasksNeedingAttention(in: db).count)
                 .tag(MainTab.tasks)
 

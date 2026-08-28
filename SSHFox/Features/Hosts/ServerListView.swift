@@ -69,8 +69,6 @@ struct ServerListView: View {
 
     var body: some View {
         List {
-            attentionSection
-
             if db.hosts.isEmpty {
                 Section {
                     ContentUnavailableView {
@@ -103,23 +101,6 @@ struct ServerListView: View {
         // 纯内存查询,不发网络请求。回到本页时刷新一次即可覆盖
         // 「刚从详情页连过、退回来状态该变绿」这个主要场景。
         .task { connectedHosts = await appState.sshSessions.connectedHostIDs() }
-    }
-
-    @ViewBuilder
-    private var attentionSection: some View {
-        let items = tasksNeedingAttention(in: db)
-        if !items.isEmpty {
-            Section {
-                ForEach(items) { task in
-                    NavigationLink(value: ServerRoute.task(taskID: task.id)) {
-                        TaskLocationRowView(task: task, showsTime: false)
-                    }
-                }
-            } header: {
-                Label("需要你处理", systemImage: "exclamationmark.circle.fill")
-                    .foregroundStyle(.orange)
-            }
-        }
     }
 }
 
