@@ -1,0 +1,30 @@
+# Build artifacts
+bin/
+obj/
+out/
+publish/
+*.user
+*.suo
+
+# VS
+.vs/
+.vscode/
+
+# Rider
+.idea/
+
+# Local config
+*.local
+local.properties
+appsettings.Development.json
+
+# OS junk (avoid the iOS AppleDouble problem in this repo)
+._*
+Thumbs.db
+.DS_Store
+
+# Test results
+TestResults/
+coverage/
+*.coverage
+*.trx
