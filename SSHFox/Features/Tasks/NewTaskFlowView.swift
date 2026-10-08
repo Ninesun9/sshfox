@@ -105,6 +105,8 @@ private struct HostPickList: View {
 
 private struct WorkspacePickList: View {
     @EnvironmentObject private var db: AppDatabase
+    @EnvironmentObject private var store: PurchaseManager
+    @State private var paywall: ProFeature?
     let host: SSHHost
     @Binding var path: [NewTaskFlowView.Step]
     let createTask: (Workspace) -> Void
@@ -143,7 +145,11 @@ private struct WorkspacePickList: View {
 
             Section {
                 Button {
-                    path.append(.newWorkspace(hostID: host.id))
+                    if Entitlements.canAddWorkspace(isPro: store.isPro, currentCount: db.workspaces.count) {
+                        path.append(.newWorkspace(hostID: host.id))
+                    } else {
+                        paywall = .moreWorkspaces
+                    }
                 } label: {
                     Label("新建工作区", systemImage: "folder.badge.plus")
                 }
@@ -151,5 +157,6 @@ private struct WorkspacePickList: View {
         }
         .navigationTitle(host.name)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $paywall) { PaywallView(trigger: $0) }
     }
 }

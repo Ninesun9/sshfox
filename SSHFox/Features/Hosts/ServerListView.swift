@@ -5,9 +5,15 @@ import SwiftUI
 /// 刻意只存 **id** 而不是整个值:`SSHHost` / `TaskRecord` 是值类型,
 /// 把它们放进导航路径后,用户在详情页里改了名字或标题,路径里那份就成了旧快照。
 /// 存 id、在目标页现查,顺带还能优雅处理"页面还开着但对象已被删除"。
+/// 这个栈**只通到服务器详情页**,没有 `.task`。
+///
+/// 曾经有过一个 `.task(taskID:)`,让服务器详情页的任务列表能直接跳进对话。
+/// 那条路径正是"人在服务器标签页里点一下、却落进对话、标签栏纹丝不动"的来源,
+/// 已经连同那份任务列表一起撤掉(见 `ServerDetailView` 顶部注释)。
+/// 要落到某个任务,走 `AppState.pendingTaskID` + `selectedTab`,标签栏会跟着切。
+/// 不要把 `.task` 加回来。
 enum ServerRoute: Hashable {
     case server(hostID: UUID)
-    case task(taskID: UUID)
 }
 
 /// 第一页:服务器。
@@ -37,22 +43,12 @@ struct ServerTabView: View {
                     switch route {
                     case .server(let hostID):
                         if let host = db.host(id: hostID) {
-                            ServerDetailView(host: host, path: $path)
+                            ServerDetailView(host: host)
                         } else {
                             ContentUnavailableView(
                                 "服务器已删除",
                                 systemImage: "server.rack",
                                 description: Text("这台服务器已经不在列表里了。")
-                            )
-                        }
-                    case .task(let taskID):
-                        if let task = db.tasks.first(where: { $0.id == taskID }) {
-                            TaskChatView(task: task)
-                        } else {
-                            ContentUnavailableView(
-                                "任务已删除",
-                                systemImage: "sparkles",
-                                description: Text("这个任务已经不存在了。")
                             )
                         }
                     }
@@ -64,7 +60,9 @@ struct ServerTabView: View {
 struct ServerListView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var db: AppDatabase
+    @EnvironmentObject private var store: PurchaseManager
     @State private var showingAddHost = false
+    @State private var paywall: ProFeature?
     @State private var connectedHosts: Set<UUID> = []
 
     var body: some View {
@@ -76,7 +74,7 @@ struct ServerListView: View {
                     } description: {
                         Text("添加你的 Mac mini、Linux 主机或云服务器。远端只需要开启标准 SSH。")
                     } actions: {
-                        Button("添加服务器") { showingAddHost = true }
+                        Button("添加服务器") { addHost() }
                             .buttonStyle(.borderedProminent)
                     }
                 }
@@ -93,14 +91,23 @@ struct ServerListView: View {
         }
         .navigationTitle("服务器")
         .toolbar {
-            Button { showingAddHost = true } label: { Image(systemName: "plus") }
+            Button { addHost() } label: { Image(systemName: "plus") }
         }
         .sheet(isPresented: $showingAddHost) {
             NavigationStack { HostEditView(host: nil) }
         }
+        .sheet(item: $paywall) { PaywallView(trigger: $0) }
         // 纯内存查询,不发网络请求。回到本页时刷新一次即可覆盖
         // 「刚从详情页连过、退回来状态该变绿」这个主要场景。
         .task { connectedHosts = await appState.sshSessions.connectedHostIDs() }
+    }
+
+    private func addHost() {
+        if Entitlements.canAddHost(isPro: store.isPro, currentCount: db.hosts.count) {
+            showingAddHost = true
+        } else {
+            paywall = .multipleHosts
+        }
     }
 }
 

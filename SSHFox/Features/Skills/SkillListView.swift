@@ -4,6 +4,8 @@ import SwiftUI
 /// 一个对象只有一个家(两个入口意味着两条独立导航栈,状态互相不可预期)。
 struct SkillListView: View {
     @EnvironmentObject private var db: AppDatabase
+    @EnvironmentObject private var store: PurchaseManager
+    @State private var paywall: ProFeature?
     @State private var editing: LocalSkill?
     @State private var showingAdd = false
     @State private var showingImport = false
@@ -13,9 +15,19 @@ struct SkillListView: View {
             // 导入放最上面:这是最常见的获取途径,也是用户要求的"显眼入口"。
             Section {
                 Button {
-                    showingImport = true
+                    if store.isPro {
+                        showingImport = true
+                    } else {
+                        paywall = .skillImport
+                    }
                 } label: {
-                    Label("从链接导入(GitHub 仓库 / SKILL.md)", systemImage: "link.badge.plus")
+                    HStack {
+                        Label("从链接导入(GitHub 仓库 / SKILL.md)", systemImage: "link.badge.plus")
+                        if !store.isPro {
+                            Spacer()
+                            ProTag()
+                        }
+                    }
                 }
                 Button {
                     showingAdd = true
@@ -108,6 +120,7 @@ struct SkillListView: View {
                 SkillImportView()
             }
         }
+        .sheet(item: $paywall) { PaywallView(trigger: $0) }
     }
 }
 

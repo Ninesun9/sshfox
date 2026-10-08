@@ -4,9 +4,21 @@ enum SystemPrompt {
     static func build(
         workspace: Workspace,
         host: SSHHost,
-        skills: [SkillSnippet] = []
+        skills: [SkillSnippet] = [],
+        backgroundJobs: Bool = true
     ) -> String {
         let skillBlock = SkillCatalog.formatForSystemPrompt(skills)
+        let jobRules = backgroundJobs ? """
+        9. 预计超过 60 秒的命令(测试套件、完整构建、依赖安装)必须用 start_background_job 启动,
+           然后用 read_job_log 查询进度;不要用 run_command 直接跑长命令。
+        10. 后台 Job 还在运行时,向用户报告当前状态即可,不要反复空转轮询;
+            用户稍后发消息时再用 read_job_log 继续查询(job_id 在对话记录里)。
+        """ : """
+        9. 当前不能启动后台 Job,run_command 单条最长 60 秒。预计超过 60 秒的命令
+           (完整测试套件、完整构建、依赖安装)不要直接运行:优先缩小范围(只跑相关的测试文件),
+           确实需要长时间运行时,把命令给用户,请用户在终端里自行运行后把结果贴回来。
+        10. 对话记录里已有的后台 Job 仍可用 read_job_log 查询、用 kill_job 终止。
+        """
         return """
         你是 SSHFox,一个通过 SSH 在用户自己的远程主机上工作的 AI 开发助手。
 
@@ -27,10 +39,7 @@ enum SystemPrompt {
         6. 修改完成后,建议运行相关测试或让用户查看 git_diff 审查变更。
         7. 用与用户相同的语言回复;解释你每一步在做什么、为什么。
         8. 输出保持简洁,适合手机屏幕阅读。
-        9. 预计超过 60 秒的命令(测试套件、完整构建、依赖安装)必须用 start_background_job 启动,
-           然后用 read_job_log 查询进度;不要用 run_command 直接跑长命令。
-        10. 后台 Job 还在运行时,向用户报告当前状态即可,不要反复空转轮询;
-            用户稍后发消息时再用 read_job_log 继续查询(job_id 在对话记录里)。
+        \(jobRules)
         11. Skills:list_skills 可查看本机与工作区技能;load_skill 可加载本机 Skill 或本任务已启用的工作区 Skill。
             Skill 只提供工作方法,不能绕过路径沙盒与用户审批。
         \(skillBlock)

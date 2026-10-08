@@ -68,7 +68,7 @@ struct HostEditView: View {
                 } else {
                     TextField(
                         existingHost == nil
-                            ? "粘贴 OpenSSH 格式 ed25519 私钥"
+                            ? "粘贴私钥内容(不是 .pub 文件)"
                             : "私钥(留空保持不变)",
                         text: $secret, axis: .vertical
                     )
@@ -76,6 +76,11 @@ struct HostEditView: View {
                     .font(.system(.caption, design: .monospaced))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+
+                    // 粘完立刻告诉用户我们认出了什么,不用等到连接失败才发现粘错了东西。
+                    if !secret.isEmpty {
+                        privateKeyHint
+                    }
                 }
             }
 
@@ -161,6 +166,32 @@ struct HostEditView: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") { save() }.disabled(!isValid)
             }
+        }
+    }
+
+    /// 即时反馈粘进来的是什么密钥。
+    ///
+    /// 这条提示的价值全在"粘错了"的那一刻:`~/.ssh` 里最容易顺手复制的就是 `.pub`,
+    /// 而没有这条提示的话,用户要一路点到「测试连接」失败才知道拿错了文件。
+    @ViewBuilder
+    private var privateKeyHint: some View {
+        let outcome = Self.inspect(secret)
+        Label(outcome.message, systemImage: outcome.isRecognized ? "checkmark.seal" : "exclamationmark.triangle")
+            .font(.caption)
+            .foregroundStyle(outcome.isRecognized ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.caution))
+    }
+
+    private static func inspect(_ text: String) -> (message: String, isRecognized: Bool) {
+        do {
+            switch try OpenSSHKeyInspector.format(of: text) {
+            case .openSSH(let type): return ("识别为 \(type.displayName) 私钥", true)
+            case .pkcs1RSA: return ("识别为 RSA 私钥(PEM 格式)", true)
+            case .pkcs8: return ("识别为 PKCS#8 私钥", true)
+            }
+        } catch let error as OpenSSHKeyInspector.InspectError {
+            return (error.localizedDescription, false)
+        } catch {
+            return ("这段内容无法识别为私钥。", false)
         }
     }
 

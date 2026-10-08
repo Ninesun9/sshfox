@@ -68,7 +68,7 @@ private struct TaskChatContentView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(renderPlan) { item in
+                        ForEach(vm.renderPlan) { item in
                             switch item.kind {
                             case .dayDivider(let date):
                                 DayDividerView(date: date)
@@ -134,15 +134,58 @@ private struct TaskChatContentView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
+                    .frame(maxWidth: ChatMetrics.readableWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
                 // 手机上收起键盘必须有明确入口。这里给的是 iMessage 那种下滑收起,
                 // 配合输入框上方的「收起键盘」按钮,两条路都通。
                 .scrollDismissesKeyboard(.interactively)
+                // 打开任务直接落在最新一条。
+                //
+                // 聊天流「越新越靠下」,有历史的任务从顶部打开等于每次都要手动划到底
+                // 才能接着聊——转录越长越难受,而那是进这一页最常见的目的。
+                //
+                // ## 为什么是这个看起来很土的写法
+                //
+                // 这里确实在赌布局能在 50ms 内完成,不好看。但更"原生"的两条路都实测**更差**,
+                // 记在这里免得后人再走一遍:
+                //
+                // 1. **只用 `.defaultScrollAnchor(.bottom)`** —— 没有时序问题,但它会把
+                //    **短对话**也压到屏幕底部。两条消息的对话上方留一大片空白,
+                //    看着像渲染出错(iMessage / Telegram 的短对话都贴顶)。
+                // 2. **`.defaultScrollAnchor(.bottom)` + 内容 `minHeight` 撑满视口顶部对齐**
+                //    —— 想同时解决上一条,结果**长对话变成空白页**:锚点落到了内容之外。
+                //
+                // 所以留显式滚动。它在内容不足一屏时天然是空操作(短对话自动贴顶),
+                // 内容超一屏时精确定位到底部。代价只是那个 50ms。
+                .task(id: vm.task.id) {
+                    // 滚两次:第一次覆盖"内容已布局好"的情况(转录短、或视图被复用)立刻到位;
+                    // 第二次等 LazyVStack 把下方的行补齐之后校准。缺任意一次都会有一类情况落不准。
+                    // 不加动画:首次定位是"就该在这儿",带动画会看到内容从头飞到尾。
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                    try? await Task.sleep(for: .milliseconds(50))
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
                 .onChange(of: vm.transcript.count) {
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onChange(of: vm.streamingText) {
                     proxy.scrollTo("bottom", anchor: .bottom)
+                }
+                // 键盘升起时也要重新贴底。
+                //
+                // 少了这一条的表现就是「一打开键盘,最后几条消息被挡住」:
+                // 键盘出现让 ScrollView 变矮,但内容偏移不动,原本贴底的位置就被推到了
+                // 输入框后面。中文输入更明显——候选词栏又多占一截高度。
+                //
+                // 等一帧再滚:焦点变化和键盘动画是同时开始的,立刻滚会按**变矮之前**的
+                // 高度算,还是差一截。这里和首次定位是同一类时序问题(见上面那段注释)。
+                .onChange(of: inputFocused) { _, focused in
+                    guard focused else { return }
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(120))
+                        withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
                 }
                 // 审批卡片出现时立刻收起键盘。
                 // 卡片渲染在对话流里,键盘升着的时候很可能正好被挡住,
@@ -154,7 +197,9 @@ private struct TaskChatContentView: View {
             }
 
             Divider()
-            inputBar
+            VStack(spacing: 0) { inputBar }
+                .frame(maxWidth: ChatMetrics.readableWidth)
+                .frame(maxWidth: .infinity)
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -203,7 +248,8 @@ private struct TaskChatContentView: View {
         }
         .sheet(isPresented: $showingTerminal) {
             NavigationStack {
-                ConsoleView(host: vm.host)
+                // 带上工作区:终端会接进这个项目专属的 tmux 会话,且首次创建时就在项目目录里。
+                ConsoleView(host: vm.host, workspace: vm.workspace)
             }
         }
         .sheet(isPresented: $showingSkills) {
@@ -217,7 +263,8 @@ private struct TaskChatContentView: View {
                 }
             }
         }
-        .keyboardDismissBar()
+        // 这一页**不挂** `.keyboardDismissBar()`:收起键盘的按钮已经做进输入栏左侧。
+        // 两个都留会出现两个「收起键盘」入口,而且键盘上方那条会把输入框再顶高一截。
         .onAppear { sendInitialGoalIfNeeded() }
     }
 
@@ -247,11 +294,6 @@ private struct TaskChatContentView: View {
             .background(Color(.secondarySystemBackground))
         }
         .buttonStyle(.plain)
-    }
-
-    /// system 消息永远不进聊天流,过滤之后再规划分组与日期分隔线。
-    private var renderPlan: [ChatLayout.Item] {
-        ChatLayout.plan(for: vm.transcript.filter { $0.role != "system" })
     }
 
     /// 这条用户消息是否已经确认同步到了服务器。
@@ -285,6 +327,26 @@ private struct TaskChatContentView: View {
                 .padding(.top, 4)
         }
         HStack(alignment: .bottom, spacing: 10) {
+            // 收起键盘。放在输入框**左侧**而不是键盘上方的工具条里,有两个理由:
+            // 一是右侧已经被发送/停止占着,收起和发送挨在一起很容易误点——
+            // 而这两个动作的后果完全不同(一个只是收键盘,一个把消息发出去)。
+            // 二是键盘上方那条工具栏在中文输入时会被候选词栏挤开,位置飘忽。
+            //
+            // 只在键盘真的升起时出现:键盘没起的时候摆一个"收起键盘"没有意义,
+            // 还白占一块输入宽度。
+            if inputFocused {
+                Button {
+                    inputFocused = false
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                }
+                .accessibilityLabel("收起键盘")
+                .transition(.scale.combined(with: .opacity))
+            }
+
             TextField("描述你的开发任务…", text: $input, axis: .vertical)
                 .lineLimit(1...5)
                 .focused($inputFocused)
@@ -314,6 +376,7 @@ private struct TaskChatContentView: View {
                 .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
+        .animation(.snappy(duration: 0.18), value: inputFocused)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
     }

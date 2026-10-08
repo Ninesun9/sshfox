@@ -1,0 +1,93 @@
+{
+  "appPolicies" : {
+    "eula" : "",
+    "policies" : [
+      {
+        "locale" : "en_US",
+        "policyText" : "",
+        "policyURL" : ""
+      }
+    ]
+  },
+  "identifier" : "5E1A7C3B",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "9.99",
+      "familyShareable" : true,
+      "internalID" : "6A1F0B21",
+      "localizations" : [
+        {
+          "description" : "一次购买,永久解锁 SSHFox Pro",
+          "displayName" : "SSHFox Pro 永久版",
+          "locale" : "zh_Hans"
+        },
+        {
+          "description" : "Unlock SSHFox Pro forever",
+          "displayName" : "SSHFox Pro Lifetime",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "dev.ninesun.SSHFox.pro.lifetime",
+      "referenceName" : "Pro Lifetime",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : {
+    "_applicationInternalID" : "",
+    "_developerTeamID" : "F77N68HPKY",
+    "_failTransactionsEnabled" : false,
+    "_locale" : "zh_Hans",
+    "_storefront" : "USA",
+    "_storeKitErrors" : [
+
+    ]
+  },
+  "subscriptionGroups" : [
+    {
+      "id" : "3C9D2E10",
+      "localizations" : [
+
+      ],
+      "name" : "SSHFox Pro",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [
+
+          ],
+          "codeOffers" : [
+
+          ],
+          "displayPrice" : "0.99",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "7B2E1C32",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "按月订阅 SSHFox Pro",
+              "displayName" : "SSHFox Pro 月度",
+              "locale" : "zh_Hans"
+            },
+            {
+              "description" : "SSHFox Pro monthly subscription",
+              "displayName" : "SSHFox Pro Monthly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "dev.ninesun.SSHFox.pro.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Pro Monthly",
+          "subscriptionGroupID" : "3C9D2E10",
+          "type" : "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version" : {
+    "major" : 3,
+    "minor" : 0
+  }
+}

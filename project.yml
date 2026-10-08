@@ -9,6 +9,12 @@ packages:
   Citadel:
     url: https://github.com/orlandos-nl/Citadel.git
     from: "0.8.0"
+  # RSA 私钥认证要用 `_RSA.Signing`(PKCS#1 v1.5 + SHA-256),Citadel 自带的 RSA 只签 SHA-1。
+  # Citadel 本来就依赖 swift-crypto,这里只是把 `_CryptoExtras` 这个 product 也显式连进来,
+  # 不会引入新的下载。版本下限跟 Citadel 对齐。
+  swift-crypto:
+    url: https://github.com/apple/swift-crypto.git
+    from: "3.12.3"
   SwiftTerm:
     path: Vendor/SwiftTerm
 
@@ -20,6 +26,8 @@ targets:
       - path: SSHFox
     dependencies:
       - package: Citadel
+      - package: swift-crypto
+        product: _CryptoExtras
       - package: SwiftTerm
     info:
       path: SSHFox/Info.plist
@@ -30,11 +38,18 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # iPad 必须四个方向都支持,否则 Split View / Slide Over 会被系统拒绝。
+        # 竖屏倒置只在 iPad 上给——手机上倒置着用没有意义,还会让来电等系统界面别扭。
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSFaceIDUsageDescription: 用于解锁保存在本机的 SSH 凭据与 API Key。
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.9"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: F77N68HPKY
@@ -66,6 +81,9 @@ schemes:
         SSHFoxTests: [test]
     run:
       config: Debug
+      # 本地 StoreKit 测试配置:模拟器里不连 App Store 也能走完购买/恢复流程。
+      # 产品 ID 与价格必须和 App Store Connect 里建的保持一致(见 PurchaseManager.ProductID)。
+      storeKitConfiguration: StoreKit/SSHFox.storekit
     test:
       config: Debug
       targets:
