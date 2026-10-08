@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 首次使用引导:欢迎与隐私说明 → 三步准备清单(主机 / 模型 / 工作区)。
 struct OnboardingView: View {
@@ -33,6 +34,9 @@ struct OnboardingView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 16)
         }
+        // iPad 上整屏铺开会让这几页的文字横跨一米宽,居中限宽后与手机上观感一致。
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
         .interactiveDismissDisabled()
         .sheet(isPresented: $showingAddHost) {
             NavigationStack { HostEditView(host: nil) }
@@ -57,7 +61,7 @@ struct OnboardingView: View {
                 .foregroundStyle(Color.accentColor)
             Text("欢迎使用 SSHFox")
                 .font(.largeTitle.weight(.bold))
-            Text("连接你自己的 Mac 或服务器,\n用自然语言让 AI 读代码、改文件、跑测试,\n并在手机上审查每一处变更。")
+            Text("连接你自己的 Mac 或服务器,\n用自然语言让 AI 读代码、改文件、跑测试,\n并在\(Self.deviceName)上审查每一处变更。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -72,7 +76,7 @@ struct OnboardingView: View {
             Spacer()
             Text("你的数据只在两个地方")
                 .font(.title2.weight(.bold))
-            row(icon: "iphone", title: "你的 iPhone",
+            row(icon: Self.deviceIcon, title: "你的 \(Self.deviceName)",
                 text: "SSH 凭据与 API Key 只存在本机 Keychain。任务记录默认也只在本机——没有 SSHFox 服务器。")
             row(icon: "server.rack", title: "你自己的主机",
                 text: "所有命令只在你添加的 SSH 主机上执行。开启同步后,任务记录也会存到那台机器上。")
@@ -121,6 +125,11 @@ struct OnboardingView: View {
         }
         .padding(.horizontal, 32)
     }
+
+    /// 同一套文案在 iPhone 和 iPad 上都要说得准,所以设备名现取。
+    private static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    private static var deviceName: String { isPad ? "iPad" : "iPhone" }
+    private static var deviceIcon: String { isPad ? "ipad" : "iphone" }
 
     private var allDone: Bool {
         !db.hosts.isEmpty && !db.modelConfigs.isEmpty && !db.workspaces.isEmpty

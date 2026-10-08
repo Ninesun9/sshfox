@@ -4,7 +4,15 @@ import Combine
 /// 把 AgentRuntime 的事件流桥接到 SwiftUI,并负责任务状态与转录持久化。
 @MainActor
 final class TaskChatViewModel: ObservableObject {
-    @Published var transcript: [ProviderMessage] = []
+    /// 对话转录。**只能通过 `setTranscript(_:)` 写**,见那个方法的注释。
+    @Published private(set) var transcript: [ProviderMessage] = []
+    /// 聊天流的渲染计划(分组、日期分隔线),**缓存**而不是每次渲染重算。
+    ///
+    /// 这是个性能修复,不是整洁癖。之前它是视图里的一个 computed property,
+    /// 于是每个流式 token 都会重算一遍:先 `filter` 出一份新数组,再对**每条消息**
+    /// 做一次 `Calendar.startOfDay`。Calendar 运算很贵,转录一长就压在主线程上,
+    /// 表现是打字明显卡顿——而这份计划跟流式文字**毫无关系**,它只依赖 transcript。
+    @Published private(set) var renderPlan: [ChatLayout.Item] = []
     @Published var streamingText: String = ""
     @Published var pendingApproval: ApprovalRequest?
     @Published var isRunning = false
@@ -30,12 +38,19 @@ final class TaskChatViewModel: ObservableObject {
     private let appState: AppState
     private var runtime: AgentRuntime?
     private var eventTask: Task<Void, Never>?
+    /// 攒着还没刷进 `streamingText` 的增量。
+    private var pendingDelta = ""
+    /// 正在等待的那次刷新。非 nil 表示已经排过队,不用再排。
+    private var streamFlushTask: Task<Void, Never>?
     /// 工作区 skill 正文缓存(键 → 片段)。skill 文件在任务生命周期内基本不变,
     /// 不缓存的话每发一条消息都要对每个 ws: skill 跑 4 条 SSH 命令。
     /// 选择变更(updateEnabledSkills)时整体失效。
     private var workspaceSkillCache: [String: SkillSnippet] = [:]
     /// skill 选择变更时若任务正在执行,不打断;当前轮跑完后再重建 runtime。
     private var needsRuntimeRebuild = false
+    /// 构建 runtime 时的 Pro 状态。工具集固化在 runtime 的 ToolContext 里,
+    /// 任务中途买了(或订阅过期了)要在下一次 send 前重建,否则后台 Job 的开关不会跟着变。
+    private var runtimeBuiltWithPro: Bool?
 
     init?(task: TaskRecord, appState: AppState) {
         guard let workspace = appState.database.workspace(id: task.workspaceID),
@@ -45,9 +60,26 @@ final class TaskChatViewModel: ObservableObject {
         self.workspace = workspace
         self.host = host
         self.appState = appState
-        self.transcript = appState.database.loadTranscript(taskID: task.id)
         self.tokensIn = task.tokensIn ?? 0
         self.tokensOut = task.tokensOut ?? 0
+        setTranscript(appState.database.loadTranscript(taskID: task.id))
+    }
+
+    /// 转录的**唯一写入口**。
+    ///
+    /// `renderPlan` 是 `transcript` 的派生值,两者必须一起更新——所以入口只留一个。
+    ///
+    /// 曾经的写法是给 `transcript` 挂 `didSet` 去重建 `renderPlan`。那是错的:
+    /// Swift 的属性观察器**在 init 期间不触发**,于是 `init` 里那次赋值不会重建,
+    /// 打开任何有历史的任务都是一片空白。当时的补法是在 init 末尾再补调一次——
+    /// 同一个不变式散在两个地方,下一个改动的人只会再踩一遍。
+    /// 现在把写入收成一个方法,不变式就只有一处可能出错。
+    private func setTranscript(_ messages: [ProviderMessage]) {
+        transcript = messages
+        // system 消息永远不进聊天流。分组与日期分隔线的计算对**每条消息**都要做一次
+        // `Calendar.startOfDay`(很贵),所以这里算一次存下来,绝不能放回视图里当
+        // computed property——那会让每个流式 token 都重算一遍,表现为打字卡顿。
+        renderPlan = ChatLayout.plan(for: messages.filter { $0.role != "system" })
     }
 
     /// 用量摘要,例如 "12.3k 入 / 4.5k 出 · 约 ¥0.08"。单价为 0 时不显示费用。
@@ -103,6 +135,7 @@ final class TaskChatViewModel: ObservableObject {
         let taskID = task.id
         let workspaceID = workspace.id
         let database = appState.database
+        let isPro = appState.store.isPro
         let router = ToolRouter(
             context: ToolContext(
                 ssh: ssh,
@@ -122,9 +155,11 @@ final class TaskChatViewModel: ObservableObject {
                             )
                         )
                     }
-                }
+                },
+                backgroundJobsEnabled: isPro
             )
         )
+        runtimeBuiltWithPro = isPro
         let newRuntime = AgentRuntime(
             provider: provider,
             router: router,
@@ -148,12 +183,52 @@ final class TaskChatViewModel: ObservableObject {
         }
     }
 
+    // MARK: - 流式刷新节流
+
+    /// 每 `streamFlushInterval` 把攒下的增量刷进 `streamingText`。
+    ///
+    /// 50ms ≈ 20 次/秒,肉眼看已经是连续流动的了,再快只是白烧主线程。
+    /// 取舍点在于:太长会让文字一跳一跳(像在分段蹦字),太短就回到每 token 一次重绘。
+    private static let streamFlushInterval = Duration.milliseconds(50)
+
+    private func scheduleStreamFlush() {
+        // 已经排过一次就不再排——这才是节流的关键,不然每个 delta 都起一个 Task,
+        // 等于没节流还多了一堆任务调度开销。
+        guard streamFlushTask == nil else { return }
+        streamFlushTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.streamFlushInterval)
+            guard let self, !Task.isCancelled else { return }
+            self.streamFlushTask = nil
+            self.flushPendingDelta()
+            // 这一轮刷完后如果又攒了新的(刷新期间模型还在吐),立刻排下一轮。
+            if !self.pendingDelta.isEmpty { self.scheduleStreamFlush() }
+        }
+    }
+
+    private func flushPendingDelta() {
+        guard !pendingDelta.isEmpty else { return }
+        streamingText += pendingDelta
+        pendingDelta = ""
+    }
+
+    private func cancelStreamFlush() {
+        streamFlushTask?.cancel()
+        streamFlushTask = nil
+        pendingDelta = ""
+    }
+
     private func handle(event: AgentEvent) {
         switch event {
         case .assistantDelta(let chunk):
-            streamingText += chunk
+            // 不直接写 streamingText:模型一秒能吐几十个 delta,每个都发一次
+            // objectWillChange 会把整个聊天页重绘几十次,打字就卡在这上面。
+            // 攒起来按固定节奏刷,见 `scheduleStreamFlush`。
+            pendingDelta += chunk
+            scheduleStreamFlush()
 
         case .assistantMessage:
+            // 整条消息已经进 transcript 了,攒着的碎片直接丢掉,否则会重复显示一段。
+            cancelStreamFlush()
             streamingText = ""
 
         case .toolStarted(_, _, let preview):
@@ -169,7 +244,7 @@ final class TaskChatViewModel: ObservableObject {
             appState.database.updateTaskStatus(task.id, status: .waitingApproval)
 
         case .transcriptUpdated(let messages):
-            transcript = messages
+            setTranscript(messages)
             appState.database.saveTranscript(messages, taskID: task.id)
 
         case .usage(let prompt, let completion):
@@ -180,6 +255,10 @@ final class TaskChatViewModel: ObservableObject {
             appState.database.upsertTask(task)
 
         case .runFinished(let status, let note):
+            // 先把攒着的最后一批增量刷出来。模型在最后一个 delta 之后可能直接结束,
+            // 不刷就等于凭空少一截正文。
+            flushPendingDelta()
+            cancelStreamFlush()
             isRunning = false
             pendingApproval = nil
             currentActivity = nil
@@ -212,7 +291,10 @@ final class TaskChatViewModel: ObservableObject {
         // 用户按下发送后立即把消息显示并持久化。即使模型、API Key 或 SSH
         // 凭据配置有误，输入内容也不能随着输入框清空而丢失。
         let transcriptBeforeSend = transcript
-        transcript.append(.user(trimmed))
+        if runtime != nil, runtimeBuiltWithPro != appState.store.isPro {
+            discardRuntime(cancel: false)
+        }
+        setTranscript(transcript + [.user(trimmed)])
         appState.database.saveTranscript(transcript, taskID: task.id)
         isRunning = true
         Task {
@@ -224,7 +306,10 @@ final class TaskChatViewModel: ObservableObject {
             }
             appState.database.updateTaskStatus(task.id, status: .running)
             let snippets = await resolveSkillSnippets()
-            let prompt = SystemPrompt.build(workspace: workspace, host: host, skills: snippets)
+            let prompt = SystemPrompt.build(
+                workspace: workspace, host: host, skills: snippets,
+                backgroundJobs: runtimeBuiltWithPro ?? appState.store.isPro
+            )
             await runtime.send(userMessage: trimmed, systemPrompt: prompt)
         }
     }
@@ -334,6 +419,9 @@ final class TaskChatViewModel: ObservableObject {
         Task {
             await runtime?.cancel()
         }
+        // 用户主动停:已经吐出来的字是有效内容,留在屏幕上;只停掉后续节流。
+        flushPendingDelta()
+        cancelStreamFlush()
         isRunning = false
         pendingApproval = nil
         currentActivity = nil
@@ -355,6 +443,7 @@ final class TaskChatViewModel: ObservableObject {
         eventTask?.cancel()
         eventTask = nil
         Task { await runtime?.cancel() }
+        cancelStreamFlush()
         isRunning = false
         pendingApproval = nil
         if isTaskActive {

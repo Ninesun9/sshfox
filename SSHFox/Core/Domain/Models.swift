@@ -4,13 +4,18 @@ import Foundation
 
 enum AuthMethodKind: String, Codable, CaseIterable, Identifiable {
     case password
-    case ed25519Key
+    /// 私钥登录。具体算法(Ed25519 / RSA / ECDSA)在连接时从密钥内容自动识别,
+    /// 不让用户选——见 `PrivateKeyAuthentication`。
+    ///
+    /// rawValue 保持历史值 `ed25519Key`:早期版本只支持 Ed25519,已经落库的主机记录里
+    /// 存的就是这个字符串。改了会让老用户的主机全部反序列化失败。
+    case privateKey = "ed25519Key"
 
     var id: String { rawValue }
     var displayName: String {
         switch self {
         case .password: return "密码"
-        case .ed25519Key: return "Ed25519 私钥"
+        case .privateKey: return "私钥"
         }
     }
 }

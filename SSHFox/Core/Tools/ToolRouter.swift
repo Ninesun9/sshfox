@@ -12,17 +12,23 @@ struct ToolContext {
     /// 工具层不认识数据库,也不该认识——它只知道"起了一个 Job",
     /// 由构造 ToolContext 的那一层(TaskChatViewModel,它才知道 taskID)负责落库。
     var onJobStarted: (@Sendable (JobLaunch) -> Void)?
+    /// 能否启动新的后台 Job(Pro 权益,见 `Entitlements`)。
+    /// 关掉时只撤 `start_background_job`:查询和终止已有 Job 永远可用,
+    /// 不能让人买过又退订之后,眼看着远端还在跑的 Job 却停不掉。
+    var backgroundJobsEnabled = true
     var pathGuard: PathGuard { PathGuard(workspaceRoot: workspaceRoot) }
 }
 
 enum ToolError: LocalizedError {
     case unknownTool(String)
     case badArguments(String)
+    case requiresPro(String)
 
     var errorDescription: String? {
         switch self {
         case .unknownTool(let name): return "未知工具:\(name)"
         case .badArguments(let detail): return "工具参数无效:\(detail)"
+        case .requiresPro(let detail): return detail
         }
     }
 }
@@ -31,7 +37,13 @@ enum ToolError: LocalizedError {
 struct ToolRouter {
     let context: ToolContext
 
-    /// OpenAI function-calling 格式的工具声明。
+    /// 本次请求实际暴露给模型的工具——按权益裁掉不可用的,模型就不会去调、也不会弹无用的审批卡片。
+    var schemas: [[String: Any]] {
+        guard !context.backgroundJobsEnabled else { return Self.toolSchemas }
+        return Self.toolSchemas.filter { ($0["name"] as? String) != "start_background_job" }
+    }
+
+    /// OpenAI function-calling 格式的工具声明(全集)。
     static var toolSchemas: [[String: Any]] {
         [
             [
@@ -220,6 +232,10 @@ struct ToolRouter {
         case "create_file":
             return try await CreateFileTool.createFile(args: args, context: context)
         case "start_background_job":
+            // schemas 已经撤掉这个工具,这里是兜底:转录里残留的旧调用或模型幻觉。
+            guard context.backgroundJobsEnabled else {
+                throw ToolError.requiresPro("后台 Job 需要 SSHFox Pro。请改用 run_command(最长 60 秒),或请用户自行在终端运行长命令。")
+            }
             return try await JobTools.startBackgroundJob(args: args, context: context)
         case "read_job_log":
             return try await JobTools.readJobLog(args: args, context: context)

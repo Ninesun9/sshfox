@@ -12,6 +12,9 @@ struct ConsoleView: View {
     @Environment(\.dismiss) private var dismiss
 
     let host: SSHHost
+    /// 从任务页进来时带上工作区:决定 tmux 会话名和首次创建时的目录。
+    /// 从服务器详情页直接开终端时为 nil,落到该机器共用的会话。
+    var workspace: Workspace?
 
     private enum ConnectionState: Equatable {
         case connecting
@@ -97,6 +100,7 @@ struct ConsoleView: View {
         InteractiveTerminalView(
             service: service,
             generation: connectionGeneration,
+            bootstrap: TerminalSession.bootstrapCommand(workspace: workspace),
             fontSize: $fontSize,
             title: $terminalTitle,
             onDisconnect: { message in
@@ -220,12 +224,17 @@ struct ConsoleView: View {
 private struct InteractiveTerminalView: UIViewRepresentable {
     let service: SSHService
     let generation: Int
+    /// PTY 打开后先写进去的引导命令,见 `TerminalSession`。
+    let bootstrap: String
     @Binding var fontSize: Double
     @Binding var title: String
     let onDisconnect: @MainActor (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(service: service, fontSize: $fontSize, title: $title, onDisconnect: onDisconnect)
+        Coordinator(
+            service: service, bootstrap: bootstrap,
+            fontSize: $fontSize, title: $title, onDisconnect: onDisconnect
+        )
     }
 
     func makeUIView(context: Context) -> TerminalCardView {
@@ -304,6 +313,7 @@ private struct InteractiveTerminalView: UIViewRepresentable {
 
     final class Coordinator: NSObject, TerminalViewDelegate {
         private let service: SSHService
+        private let bootstrap: String
         private let fontSize: Binding<Double>
         private let title: Binding<String>
         private let onDisconnect: @MainActor (String) -> Void
@@ -314,11 +324,13 @@ private struct InteractiveTerminalView: UIViewRepresentable {
 
         init(
             service: SSHService,
+            bootstrap: String,
             fontSize: Binding<Double>,
             title: Binding<String>,
             onDisconnect: @escaping @MainActor (String) -> Void
         ) {
             self.service = service
+            self.bootstrap = bootstrap
             self.fontSize = fontSize
             self.title = title
             self.onDisconnect = onDisconnect
@@ -326,6 +338,11 @@ private struct InteractiveTerminalView: UIViewRepresentable {
 
         func start() {
             guard runTask == nil else { return }
+            // 先排队,再起循环。AsyncStream 会缓冲,所以不用等 PTY 就绪——
+            // 反过来"等 shell 打好提示符再发"才是错的:那需要去猜提示符长什么样。
+            if !bootstrap.isEmpty {
+                inputs.continuation.yield(.data(Data(bootstrap.utf8)))
+            }
             runTask = Task { [weak self] in
                 guard let self else { return }
                 do {

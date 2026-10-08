@@ -30,6 +30,14 @@ struct TaskTabView: View {
     var body: some View {
         NavigationStack(path: $path) {
             TaskListPage(showingNewTask: $showingNewTask)
+                // 别的页要求打开某个任务时落在这里(目前是服务器详情页拉完远端任务)。
+                // 用赋值而不是 append:请求方刚把标签栏切过来,这里应该是一条干净的
+                // 「列表 → 这个任务」路径,而不是叠在用户上次浏览剩下的栈上面。
+                .onChange(of: appState.pendingTaskID) { _, taskID in
+                    guard let taskID, db.tasks.contains(where: { $0.id == taskID }) else { return }
+                    path = [taskID]
+                    appState.pendingTaskID = nil
+                }
                 // 路由值就是 taskID。这个栈只有两层、只有一种目的地,
                 // 再包一层单成员枚举没有信息量。
                 .navigationDestination(for: UUID.self) { taskID in

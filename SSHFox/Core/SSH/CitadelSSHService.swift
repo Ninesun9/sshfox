@@ -130,13 +130,10 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
         switch host.authMethod {
         case .password:
             auth = .passwordBased(username: host.username, password: secret)
-        case .ed25519Key:
-            do {
-                let key = try Curve25519.Signing.PrivateKey(sshEd25519: Data(secret.utf8))
-                auth = .ed25519(username: host.username, privateKey: key)
-            } catch {
-                throw SSHServiceError.invalidPrivateKey(String(describing: error))
-            }
+        case .privateKey:
+            // 密钥类型由内容决定,不由用户在 UI 上选——`~/.ssh` 里躺着什么用户自己往往也说不清。
+            // 支持的类型与各自走哪条路见 `PrivateKeyAuthentication`。
+            auth = try PrivateKeyAuthentication.method(username: host.username, privateKeyText: secret)
         }
 
         // Host Key 校验:有已存公钥则强校验,否则 TOFU 首次接受并捕获。
@@ -185,6 +182,15 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            // ⚠️ 认证失败必须先于 host key 分支判断。
+            //
+            // 这两种失败在 `enforcing` 为真时长得一模一样(都是 connect 抛错),但给用户的
+            // 指引截然相反:密钥不对该去检查 authorized_keys,而"主机身份变了"会引导用户去
+            // **重置指纹**——一旦照做,TOFU 这道安全边界就被用户自己拆掉了。
+            // 所以宁可在这里多判一次,也不能把认证失败说成身份变化。
+            if let hint = authenticationHint(for: error) {
+                throw SSHServiceError.authenticationFailed(hint)
+            }
             if enforcing {
                 throw SSHServiceError.connectionFailed(
                     "连接被拒绝。如果服务器最近重装过系统,主机身份(Host Key)可能已变化;"
@@ -192,6 +198,43 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
                 )
             }
             throw SSHServiceError.connectionFailed(String(describing: error))
+        }
+    }
+
+    /// 认证类失败 → 一句能直接照做的提示;不是认证问题则返回 nil。
+    ///
+    /// ⚠️ 必须匹配 `SSHClientError` 的**具体 case**,不要退回成比对错误描述字符串。
+    /// 早先的版本写的是 `String(describing: error).contains("allAuthentication…")`,
+    /// Citadel 改一次文案它就静默失效——而失效的后果不只是文案变差:
+    /// 判断不出认证失败,就会落进下面的 host key 分支,把「密钥不对」说成
+    /// 「主机身份可能已变化,可在主机设置里重置指纹」。用户照做就等于自己拆掉 TOFU。
+    private func authenticationHint(for error: Error) -> String? {
+        guard let clientError = error as? SSHClientError else { return nil }
+        switch clientError {
+        case .allAuthenticationOptionsFailed:
+            // 凭据本身被拒。按当前用的方式给指引。
+            switch host.authMethod {
+            case .password:
+                return "服务器拒绝了密码。确认用户名(当前是 \(host.username))和密码都没错,"
+                    + "并且服务器允许密码登录(sshd_config 里的 PasswordAuthentication)。"
+            case .privateKey:
+                return "服务器拒绝了这把私钥。确认对应的公钥已经写进远端的 "
+                    + "~/.ssh/authorized_keys,且用户名(当前是 \(host.username))对得上。"
+            }
+
+        case .unsupportedPasswordAuthentication:
+            // 这条很常见:云厂商的镜像默认就把密码登录关掉了。
+            // 以前它会落进笼统分支,用户只看到"连接被拒绝",根本想不到是服务器不收密码。
+            return "服务器不接受密码登录(sshd_config 里 PasswordAuthentication 为 no)。"
+                + "请改用私钥登录。"
+
+        case .unsupportedPrivateKeyAuthentication:
+            return "服务器不接受公钥登录。请改用密码,"
+                + "或让服务器管理员开启 PubkeyAuthentication。"
+
+        case .unsupportedHostBasedAuthentication, .channelCreationFailed:
+            // 不是认证问题,交给下游分类。
+            return nil
         }
     }
 
@@ -305,12 +348,48 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
         } catch let error as SSHServiceError {
             throw error
         } catch {
-            // 连接可能已失效:丢弃 exec client,下次调用自动重连。
-            dropClient(.exec, ifIdentityMatches: client)
-            throw SSHServiceError.connectionFailed(
-                "连接中断,会话已重置,请重试。原始错误:\(String(describing: error))"
-            )
+            // ⚠️ 不要退回成"一律当连接故障并丢连接"。理由与实测到的失败级联见 `ExecFailure`。
+            switch Self.execFailure(for: error) {
+            case .cancelled:
+                // 取消不是故障:用户切屏或退出页面而已,连接是好的。
+                // 既不丢连接,也不能告诉模型"连接中断"——那会让它无意义地重试。
+                throw CancellationError()
+
+            case .commandExited(let code):
+                // 命令确实跑了,只是以非零码退出(典型原因:生成的命令有 shell 语法错误,
+                // 远端 shell 在 printf 出退出标记之前就死了,所以拿不到输出)。
+                // 如实把退出码交给模型,让它自己判断下一步,不要伪装成连接问题。
+                return CommandResult(
+                    output: "命令未正常结束(退出码 \(code)),没有取到输出。"
+                        + "常见原因是命令本身有 shell 语法错误。",
+                    exitCode: code
+                )
+
+            case .outputTooLarge:
+                // 同样不是连接问题。给出可执行的下一步,而不是"请重试"——
+                // 原样重试只会再撞一次同样的上限。
+                throw SSHServiceError.invalidCommandResponse(
+                    "命令输出超过单次上限。请缩小范围(加 head / tail / grep),"
+                    + "或先重定向到文件再分段读取。"
+                )
+
+            case .transport(let detail):
+                // 只有这一类才真的该丢连接。
+                dropClient(.exec, ifIdentityMatches: client)
+                throw SSHServiceError.connectionFailed(
+                    "连接中断,会话已重置,请重试。原始错误:\(detail)"
+                )
+            }
         }
+    }
+
+    /// 把 Citadel 专属错误映射进 `ExecFailure`,其余交给纯函数分类器。
+    ///
+    /// `CitadelError` 是个多 case 的 enum,不能整体 conform 到 `OutputTooLargeReporting`
+    /// (那会让它的每个 case 都被当成输出过大),所以这一个 case 在这里单独匹配。
+    private static func execFailure(for error: Error) -> ExecFailure {
+        if case CitadelError.commandOutputTooLarge = error { return .outputTooLarge }
+        return ExecFailureClassifier.classify(error)
     }
 
     // MARK: - 交互式终端
@@ -474,4 +553,14 @@ actor SSHSessionManager {
             await service.disconnect()
         }
     }
+}
+
+// MARK: - Citadel 错误类型的协议实现
+
+/// 让 `ExecFailureClassifier` 认得出"命令以非零码退出"。
+///
+/// 放在这个文件是因为它是全工程唯一允许 import Citadel 的两处之一;
+/// 协议本身定义在 `SSHService.swift`,那边不依赖 Citadel,所以分类逻辑可以单测。
+extension SSHClient.CommandFailed: CommandExitReporting {
+    var reportedExitCode: Int { exitCode }
 }

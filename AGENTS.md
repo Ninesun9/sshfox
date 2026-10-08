@@ -28,7 +28,8 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 | 位置 | 假设 | 出错时怎么办 |
 |---|---|---|
-| `Core/SSH/CitadelSSHService.swift` | `SSHHostKeyValidator.trustedKeys(Set<NIOSSHPublicKey>)`、`SSHClient.connect(host:port:authenticationMethod:hostKeyValidator:reconnect:)`、`Curve25519.Signing.PrivateKey(sshEd25519:)`、`executeCommand` 返回 `ByteBuffer` | 按 Citadel 当前版本 README 调整**这一个文件**，其余代码只依赖 `SSHService` 协议 |
+| `Core/SSH/CitadelSSHService.swift` | `SSHHostKeyValidator.trustedKeys(Set<NIOSSHPublicKey>)`、`SSHClient.connect(host:port:authenticationMethod:hostKeyValidator:reconnect:)`、`executeCommand` 返回 `ByteBuffer` | 按 Citadel 当前版本 README 调整**这一个文件**，其余代码只依赖 `SSHService` 协议 |
+| `Core/SSH/PrivateKeyAuthentication.swift` | `SSHAuthenticationMethod.custom(_:)` / `.ed25519` / `.p256/.p384/.p521`、`Curve25519.Signing.PrivateKey(sshEd25519:)`、NIOSSH 的 `NIOSSHPrivateKeyProtocol` 三件套与 `NIOSSHPrivateKey(custom:)`、swift-crypto 的 `_RSA.Signing.PrivateKey(n:e:d:p:q:)` | 这些都是公开 API；若 Citadel 哪天自带了 rsa-sha2，整个 RSA 分支可以删掉换成它的实现 |
 | `Core/Agent/AgentRuntime.swift` | actor 内的 `static let` / `static func` 可从外部同步访问 | 严格并发下若报错，把它们移到文件级 `enum` 里 |
 | `Features/Terminal/TerminalAccessoryBar.swift` | `UIButton.Configuration`、`UIInputView.allowsSelfSizing` | 降级成手写 UIButton 样式 |
 | `Features/Terminal/ConsoleView.swift` | `TerminalView.installColors / inputAccessoryView setter / send(_:[UInt8])` | 这三个已核对过 vendored 源码是 public，应该没问题 |
@@ -40,7 +41,10 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 ## 硬约束（改代码前必读，违反会造成真实损害）
 
-1. **Citadel / NIOSSH 只允许在 `Core/SSH/CitadelSSHService.swift` 里 import。** 其余代码一律依赖 `SSHService` 协议。这是为了让版本升级时只需要修一个文件。
+1. **Citadel / NIOSSH 只允许在 `Core/SSH/` 下的两个文件里 import**：`CitadelSSHService.swift`（连接、执行、host key）和 `PrivateKeyAuthentication.swift`（私钥 → 认证方式）。其余代码一律依赖 `SSHService` 协议。这是为了让版本升级时只需要修这两个文件。
+   拆成两个而不是一个，是因为 RSA 要自己实现 NIOSSH 的三个协议（理由见下一条），塞进 `CitadelSSHService` 会让那个文件长一倍。**不要再往外扩散第三个。**
+
+1a. **RSA 私钥必须签 `rsa-sha2-256`，不能用 Citadel 自带的 `Insecure.RSA`。** 后者签的是 `ssh-rsa`（SHA-1），而 OpenSSH 8.8 起默认把 `ssh-rsa` 从 `server-sig-algs` 里摘掉了，对现代服务器必然认证失败。密钥类型在连接时**从内容自动识别**（`OpenSSHKeyInspector`），不让用户在 UI 上选——`~/.ssh` 里躺着什么，用户自己往往也说不清。
 
 2. **持久化模型只能加 Optional 或带默认值的字段。** 数据存在 JSON 文件里（`Core/Persistence/JSONStore.swift`，位置是 **Application Support**／`sshfox-db`，并标记 `isExcludedFromBackup`——转录里有用户源码，放 Documents 会进 iCloud 备份，与设置页「任务记录只保存在本机」矛盾；老版本在 Documents 的数据由 `migrateIfPossible` 搬运，搬不动就继续用老位置，宁可不搬也不能丢）。加非可选字段会让老用户的文件解码失败。`JSONStore.loadResult` 在解码失败时把原文件隔离成 `.corrupt-<时间戳>.json` 并通过 `AppDatabase.storageWarning` 提示用户——**绝不能改回静默返回 nil**，那会导致下一次保存把用户数据整体覆盖。
 
@@ -56,9 +60,28 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 4d. **导航路由只存 id，不存值。** `ServerRoute` 是 `.server(hostID:)` / `.task(taskID:)`，任务页的栈直接用 `taskID`。`SSHHost` / `TaskRecord` 是值类型，放进导航路径后用户在详情页改了名字，路径里那份就成了旧快照；存 id 在目标页现查，顺带能优雅处理"页面还开着但对象已被删除"。
 
-4e. **新建任务的唯一入口是任务页右上角的「＋」，不是服务器详情页。** 底部四页：服务器 / 任务 / Skills / 设置。这条规则反过来过一次：最早是「任务页只能看和进，不能建，新建只有服务器详情页工作区分组上的『＋新任务』」，理由是工作区必须由按钮所在位置决定。但那正是问题所在——入口在服务器页、落点在任务页，标签栏却不跟着切换，用户体感是跳错了地方。现在改成 `NewTaskFlowView`（选服务器 → 选/建工作区 → 直接落地对话）承担创建职责，服务器详情页工作区分组的「＋新任务」按钮已撤掉，只保留只读的任务列表。单入口原则没变，只是入口挪了地方；不要两边都留创建按钮，那正是之前 Skills 踩过的坑。
+4e. **新建任务的唯一入口是任务页右上角的「＋」，不是服务器详情页。** 底部四页：服务器 / 任务 / Skills / 设置。这条规则反过来过一次：最早是「任务页只能看和进，不能建，新建只有服务器详情页工作区分组上的『＋新任务』」，理由是工作区必须由按钮所在位置决定。但那正是问题所在——入口在服务器页、落点在任务页，标签栏却不跟着切换，用户体感是跳错了地方。现在改成 `NewTaskFlowView`（选服务器 → 选/建工作区 → 直接落地对话）承担创建职责。单入口原则没变，只是入口挪了地方；不要两边都留创建按钮，那正是之前 Skills 踩过的坑。
+
+4f. **服务器详情页不列任务，也不跳进对话。** 上一条撤「＋新任务」时只治了创建，当时还留着按工作区分组的**只读任务列表**——但病根没除：人在「服务器」标签页里点一下，却落进了对话，标签栏纹丝不动。第三次修订把任务列表整块撤掉，并**删掉了 `ServerRoute.task`**，让这条路径在编译期就不存在（比留一句注释叮嘱后人管用）。两条配套约束：
+   - 服务器页现在只管「这台机器」：指标、终端、**工作区**、后台 Job、跨设备任务、连接设置。任务一律去任务页看，那里每行都标了「服务器 · 工作区」，信息不丢。
+   - 需要从别的页落到某个任务时（目前只有「拉取远端任务」），走 `AppState.pendingTaskID` + `selectedTab = .tasks`，**两件事必须一起做**，让标签栏跟着走。不要再往 `ServerRoute` 里加 `.task`。
+
+4g. **删工作区是级联删除，必须二次确认。** `AppDatabase.deleteWorkspace` 会连带清掉该工作区下的全部任务、对话转录和 Job 记录，不可恢复。服务器页的滑动删除只负责**发起**，真正执行要过一个把后果说成具体数字的确认框（「N 个任务和它们的对话记录会一并删除」）。滑动删除在 iOS 上是「轻量、可撤销」的语义，配不上这个后果。这也是目前**唯一**能删掉工作区的地方——在这之前 `deleteWorkspace` 只有主机被删时的孤儿清理在调，用户选错一个目录就只能把整台服务器删掉重加。
 
 5. **SwiftUI 视图必须用 `@ObservedObject` / `@StateObject` 持有 ViewModel，不能当普通参数传。** 曾经因为把 `TaskChatViewModel` 当函数参数传给子视图，导致新消息、流式正文、**权限审批卡片**全都不刷新——审批卡片不渲染时 `AgentRuntime` 会永远挂在 `CheckedContinuation` 上，表现为任务假死。见 `Features/Tasks/TaskChatView.swift` 顶部注释。
+
+5a. **流式输出的 UI 刷新必须节流，聊天流的渲染计划必须缓存。** 模型一秒吐几十个 delta，每个都写 `@Published` 就是每秒几十次全页重绘；而 `ChatLayout.plan` 对**每条消息**都要做一次 `Calendar.startOfDay`（很贵），却只依赖 `transcript`、跟流式文字毫无关系。两者叠加的表现是**打字卡顿**，且转录越长越明显。所以：增量先攒进 `pendingDelta`、每 50ms 刷一次（`TaskChatViewModel.scheduleStreamFlush`）；`renderPlan` 由 `transcript` 的 `didSet` 重建，不要改回视图里的 computed property。收尾路径（`runFinished` / `stop`）必须先 `flushPendingDelta()` 再清场，否则最后一批字会凭空少掉。
+
+5b. **终端跑在服务器的 tmux 会话里，不是裸 shell。** 命令的生命周期不能挂在 SSH 连接上——切屏、锁屏、地铁断网都会让连接断掉，裸 shell 里正在跑的命令收到 SIGHUP 就死了，跑了二十分钟的构建切出去看一眼消息回来就没了。这是手机上用 SSH 最劝退的一件事，也是 iOS 后台限制**绕不过去**的那部分（`UIBackgroundModes` 没有"让我一直跑"这一项，为此去声明 `audio`/`location` 是 App Review 的经典拒绝理由）。解法不是让手机后台运行，是**让命令根本不依赖手机**——和 `JobTools` 用 `nohup` 同一个思路。见 `Features/Terminal/TerminalSession.swift`。三条配套约束：
+   - 引导命令**自带降级**（`command -v tmux` 不成立就跳过），不要改成"连接前先探测一次"——那要多一趟往返，还会因为探测失败误判成不支持。
+   - `set -g mouse on` 不是锦上添花：进 tmux 后滚动由它接管，不开的话 SwiftTerm 里的滑动滚屏会失灵，用户体感是"终端坏了"。
+   - 会话名按工作区算且必须**稳定**（`TerminalSession.name`）。算出不同的名字就会新开一个会话，上一次跑的命令再也找不回来——那正是这个功能要解决的问题。
+
+5c. **命令失败必须分类，不能一律当"连接中断"并丢连接。** 见 `ExecFailure` / `ExecFailureClassifier`。落进 `run()` catch 的至少四类错误里，**三类连接是好的**：取消（用户切屏 / 退出页面）、命令非零退出（常见于生成的命令有 shell 语法错误）、输出超上限。只有真正的传输故障才 `dropClient`。
+
+   这条是对着一次真实级联写的：一条正常退出码 2 的命令被报成"连接中断" → 连接被丢 → 重连后又断在命令中途 → 28 分钟后任务死掉。错误分类的代价是双重的——**给模型假信息**（它会无意义重试，白烧 token）和**摧毁健康连接**（会话抖动放大失败）。不要图省事退回 catch-all。
+
+5d. **`CancellationError` 绝不能写进转录。** `AgentRuntime` 执行工具的 catch 必须先 `catch is CancellationError` 并重新抛出。曾经被 catch-all 吞掉，于是用户一切屏就在转录里永久留下一条「工具执行失败:…CancellationError()」——转录只追加，模型此后**每一轮**都会看到这条假消息并以为远端坏了。正确的中断说明由 `appendMissingToolResults` 负责。
 
 6. **exec 与 PTY 是两条独立 SSH 连接**（`CitadelSSHService` 内部）。命令超时必须 `close()` 连接才能解除 NIO 阻塞，共用一条会掐断用户正开着的终端。不要合并。
 
@@ -90,6 +113,10 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 14. **链接导入的 skill 同属第三方内容。** `SkillImporter` 的候选必须经预览确认页人工过目才入库，`LocalSkill.sourceURL != nil` 的 skill 注入时与工作区 skill 一样加围栏（`SkillCatalog.localSnippet` 置 `isThirdParty`）。不要加"跳过确认直接安装"，也不要让导入的 skill 绕过围栏。
 
 13. **任务执行中变更 skill 选择不打断任务**（`needsRuntimeRebuild` 延迟到 runFinished 后重建 runtime）。system prompt 每次 send 都会刷新，runtime 里固化的只有 list_skills 的展示信息，不值得为它掐掉运行中的任务。
+
+15. **付费墙只卡「新增」与「规模」，门槛全部集中在 `Core/Store/Entitlements.swift`。** 免费版必须能走完整个核心闭环（连接→任务→审批→Diff），Diff、审批、所有模型供应商、Face ID 永远免费，不要往 Pro 里加。已超额的老数据不删不锁；远端任务拉取时自动建的工作区也不拦（那是同步，不是新增）。后台 Job 只撤 `start_background_job`——`read_job_log` / `kill_job` 永远可用，否则退订的人停不掉远端还在跑的 Job。内购走 StoreKit 2（`PurchaseManager`），产品 ID `dev.ninesun.SSHFox.pro.monthly`（$0.99/月）与 `dev.ninesun.SSHFox.pro.lifetime`（$9.99 买断），本地测试配置 `StoreKit/SSHFox.storekit`。
+
+16. **iPad 与 iPhone 共用同一套页面，只换外壳。** `RootTabView` 按 `horizontalSizeClass` 分叉：紧凑宽度（手机、iPad 的 Slide Over 与 1/3 分屏）走底部标签栏，常规宽度（iPad 全屏与 1/2 分屏）走 `NavigationSplitView` 侧边栏。分页、页内导航栈、`AppState.selectedTab` 这个跨页跳转出口都是共用的；标签标题与图标统一由 `MainTab` 提供，不要在两个外壳里各写一份。不要为 iPad 复制页面出来——那两份会立刻开始各自长歪。`TARGETED_DEVICE_FAMILY = "1,2"`，iPad 四个方向都要支持（否则系统拒绝 Split View）。对话流与输入栏用 `ChatMetrics.readableWidth` 居中限宽，付费墙与引导页同理：iPad 横屏铺满时一行排一百多个汉字，眼睛跟不上换行。
 
 ---
 

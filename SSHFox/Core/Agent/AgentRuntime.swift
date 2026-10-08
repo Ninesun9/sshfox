@@ -207,7 +207,7 @@ actor AgentRuntime {
 
         for try await event in provider.stream(
             messages: Self.pruneForRequest(Self.repairingDanglingToolCalls(transcript)),
-            tools: ToolRouter.toolSchemas
+            tools: router.schemas
         ) {
             try Task.checkCancellation()
             switch event {
@@ -282,6 +282,17 @@ actor AgentRuntime {
                     output = String(output.prefix(8_000)) + "\n…[结果已截断]"
                 }
                 appendToolResult(call: call, output: output, denied: false)
+            } catch is CancellationError {
+                // ⚠️ 取消**不是**工具失败,必须往上抛,不能写进转录。
+                //
+                // 这里曾经被 catch-all 吞掉,于是用户一切屏(或退出页面)就会在转录里
+                // 永久留下一条「工具执行失败:…CancellationError()」。那是假消息,
+                // 而转录是只追加的——模型在此后**每一轮**都会看到它,并据此以为
+                // 远端在坏掉。真实使用里出现过这种记录。
+                //
+                // 抛出去之后,外层的 `catch is CancellationError` 会正常收尾,
+                // 由 `appendMissingToolResults` 写入正确的中断说明。
+                throw CancellationError()
             } catch {
                 appendToolResult(call: call, output: "工具执行失败:\(error.localizedDescription)", denied: false)
             }

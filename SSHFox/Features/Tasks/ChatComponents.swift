@@ -7,6 +7,9 @@ enum ChatMetrics {
     static let avatarColumn: CGFloat = avatarSize + avatarSpacing
     static let bubbleLargeRadius: CGFloat = 18
     static let bubbleSmallRadius: CGFloat = 5
+    /// 对话内容的最大宽度。iPad 横屏铺满时一行能排一百多个汉字,眼睛跟不上换行;
+    /// 超出这个宽度就居中留白,和 Mail / Messages 在 iPad 上的做法一致。
+    static let readableWidth: CGFloat = 760
 }
 
 // MARK: - AI 头像
