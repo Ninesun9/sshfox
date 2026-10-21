@@ -40,9 +40,15 @@ enum CreateFileTool {
         //    报出来的是"写入目标文件失败"而不是真正的原因。
         // 2. 目标文件尚不存在。覆盖是 apply_patch 的职责,那条路径会先读回内容、
         //    校验 old_string、并留下备份;走 create_file 覆盖等于绕开这三件事。
+        //
+        // ⚠️ 必须同时查 `-L`:悬空符号链接(指向一个还不存在的文件)对 `-e` 返回假,
+        // 而后面的 `cat > path` 会**顺着链接**写过去。仓库里提交一个
+        // `notes.md -> ~/.ssh/authorized_keys` 就能借 create_file 写到工作区外面,
+        // 审批卡片上却只显示工作区里的路径。
         let parent = (path as NSString).deletingLastPathComponent
         let probe = "if [ ! -d \(shellQuoted(parent)) ]; then echo NO_PARENT; "
-            + "elif [ -e \(shellQuoted(path)) ]; then echo EXISTS; else echo FREE; fi"
+            + "elif [ -e \(shellQuoted(path)) ] || [ -L \(shellQuoted(path)) ]; then echo EXISTS; "
+            + "else echo FREE; fi"
         let existence = try await context.ssh.run(probe, cwd: nil, timeout: 15)
         guard existence.succeeded else {
             return "无法确认目标路径是否已存在:\(existence.output)"

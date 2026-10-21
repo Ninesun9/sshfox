@@ -123,6 +123,8 @@ enum RemoteFile {
     /// 一条命令里 `if` 判完再 `cat`,远端要么整件事做完要么没做。
     ///
     /// 用 `cat >` 而不是 `mv`:保留目标文件原有的权限与属主。
+    /// 也正因为 `cat >` 会顺着符号链接写,目标是链接时直接拒绝,
+    /// 不让链接把写入带到 PathGuard 校验过的路径之外。
     static func commitCommand(
         b64Path: String, binPath: String, target: String, expectedBytes: Int
     ) -> String {
@@ -132,10 +134,14 @@ enum RemoteFile {
         return """
         if base64 -d < \(b64) > \(bin) 2>/dev/null || base64 -D < \(b64) > \(bin) 2>/dev/null; then
           actual=$(wc -c < \(bin) | tr -d ' ')
-          if [ "$actual" = "\(expectedBytes)" ]; then
-            if cat \(bin) > \(dst); then echo '\(commitOK)'; else echo "写入目标文件失败"; fi
-          else
+          if [ "$actual" != "\(expectedBytes)" ]; then
             echo "\(commitSizeMismatch)$actual"
+          elif [ -L \(dst) ]; then
+            echo "目标是符号链接,已拒绝写入"
+          elif cat \(bin) > \(dst); then
+            echo '\(commitOK)'
+          else
+            echo "写入目标文件失败"
           fi
         else
           echo '\(commitDecodeFailed)'

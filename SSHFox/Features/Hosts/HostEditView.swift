@@ -14,6 +14,12 @@ struct HostEditView: View {
     @State private var syncTasks: Bool
     @State private var testState: TestState = .idle
     @State private var saveError: String?
+    /// 新主机「测试连接」时采到的公钥,连同当时的地址一起暂存。
+    ///
+    /// 新主机保存之前不在数据库里,`AppDatabase.recordHostKeys` 会直接丢掉采到的 key,
+    /// 测试连接因此永远显示「主机指纹未记录」。这里先攒着,保存时一并写入;
+    /// 记下地址是为了测完又改了地址时不把别人的指纹带过去。
+    @State private var draftHostKeys: (endpoint: String, keys: [HostKeyUtil.ParsedKey])?
 
     private let existingHost: SSHHost?
     /// 新建主机时先固定一个 id。
@@ -209,13 +215,40 @@ struct HostEditView: View {
             // 已经测试过连接的话,数据库里可能已有这个 draftID 的记录(含采集到的公钥)。
             host = db.host(id: draftID) ?? SSHHost(id: draftID, name: "", hostname: "", username: "")
         }
+        let previousHostname = host.hostname
+        let previousPort = host.port
         host.name = name
         host.hostname = hostname
         host.port = Int(port) ?? 22
         host.username = username
         host.authMethod = authMethod
         host.syncTasksToServer = syncTasks
+
+        // 换了地址或端口,就不能假定还是同一台机器。沿用旧指纹的话,下次连接必然校验失败,
+        // 提示又是「主机身份可能已变化,可重置指纹」——那是在教用户见到警告就点重置。
+        if !previousHostname.isEmpty,
+           previousHostname != host.hostname || previousPort != host.port {
+            Self.clearHostKeys(&host)
+        }
+        if !host.hasTrustedHostKey,
+           let draftHostKeys, draftHostKeys.endpoint == Self.endpoint(of: host) {
+            host.hostPublicKeys = draftHostKeys.keys.map(\.normalizedLine)
+            host.hostKeyFingerprints = draftHostKeys.keys.map { "\($0.keyType) \($0.fingerprint)" }
+            host.hostPublicKey = draftHostKeys.keys.first?.normalizedLine
+            host.hostKeyFingerprint = draftHostKeys.keys.first?.fingerprint
+        }
         return host
+    }
+
+    private static func endpoint(of host: SSHHost) -> String {
+        "\(host.hostname):\(host.port)"
+    }
+
+    private static func clearHostKeys(_ host: inout SSHHost) {
+        host.hostPublicKeys = nil
+        host.hostKeyFingerprints = nil
+        host.hostPublicKey = nil
+        host.hostKeyFingerprint = nil
     }
 
     private func save() {
@@ -250,12 +283,15 @@ struct HostEditView: View {
         let host = buildHost()
         let effectiveSecret = secret.isEmpty ? (appState.hostSecret(for: host) ?? "") : secret
         let db = self.db
+        let draftKeys = $draftHostKeys
+        let endpoint = Self.endpoint(of: host)
         let service = CitadelSSHService(
             host: host,
             secret: effectiveSecret,
             onHostKeyCaptured: { hostID, keys in
                 Task { @MainActor in
                     db.recordHostKeys(hostID: hostID, keys: keys)
+                    draftKeys.wrappedValue = (endpoint, keys)
                 }
             },
             onHostKeyCaptureFailed: { hostID, message in
@@ -271,7 +307,8 @@ struct HostEditView: View {
             // 避免之后复用到「测试前」缓存的旧凭据会话。
             await appState.sshSessions.dropSession(hostID: host.id)
             if result.succeeded {
-                var updated = host
+                // 重新组装一次:新主机采到的公钥此刻已经进了 `draftHostKeys`。
+                var updated = buildHost()
                 updated.lastConnectedAt = Date()
                 // 保留测试连接过程中可能写入的 host key 字段。
                 if let stored = db.host(id: host.id) {

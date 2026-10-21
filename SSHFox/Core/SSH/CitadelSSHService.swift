@@ -39,6 +39,11 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     /// 正在建立中的连接。并发调用共享同一个 Task,避免建出两条连接、泄漏其中一条。
     private var execConnectTask: Task<SSHClient, Error>?
     private var terminalConnectTask: Task<SSHClient, Error>?
+    /// 本 service 自己在 TOFU 时采到的公钥。
+    ///
+    /// `host` 是构造时的快照,采到指纹后不会跟着变。不记在这里的话,同一个 service
+    /// 断线重连时又会 `acceptAnything`,再用一条未校验的连接重新采一遍、覆盖已存的指纹。
+    private var capturedTrustedKeys: [String] = []
     private let lock = NSLock()
 
     private static let exitMarkerPrefix = "__SSHFOX_EXIT_"
@@ -137,7 +142,9 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
         }
 
         // Host Key 校验:有已存公钥则强校验,否则 TOFU 首次接受并捕获。
-        let storedKeys = host.trustedPublicKeys
+        let storedKeys = host.hasTrustedHostKey
+            ? host.trustedPublicKeys
+            : lock.withLock { capturedTrustedKeys }
         var enforcing = false
         let validator: SSHHostKeyValidator
         if !storedKeys.isEmpty {
@@ -282,6 +289,7 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
             )
             return
         }
+        lock.withLock { capturedTrustedKeys = supportedKeys.map(\.normalizedLine) }
         onHostKeyCaptured?(host.id, supportedKeys)
     }
 
@@ -318,11 +326,7 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
         let nonce = Self.makeNonce()
         let marker = Self.exitMarkerPrefix + nonce + ":"
 
-        var wrapped = ""
-        if let cwd, !cwd.isEmpty {
-            wrapped += "cd \(shellQuoted(cwd)) && "
-        }
-        wrapped = "{ \(wrapped)\(command) ; } 2>&1; printf '\n\(marker)%d__' \"$?\""
+        let wrapped = Self.wrap(command: command, cwd: cwd, marker: marker)
 
         do {
             let raw = try await withThrowingTaskGroup(of: String.self) { group in
@@ -453,6 +457,26 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
         }
     }
 
+    /// 给命令套上 cwd 与退出码标记(纯字符串,便于单测;shell 测试第 1 组守住真 shell 上的行为)。
+    ///
+    /// ⚠️ 命令前后必须是**换行**,不能写成同一行的 `{ cmd ; }`。模型很常生成的三种写法
+    /// 在同一行形态下都会语法错误、连退出标记都打不出来:
+    /// - `ls / # list`:`#` 把 `; }` 和 printf 一起注释掉
+    /// - `sleep 1 &`:`& ;` 语法错误
+    /// - `echo hi;`:`; ;` 语法错误
+    ///
+    /// cwd 用 `cd X && { … }` 包住整条命令,而不是只接在第一条前面:
+    /// 原来的 `cd X && cmd1; cmd2` 在 cd 失败时,cmd2 会在家目录里照跑。
+    static func wrap(command: String, cwd: String?, marker: String) -> String {
+        let body: String
+        if let cwd, !cwd.isEmpty {
+            body = "{ cd \(shellQuoted(cwd)) && {\n\(command)\n}; }"
+        } else {
+            body = "{\n\(command)\n}"
+        }
+        return "\(body) 2>&1; printf '\n\(marker)%d__' \"$?\""
+    }
+
     // MARK: - 输出解析
 
     private static func makeNonce() -> String {
@@ -518,7 +542,7 @@ actor SSHSessionManager {
 
     func service(for host: SSHHost, secret: String) -> SSHService {
         if let existing = services[host.id],
-           existing.host == host,
+           Self.sameEndpoint(existing.host, host),
            secrets[host.id] == secret {
             return existing
         }
@@ -536,6 +560,22 @@ actor SSHSessionManager {
         services[host.id] = service
         secrets[host.id] = secret
         return service
+    }
+
+    /// 两份主机记录是否指向同一个连接端点。
+    ///
+    /// ⚠️ 不能用 `SSHHost` 的整体相等。它是合成的 Hashable,指纹和 `lastConnectedAt`
+    /// 都参与比较,而首次连接采到指纹后数据库里的记录就变了:手里拿着旧快照的调用方
+    /// (指标轮询每 2 秒一次)和拿着新记录的调用方(终端)会来回互相顶掉对方的会话,
+    /// 表现为新主机的终端打开几秒就断。
+    ///
+    /// 指纹变化不需要在这里识别:重置指纹走 `dropSession`,
+    /// TOFU 采到的指纹由 service 自己记住(`capturedTrustedKeys`)。
+    static func sameEndpoint(_ a: SSHHost, _ b: SSHHost) -> Bool {
+        a.hostname == b.hostname
+            && a.port == b.port
+            && a.username == b.username
+            && a.authMethod == b.authMethod
     }
 
     /// 当前持有活跃连接的主机。纯内存查询,不发任何网络请求。

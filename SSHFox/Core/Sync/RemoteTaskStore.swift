@@ -279,6 +279,15 @@ enum RemoteTaskStore {
         for message in local.dropFirst(commonPrefix) where seen.insert(message.uid).inserted {
             merged.append(message)
         }
-        return merged
+        // system 消息只留第一条。旧版本每次发送都给 system 换新 uid,两台设备的
+        // 第 0 条对不上,另一份会被当成「独有的尾巴」接到末尾——留着它,
+        // 对话中间就多了一份过期的 prompt(过期的 skill、Pro 状态),而且每拉一次多一条。
+        // `AgentRuntime.send` 每次都会刷新第一条 system,所以丢掉其余的不损失任何东西。
+        var keptSystem = false
+        return merged.filter { message in
+            guard message.role == "system" else { return true }
+            defer { keptSystem = true }
+            return !keptSystem
+        }
     }
 }

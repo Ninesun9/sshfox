@@ -202,4 +202,29 @@ final class RemoteTaskStoreTests: XCTestCase {
         let host = try JSONDecoder().decode(SSHHost.self, from: Data(json.utf8))
         XCTAssertFalse(host.syncsTasksToServer)
     }
+
+    /// 两台设备的 system 消息 uid 不同时,合并结果里只能有一条 system,而且在最前面。
+    func testMergeKeepsSingleSystemMessage() {
+        let shared = ProviderMessage.user("共同的第一句")
+        let remote = [ProviderMessage.system("远端 prompt"), shared, .user("远端追加")]
+        let local = [ProviderMessage.system("本地 prompt"), shared, .user("本地追加")]
+        let merged = RemoteTaskStore.mergeTranscripts(local: local, remote: remote)
+        XCTAssertEqual(merged.filter { $0.role == "system" }.count, 1)
+        XCTAssertEqual(merged.first?.role, "system")
+        XCTAssertEqual(merged.filter { $0.role == "user" }.count, 3, "非 system 消息一条都不能丢")
+    }
+
+    /// 首次连接采到指纹后数据库里的记录会变。旧快照和新记录必须算同一个端点,
+    /// 否则指标轮询(旧快照)和终端(新记录)会每隔几秒互相顶掉对方的会话。
+    func testSessionReuseIgnoresFingerprintAndTimestamps() {
+        let snapshot = SSHHost(name: "mini", hostname: "10.0.0.2", username: "dev")
+        var fresh = snapshot
+        fresh.hostPublicKeys = ["ssh-ed25519 AAAA"]
+        fresh.lastConnectedAt = Date()
+        fresh.name = "改了名"
+        XCTAssertTrue(SSHSessionManager.sameEndpoint(snapshot, fresh))
+
+        fresh.hostname = "10.0.0.3"
+        XCTAssertFalse(SSHSessionManager.sameEndpoint(snapshot, fresh), "换地址必须重建会话")
+    }
 }

@@ -40,6 +40,10 @@ final class ServerMetricsModel: ObservableObject {
     private func refresh(appState: AppState) async {
         refreshing = true
         defer { refreshing = false }
+        // `host` 是构造时的快照(本对象是 @StateObject,不会随页面重建)。
+        // 首次连接采到指纹后数据库里的记录就变了,继续拿快照去取 service,
+        // 会和详情页其他用最新记录的调用方来回互相顶掉连接,并且一直不校验指纹。
+        let host = appState.database.host(id: self.host.id) ?? self.host
         guard let secret = appState.hostSecret(for: host) else {
             errorMessage = "找不到该主机的凭据，请到主机设置中重新保存。"
             return

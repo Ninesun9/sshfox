@@ -40,7 +40,18 @@ actor AgentRuntime {
     static let prunedToolResultChars = 400
 
     private var transcript: [ProviderMessage]
-    private var approvalContinuations: [String: CheckedContinuation<Bool, Never>] = [:]
+    private var approvalContinuations: [String: CheckedContinuation<ApprovalOutcome, Never>] = [:]
+
+    /// 审批的三种结局。
+    ///
+    /// 「取消」必须和「拒绝」分开:曾经 `cancel()` 用 `false` 恢复等待中的审批,
+    /// 于是用户点「停止」会在转录里留下一条「用户拒绝了此操作」——模型此后每一轮
+    /// 都会看到这条假消息,以为用户否决了它的方案。
+    private enum ApprovalOutcome {
+        case approved
+        case denied
+        case cancelled
+    }
     private var eventContinuation: AsyncStream<AgentEvent>.Continuation?
     private var runTask: Task<Void, Never>?
 
@@ -139,7 +150,12 @@ actor AgentRuntime {
         transcript = Self.repairingDanglingToolCalls(transcript)
         // 每次发送都刷新 system(含 Skills 启用变更),保证任务中改 skill 能生效。
         if let idx = transcript.firstIndex(where: { $0.role == "system" }) {
-            transcript[idx] = .system(systemPrompt)
+            // 沿用原来的 uid。跨设备合并转录(`RemoteTaskStore.mergeTranscripts`)靠 uid
+            // 认公共前缀;每次换新 uid 的话,两台设备第 0 条就对不上,旧 system 消息
+            // 会被当成「本地独有」追加到末尾,每拉取一次多一条过期的 prompt。
+            var refreshed = ProviderMessage.system(systemPrompt)
+            refreshed.uid = transcript[idx].uid
+            transcript[idx] = refreshed
         } else {
             transcript.insert(.system(systemPrompt), at: 0)
         }
@@ -150,7 +166,7 @@ actor AgentRuntime {
 
     func resolveApproval(id: String, approved: Bool) {
         if let continuation = approvalContinuations.removeValue(forKey: id) {
-            continuation.resume(returning: approved)
+            continuation.resume(returning: approved ? .approved : .denied)
         }
     }
 
@@ -158,7 +174,7 @@ actor AgentRuntime {
         runTask?.cancel()
         runTask = nil
         for (_, continuation) in approvalContinuations {
-            continuation.resume(returning: false)
+            continuation.resume(returning: .cancelled)
         }
         approvalContinuations.removeAll()
         emit(.runFinished(.paused, note: "已停止"))
@@ -174,6 +190,9 @@ actor AgentRuntime {
     private func runLoop() async {
         var steps = 0
         while steps < maxSteps {
+            // 被取消后不能再起下一轮:`cancel()` 已经发过 `.paused`,
+            // 这里再跑一轮只会在后面补发一个 `.completed` 把状态盖掉。
+            if Task.isCancelled { return }
             steps += 1
             do {
                 let outcome = try await streamOneRound()
@@ -222,6 +241,11 @@ actor AgentRuntime {
                 break
             }
         }
+        // ⚠️ 这一行不能省。消费方被取消时,`AsyncThrowingStream` 的 `for try await`
+        // 是**正常结束**(next() 返回 nil),不会抛 CancellationError。
+        // 不在这里检查的话,用户点「停止」后会照常追加一条空的(或半截的)assistant 消息,
+        // 并且返回 `.finished`,让 runLoop 发出 `.completed`,把刚设好的「已暂停」盖掉。
+        try Task.checkCancellation()
 
         let assistantMessage = ProviderMessage.assistant(
             text.isEmpty ? nil : text,
@@ -256,7 +280,6 @@ actor AgentRuntime {
             case .allow:
                 break
             case .block(let reason):
-                approved = false
                 appendToolResult(call: call, output: "已被安全策略阻止:\(reason)", denied: true)
                 continue
             case .ask(let risk, let reason):
@@ -265,8 +288,17 @@ actor AgentRuntime {
                     cwd: workspaceRoot, risk: risk, reason: reason
                 )
                 emit(.approvalRequired(request))
-                approved = await withCheckedContinuation { continuation in
+                let outcome = await withCheckedContinuation { continuation in
                     approvalContinuations[call.id] = continuation
+                }
+                switch outcome {
+                case .approved:
+                    approved = true
+                case .denied:
+                    approved = false
+                case .cancelled:
+                    // 交给外层按取消收尾,由 `appendMissingToolResults` 写入中断说明。
+                    throw CancellationError()
                 }
             }
 
