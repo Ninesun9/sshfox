@@ -235,8 +235,18 @@ final class AppDatabase: ObservableObject {
     }
 
     func updateTaskStatus(_ taskID: UUID, status: TaskStatus) {
+        updateTask(taskID) { $0.status = status }
+    }
+
+    /// 以数据库里的**最新**记录为底,只改调用方关心的字段。
+    ///
+    /// 手里攥着任务副本的一方(典型是 `TaskChatViewModel`)不能整条 `upsertTask` 回来:
+    /// 副本是打开页面时拷的,其余字段早就可能过期,整条写回会把别处的修改盖掉——
+    /// 曾经每轮模型请求结束记 token 时,都会把任务状态打回打开页面那一刻的值。
+    /// 任务已被删除时什么也不做,不会把它凭空复活。
+    func updateTask(_ taskID: UUID, _ change: (inout TaskRecord) -> Void) {
         guard var task = tasks.first(where: { $0.id == taskID }) else { return }
-        task.status = status
+        change(&task)
         upsertTask(task)
     }
 
@@ -314,6 +324,13 @@ final class AppDatabase: ObservableObject {
             for i in modelConfigs.indices where modelConfigs[i].id != config.id {
                 modelConfigs[i].isDefault = false
             }
+        } else if !modelConfigs.contains(where: { $0.isDefault }) {
+            // 用户把当前默认模型的「设为默认」关掉了。不补一个的话,
+            // `defaultModelConfig` 会回落到列表第一个——往往正是刚关掉的那个,
+            // 用户以为换了模型,实际还在用旧的。优先交给另一个配置。
+            let fallback = modelConfigs.firstIndex(where: { $0.id != config.id })
+                ?? modelConfigs.firstIndex(where: { $0.id == config.id })
+            if let fallback { modelConfigs[fallback].isDefault = true }
         }
         JSONStore.save(modelConfigs, to: "models.json")
     }

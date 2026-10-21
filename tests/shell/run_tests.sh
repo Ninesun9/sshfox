@@ -9,18 +9,43 @@ check() { # name expected actual
 ROOT=$(mktemp -d)
 mkdir -p "$ROOT/ws"
 
-# 1. 退出码标记包装(CitadelSSHService.run 的 wrapped 形态)
-out=$(sh -c "{ cd '$ROOT/ws' && pwd ; } 2>&1; printf '\n__SSHFOX_EXIT:%d__' \"\$?\"")
+# 1. 退出码标记包装(CitadelSSHService.wrap 的形态:命令前后是换行,cwd 包住整条命令)
+wrap() { # command [cwd]
+  if [ -n "$2" ]; then
+    printf '{ cd %s && {\n%s\n}; } 2>&1; printf '"'"'\\n__SSHFOX_EXIT:%%d__'"'"' "$?"' "'$2'" "$1"
+  else
+    printf '{\n%s\n} 2>&1; printf '"'"'\\n__SSHFOX_EXIT:%%d__'"'"' "$?"' "$1"
+  fi
+}
+out=$(sh -c "$(wrap 'pwd' "$ROOT/ws")")
 case "$out" in
   "$ROOT/ws"*"__SSHFOX_EXIT:0__") check "exit-marker success" ok ok ;;
   *) check "exit-marker success" ok "BAD: $out" ;;
 esac
 
-out=$(sh -c "{ cd '$ROOT/ws' && ls /nonexistent_dir_xyz ; } 2>&1; printf '\n__SSHFOX_EXIT:%d__' \"\$?\"")
+out=$(sh -c "$(wrap 'ls /nonexistent_dir_xyz' "$ROOT/ws")")
 case "$out" in
   *"__SSHFOX_EXIT:0__") check "exit-marker failure" nonzero "GOT ZERO: $out" ;;
   *__SSHFOX_EXIT:*__) check "exit-marker failure" ok ok ;;
   *) check "exit-marker failure" ok "NO MARKER: $out" ;;
+esac
+
+# 同一行形态下会语法错误的三种常见写法:行尾注释、后台 &、行尾分号
+for c in 'ls / # list' 'sleep 0 &' 'echo hi;'; do
+  out=$(sh -c "$(wrap "$c" "$ROOT/ws")" 2>&1)
+  case "$out" in
+    *"__SSHFOX_EXIT:0__") check "exit-marker survives [$c]" ok ok ;;
+    *) check "exit-marker survives [$c]" ok "BAD: $out" ;;
+  esac
+done
+
+# cd 失败时后面的命令一条都不能跑(原来的 `cd X && a; b` 会在家目录里跑 b)
+out=$(sh -c "$(wrap 'echo SHOULD_NOT_RUN_A; echo SHOULD_NOT_RUN_B' "$ROOT/missing")" 2>&1)
+case "$out" in
+  *SHOULD_NOT_RUN*) check "cd failure stops whole command" ok "RAN: $out" ;;
+  *__SSHFOX_EXIT:0__) check "cd failure stops whole command" nonzero "GOT ZERO" ;;
+  *__SSHFOX_EXIT:*__) check "cd failure stops whole command" ok ok ;;
+  *) check "cd failure stops whole command" ok "NO MARKER: $out" ;;
 esac
 
 # 2. base64 上传(PatchTool 的写入命令,含 -d/-D 回退)
@@ -177,10 +202,14 @@ n=$(printf '%s' "$payload" | wc -c | tr -d ' ')
 sh -c "
 if base64 -d < '$b64file' > '$binfile' 2>/dev/null || base64 -D < '$b64file' > '$binfile' 2>/dev/null; then
   actual=\$(wc -c < '$binfile' | tr -d ' ')
-  if [ \"\$actual\" = \"$n\" ]; then
-    if cat '$binfile' > '$dst'; then echo '__SSHFOX_WROTE_OK__'; else echo 'write failed'; fi
-  else
+  if [ \"\$actual\" != \"$n\" ]; then
     echo \"__SSHFOX_SIZE_MISMATCH__:\$actual\"
+  elif [ -L '$dst' ]; then
+    echo 'symlink refused'
+  elif cat '$binfile' > '$dst'; then
+    echo '__SSHFOX_WROTE_OK__'
+  else
+    echo 'write failed'
   fi
 else
   echo '__SSHFOX_DECODE_FAILED__'
@@ -205,6 +234,34 @@ rm -f '$b64file' '$binfile' 2>/dev/null
 " > "$ROOT/commit2.out"
 check "commit aborts on size mismatch" "keepme" "$(cat "$dst")"
 case "$(cat "$ROOT/commit2.out")" in *__SSHFOX_SIZE_MISMATCH__*) check "commit reports mismatch" ok ok ;; *) check "commit reports mismatch" ok "BAD" ;; esac
+
+# 目标是符号链接时必须拒绝:`cat >` 会顺着链接写到工作区外
+mkdir -p "$ROOT/outside"
+ln -s "$ROOT/outside/pwned" "$ROOT/ws/link.txt"
+printf '%s' "$payload" | base64 | tr -d '\n' > "$b64file"
+lnk="$ROOT/ws/link.txt"
+sh -c "
+if base64 -d < '$b64file' > '$binfile' 2>/dev/null || base64 -D < '$b64file' > '$binfile' 2>/dev/null; then
+  actual=\$(wc -c < '$binfile' | tr -d ' ')
+  if [ \"\$actual\" != \"$n\" ]; then
+    echo \"__SSHFOX_SIZE_MISMATCH__:\$actual\"
+  elif [ -L '$lnk' ]; then
+    echo 'symlink refused'
+  elif cat '$binfile' > '$lnk'; then
+    echo '__SSHFOX_WROTE_OK__'
+  else
+    echo 'write failed'
+  fi
+else
+  echo '__SSHFOX_DECODE_FAILED__'
+fi
+rm -f '$b64file' '$binfile' 2>/dev/null
+" > "$ROOT/commit3.out"
+[ -e "$ROOT/outside/pwned" ]; check "commit refuses symlink target" 1 "$?"
+
+# create_file 的存在性探测:悬空符号链接必须判成 EXISTS
+probe_out=$(sh -c "if [ ! -d '$ROOT/ws' ]; then echo NO_PARENT; elif [ -e '$lnk' ] || [ -L '$lnk' ]; then echo EXISTS; else echo FREE; fi")
+check "create_file probe treats dangling symlink as existing" "EXISTS" "$probe_out"
 
 # 12. PatchTool 备份目录:700 权限、自忽略 .gitignore、滚动清理
 bdir="$ROOT/ws/.sshfox/backups"
@@ -249,7 +306,10 @@ HOME="$JHOME" sh -c "
 mkdir -p -m 700 \"\$HOME/.sshfox/jobs/$JID\" \
  && chmod 700 \"\$HOME/.sshfox\" \"\$HOME/.sshfox/jobs\" \
  && cd '$ROOT/ws' \
- && { nohup sh -c '( sleep 1; echo job-output; exit 3 ); echo \$? > \"\$HOME/.sshfox/jobs/$JID/exit-code\"' > \"\$HOME/.sshfox/jobs/$JID/stdout.log\" 2>&1 & echo \$! > \"\$HOME/.sshfox/jobs/$JID/pid\"; }; cat \"\$HOME/.sshfox/jobs/$JID/pid\"
+ && { nohup sh -c '(
+sleep 1; echo job-output # 行尾注释不能吃掉收尾
+exit 3
+); echo \$? > \"\$HOME/.sshfox/jobs/$JID/exit-code\"' > \"\$HOME/.sshfox/jobs/$JID/stdout.log\" 2>&1 & echo \$! > \"\$HOME/.sshfox/jobs/$JID/pid\"; }; cat \"\$HOME/.sshfox/jobs/$JID/pid\"
 " > "$ROOT/jobpid.out" 2>/dev/null
 pid=$(cat "$ROOT/jobpid.out" | tr -d ' \n')
 case "$pid" in ''|*[!0-9]*) check "job pid captured (home)" numeric "BAD: [$pid]" ;; *) check "job pid captured (home)" ok ok ;; esac
@@ -293,16 +353,21 @@ EMPTYHOME="$ROOT/emptyhome"; mkdir -p "$EMPTYHOME/.sshfox/jobs"
 out=$(HOME="$EMPTYHOME" sh -c "$status_cmd")
 check "batch status empty when no jobs" "" "$out"
 
-# 15. kill 脚本:必须先杀子进程,否则真正干活的那个会被 init 收养继续跑
+# 15. kill 脚本:必须杀掉整棵进程树。启动形态多包了一层 `( )`,干活的是孙进程,
+# 只 `pkill -P` 杀直接子进程的话,它会被 init 收养继续跑。
 KID="deadbeef"
 mkdir -p -m 700 "$JHOME/.sshfox/jobs/$KID"
-HOME="$JHOME" sh -c "{ nohup sh -c 'sleep 30' > /dev/null 2>&1 & echo \$! > \"\$HOME/.sshfox/jobs/$KID/pid\"; }"
+HOME="$JHOME" sh -c "{ nohup sh -c '(
+sleep 31 && echo never
+); echo \$? > /dev/null' > /dev/null 2>&1 & echo \$! > \"\$HOME/.sshfox/jobs/$KID/pid\"; }"
 sleep 0.3
 kpid=$(cat "$JHOME/.sshfox/jobs/$KID/pid")
-HOME="$JHOME" sh -c "p=\$(cat \"\$HOME/.sshfox/jobs/$KID/pid\" 2>/dev/null); if [ -n \"\$p\" ]; then pkill -TERM -P \"\$p\" 2>/dev/null; kill \"\$p\" 2>/dev/null; echo 'sent'; else echo 'no pid'; fi" > /dev/null
+HOME="$JHOME" sh -c "p=\$(cat \"\$HOME/.sshfox/jobs/$KID/pid\" 2>/dev/null); if [ -n \"\$p\" ]; then _tree() { echo \"\$1\"; for _c in \$(pgrep -P \"\$1\" 2>/dev/null); do _tree \"\$_c\"; done; }; kill -TERM \$(_tree \"\$p\") 2>/dev/null; echo 'sent'; else echo 'no pid'; fi" > /dev/null
 sleep 0.5
 kill -0 "$kpid" 2>/dev/null
 check "kill script stops the job" 1 "$?"
+ps -eo args | grep -q '^sleep 31$'
+check "kill script stops the grandchild worker" 1 "$?"
 
 echo ""
 echo "=== $PASS passed, $FAIL failed ==="

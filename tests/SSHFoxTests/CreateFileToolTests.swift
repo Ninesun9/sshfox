@@ -20,6 +20,17 @@ final class CreateFileToolTests: XCTestCase {
         return ssh
     }
 
+    /// 悬空符号链接对 `[ -e ]` 返回假,而后面的 `cat >` 会顺着链接写到工作区外面。
+    func testExistenceProbeTreatsSymlinkAsExisting() async throws {
+        let ssh = makeSSH(newFile: "\(root)/a.txt", parent: root)
+        let context = ToolContext(ssh: ssh, workspaceRoot: root)
+        _ = try await CreateFileTool.createFile(
+            args: ["path": "a.txt", "content": "x"], context: context
+        )
+        let probe = try XCTUnwrap(ssh.executed.first { $0.contains("EXISTS") })
+        XCTAssertTrue(probe.contains("[ -L '\(root)/a.txt' ]"), "符号链接也要算作已存在")
+    }
+
     func testCreatesFileInWorkspace() async throws {
         let ssh = makeSSH(newFile: "\(root)/src/New.swift", parent: "\(root)/src")
         let context = ToolContext(ssh: ssh, workspaceRoot: root)

@@ -130,15 +130,22 @@ final class JobToolsTests: XCTestCase {
     }
 
     /// 只 kill 父进程的话,真正干活的那个会被 init 收养后继续跑。
-    func testKillScriptKillsChildrenFirst() {
+    /// 启动时多包了一层 `( )`,干活的是孙进程,所以必须递归收集整棵树。
+    func testKillScriptKillsWholeProcessTree() {
         let script = JobTools.killScript(jobID: "abc123")
-        let pkill = try? XCTUnwrap(script.range(of: "pkill -TERM -P"))
-        let kill = try? XCTUnwrap(script.range(of: "kill \"$p\""))
-        XCTAssertNotNil(pkill)
-        XCTAssertNotNil(kill)
-        if let pkill, let kill {
-            XCTAssertTrue(pkill.lowerBound < kill.lowerBound, "必须先杀子进程")
-        }
+        XCTAssertTrue(script.contains("pgrep -P"), "要递归找子孙进程")
+        XCTAssertTrue(script.contains("kill -TERM $(_tree \"$p\")"), "整棵树一次性发信号")
+    }
+
+    /// 命令里带 `#` 注释时,同一行的 `( cmd )` 会把收尾一起注释掉。
+    func testLaunchWrapsCommandOnItsOwnLines() async throws {
+        let ssh = FakeSSHService()
+        ssh.stubCanonicalize(root: root, target: root, canonicalTarget: root)
+        _ = try? await JobTools.startBackgroundJob(
+            args: ["command": "make test # 跑全部"], context: context(ssh)
+        )
+        let launch = try XCTUnwrap(ssh.executed.last)
+        XCTAssertTrue(launch.contains("(\nmake test # 跑全部\n); echo $?"))
     }
 
     // MARK: - 批量状态解析

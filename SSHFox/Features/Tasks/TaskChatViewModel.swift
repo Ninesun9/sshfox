@@ -51,6 +51,23 @@ final class TaskChatViewModel: ObservableObject {
     /// 构建 runtime 时的 Pro 状态。工具集固化在 runtime 的 ToolContext 里,
     /// 任务中途买了(或订阅过期了)要在下一次 send 前重建,否则后台 Job 的开关不会跟着变。
     private var runtimeBuiltWithPro: Bool?
+    /// 构建 runtime 时用的模型(配置 + API Key)。Provider 固化在 runtime 里,
+    /// 用户在设置里换了默认模型、改了地址或 Key 之后,不重建的话任务会一直打旧模型——
+    /// 旧模型不可用时表现为「切了模型也推进不了」。
+    private var runtimeBuiltWithModel: ModelSignature?
+
+    private struct ModelSignature: Equatable {
+        let config: ModelConfiguration
+        let apiKey: String
+    }
+
+    /// 当前设置下应该使用的模型。拿不到(未配置或缺 Key)时返回 nil,交给 ensureRuntime 报错。
+    private var currentModelSignature: ModelSignature? {
+        guard let config = appState.database.defaultModelConfig,
+              let key = appState.modelAPIKey(for: config), !key.isEmpty
+        else { return nil }
+        return ModelSignature(config: config, apiKey: key)
+    }
 
     init?(task: TaskRecord, appState: AppState) {
         guard let workspace = appState.database.workspace(id: task.workspaceID),
@@ -82,6 +99,16 @@ final class TaskChatViewModel: ObservableObject {
         renderPlan = ChatLayout.plan(for: messages.filter { $0.role != "system" })
     }
 
+    /// 任务字段的**唯一写入口**:本地副本与数据库一起改,而且数据库那边只改这几个字段。
+    ///
+    /// `task` 是打开页面时拷的副本。状态曾经只写数据库、不回写副本,
+    /// 而记 token 时又把整份副本 upsert 回去——于是每轮请求结束,任务列表里的状态
+    /// 都会被打回打开页面那一刻的值,同步到服务器的状态也一直是旧的。
+    private func updateTask(_ change: (inout TaskRecord) -> Void) {
+        change(&task)
+        appState.database.updateTask(task.id, change)
+    }
+
     /// 用量摘要,例如 "12.3k 入 / 4.5k 出 · 约 ¥0.08"。单价为 0 时不显示费用。
     var usageSummary: String? {
         guard tokensIn + tokensOut > 0 else { return nil }
@@ -105,7 +132,11 @@ final class TaskChatViewModel: ObservableObject {
     var modelName: String { appState.database.defaultModelConfig?.name ?? "未配置" }
     /// 这台主机开没开任务同步。聊天页据此决定要不要显示"已送达"标记——
     /// 没开的主机上显示打钩,等于承诺了一个不存在的能力。
-    var syncEnabled: Bool { host.syncsTasksToServer }
+    var syncEnabled: Bool { currentHost.syncsTasksToServer }
+
+    /// 数据库里这台主机的最新记录。取 SSH 会话时一律用它,不用 init 时的快照 `host`:
+    /// 快照里可能还没有首次连接采到的指纹,拿它去取会话会和别处互相顶掉连接。
+    private var currentHost: SSHHost { appState.database.host(id: host.id) ?? host }
 
     // MARK: - Runtime 装配
 
@@ -120,6 +151,7 @@ final class TaskChatViewModel: ObservableObject {
             setupError = "模型「\(modelConfig.name)」缺少 API Key,请到「设置」里补充。"
             return nil
         }
+        let host = currentHost
         guard let hostSecret = appState.hostSecret(for: host) else {
             setupError = "主机「\(host.name)」缺少凭据,请到「设置 → SSH 主机」重新保存。"
             return nil
@@ -160,6 +192,7 @@ final class TaskChatViewModel: ObservableObject {
             )
         )
         runtimeBuiltWithPro = isPro
+        runtimeBuiltWithModel = ModelSignature(config: modelConfig, apiKey: apiKey)
         let newRuntime = AgentRuntime(
             provider: provider,
             router: router,
@@ -241,7 +274,7 @@ final class TaskChatViewModel: ObservableObject {
 
         case .approvalRequired(let request):
             pendingApproval = request
-            appState.database.updateTaskStatus(task.id, status: .waitingApproval)
+            updateTask { $0.status = .waitingApproval }
 
         case .transcriptUpdated(let messages):
             setTranscript(messages)
@@ -250,9 +283,11 @@ final class TaskChatViewModel: ObservableObject {
         case .usage(let prompt, let completion):
             tokensIn += prompt
             tokensOut += completion
-            task.tokensIn = tokensIn
-            task.tokensOut = tokensOut
-            appState.database.upsertTask(task)
+            let (newIn, newOut) = (tokensIn, tokensOut)
+            updateTask {
+                $0.tokensIn = newIn
+                $0.tokensOut = newOut
+            }
 
         case .runFinished(let status, let note):
             // 先把攒着的最后一批增量刷出来。模型在最后一个 delta 之后可能直接结束,
@@ -263,7 +298,7 @@ final class TaskChatViewModel: ObservableObject {
             pendingApproval = nil
             currentActivity = nil
             lastRunNote = note
-            appState.database.updateTaskStatus(task.id, status: status)
+            updateTask { $0.status = status }
             // 一轮跑完是同步的自然时机:此刻转录是完整的,而且用户多半要走开了。
             syncToServerIfEnabled()
             // 执行中收到过 skill 选择变更:此刻安全地重建 runtime(转录仍在 ViewModel)。
@@ -283,15 +318,17 @@ final class TaskChatViewModel: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
         if task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            task.title = String(trimmed.prefix(60))
-            appState.database.upsertTask(task)
+            let title = String(trimmed.prefix(60))
+            updateTask { $0.title = title }
         }
         setupError = nil
         lastRunNote = nil
         // 用户按下发送后立即把消息显示并持久化。即使模型、API Key 或 SSH
         // 凭据配置有误，输入内容也不能随着输入框清空而丢失。
         let transcriptBeforeSend = transcript
-        if runtime != nil, runtimeBuiltWithPro != appState.store.isPro {
+        if runtime != nil,
+           runtimeBuiltWithPro != appState.store.isPro
+            || runtimeBuiltWithModel != currentModelSignature {
             discardRuntime(cancel: false)
         }
         setTranscript(transcript + [.user(trimmed)])
@@ -304,7 +341,7 @@ final class TaskChatViewModel: ObservableObject {
                 isRunning = false
                 return
             }
-            appState.database.updateTaskStatus(task.id, status: .running)
+            updateTask { $0.status = .running }
             let snippets = await resolveSkillSnippets()
             let prompt = SystemPrompt.build(
                 workspace: workspace, host: host, skills: snippets,
@@ -327,6 +364,7 @@ final class TaskChatViewModel: ObservableObject {
         var workspaceBodies: [String: SkillSnippet] = [:]
         var failures: [String] = []
         let needsWorkspace = keys.contains { $0.hasPrefix("ws:") }
+        let host = currentHost
         if needsWorkspace, let hostSecret = appState.hostSecret(for: host) {
             let ssh = await appState.sshSessions.service(for: host, secret: hostSecret)
             let context = ToolContext(
@@ -384,8 +422,7 @@ final class TaskChatViewModel: ObservableObject {
     /// (只影响 list_skills 的"已启用"展示),不值得为它掐掉用户跑到一半的任务。
     /// 标记 needsRuntimeRebuild,当前轮 runFinished 后再重建。
     func updateEnabledSkills(keys: [String]?) {
-        task.enabledSkillKeys = keys
-        appState.database.upsertTask(task)
+        updateTask { $0.enabledSkillKeys = keys }
         workspaceSkillCache.removeAll()
         guard runtime != nil else { return }
         if isRunning {
@@ -409,7 +446,7 @@ final class TaskChatViewModel: ObservableObject {
     func resolveApproval(approved: Bool) {
         guard let approval = pendingApproval else { return }
         pendingApproval = nil
-        appState.database.updateTaskStatus(task.id, status: .running)
+        updateTask { $0.status = .running }
         Task {
             await runtime?.resolveApproval(id: approval.id, approved: approved)
         }
@@ -426,7 +463,7 @@ final class TaskChatViewModel: ObservableObject {
         pendingApproval = nil
         currentActivity = nil
         if isTaskActive {
-            appState.database.updateTaskStatus(task.id, status: .paused)
+            updateTask { $0.status = .paused }
         }
     }
 
@@ -447,7 +484,7 @@ final class TaskChatViewModel: ObservableObject {
         isRunning = false
         pendingApproval = nil
         if isTaskActive {
-            appState.database.updateTaskStatus(task.id, status: .paused)
+            updateTask { $0.status = .paused }
         }
     }
 
@@ -466,9 +503,10 @@ final class TaskChatViewModel: ObservableObject {
     ///
     /// 失败不打断任何事:没网、服务器关机都属正常,下一轮跑完会再试。
     func syncToServerIfEnabled() {
-        guard host.syncsTasksToServer,
+        let currentHost = self.currentHost
+        guard currentHost.syncsTasksToServer,
               let workspaceSnapshot = appState.database.workspace(id: task.workspaceID),
-              let hostSecret = appState.hostSecret(for: host)
+              let hostSecret = appState.hostSecret(for: currentHost)
         else { return }
 
         let record = RemoteTaskStore.Record(
@@ -489,7 +527,6 @@ final class TaskChatViewModel: ObservableObject {
         // 不能等 push 返回时再读「最新」的 last,那样会把这次并没有推上去的消息也标成已送达。
         let pushedThroughUID = transcript.last?.uid
         let sessions = appState.sshSessions
-        let currentHost = host
 
         // 不捕获 self:离开页面时 ViewModel 可能马上就被释放,
         // 但这次推送应该继续跑完。
@@ -509,6 +546,7 @@ final class TaskChatViewModel: ObservableObject {
     }
 
     func fetchDiff() async -> String {
+        let host = currentHost
         guard let hostSecret = appState.hostSecret(for: host) else {
             return "找不到主机凭据。"
         }

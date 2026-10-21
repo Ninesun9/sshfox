@@ -209,6 +209,8 @@ struct ConsoleView: View {
 
     @MainActor
     private func connect() async {
+        // 每次(含重连)都取数据库里的最新记录,不用打开页面时的快照,理由见 `SSHSessionManager`。
+        let host = appState.database.host(id: self.host.id) ?? self.host
         guard let secret = appState.hostSecret(for: host), !secret.isEmpty else {
             state = .failed("找不到该主机的凭据,请到设置中重新保存。")
             return

@@ -55,7 +55,10 @@ enum JobTools {
         // 都会直接终止这个 shell,`echo $?` 根本没机会执行——退出码永远不落盘,
         // Job 就永久停在「状态未知」。套一层 `( )`,exit 只退出子 shell,
         // 外层照样能把退出码写下来。真机 shell 测试(第 14 组)守住这一条。
-        let inner = "( \(command) ); echo $? > \(remotePath(jobID, "/exit-code"))"
+        //
+        // 命令前后必须是换行,不能写成同一行的 `( cmd )`:命令里只要带 `#` 注释,
+        // 就会把后面的 `); echo $?` 一起注释掉,整段语法错误,退出码永远不落盘。
+        let inner = "(\n\(command)\n); echo $? > \(remotePath(jobID, "/exit-code"))"
         // 注意花括号:后台化范围必须只包住 nohup,否则 mkdir 会一起进后台,
         // 前台的 echo $! 与 mkdir 产生竞争且捕获错误的 PID(已在真实 shell 中验证)。
         //
@@ -133,12 +136,20 @@ enum JobTools {
         return result.output
     }
 
-    /// 先杀子进程再杀 `sh -c` 本身:只 kill 父进程的话,真正干活的那个
-    /// (make / pytest / npm)会被 init 收养后继续跑。
+    /// 杀掉 Job 的**整棵**进程树。
+    ///
+    /// 只 kill 父进程的话,真正干活的那个(make / pytest / npm)会被 init 收养后继续跑。
+    /// 原来的 `pkill -P` 只够得着直接子进程,而启动时为了保住退出码多包了一层 `( )`,
+    /// 干活的进程变成了孙进程,于是「终止」之后它照样在跑。
+    ///
+    /// 先把整棵树的 PID 收齐再**一次性**发信号:逐层杀的话,杀掉 `make` 之后
+    /// 子 shell 会趁间隙接着执行下一条命令(`make; make install`)。
+    /// `pgrep -P` 在 Linux(procps)和 macOS 上都有。
     static func killScript(jobID: String) -> String {
         "p=$(cat \(remotePath(jobID, "/pid")) 2>/dev/null); "
-            + "if [ -n \"$p\" ]; then pkill -TERM -P \"$p\" 2>/dev/null; "
-            + "kill \"$p\" 2>/dev/null; echo '已发送终止信号'; else echo '找不到 PID'; fi"
+            + "if [ -n \"$p\" ]; then "
+            + "_tree() { echo \"$1\"; for _c in $(pgrep -P \"$1\" 2>/dev/null); do _tree \"$_c\"; done; }; "
+            + "kill -TERM $(_tree \"$p\") 2>/dev/null; echo '已发送终止信号'; else echo '找不到 PID'; fi"
     }
 
     // MARK: - 批量状态(供 UI 刷新)
