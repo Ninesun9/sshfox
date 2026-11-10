@@ -101,6 +101,7 @@ targets:
       - path: SSHFox/Features/Tasks/ChatComponents.swift
       - path: SSHFox/Features/Tasks/ChatLayout.swift
       - path: SSHFox/Features/Tasks/TaskChatView.swift
+      # TaskChatChrome.swift 刻意不列:它是 iPhone 端的顶部摆放,Mac 的同名实现在 SSHFoxMac/Compat。
       - path: SSHFox/Features/Tasks/TaskChatViewModel.swift
       - path: SSHFox/Features/Tasks/TaskRowViews.swift
       - path: SSHFox/Features/Tasks/NewTaskFlowView.swift

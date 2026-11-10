@@ -202,11 +202,14 @@ private struct TaskChatContentView: View {
                 .frame(maxWidth: .infinity)
         }
         .inlineNavigationTitle()
-        .toolbar {
+        // 顶部操作(标题菜单 + Skills / Diff 按钮)按平台摆放:iPhone 放导航栏,
+        // Mac 放在对话页自己的头部栏——Mac 窗口里可能同时开着好几个任务,
+        // 都往同一条窗口工具栏里塞按钮会叠成好几组。见 `taskChatChrome`。
+        .taskChatChrome(
             // 标题做成菜单:对话里想确认工作区路径、或者临时开个终端看一眼,
             // 不用退回服务器详情页再点。终端走独立的 PTY 连接,
             // 与工具调用的 exec 连接互不影响。
-            ToolbarItem(placement: .principal) {
+            titleMenu: {
                 Menu {
                     Section(vm.workspaceRoot) {
                         Button {
@@ -229,18 +232,20 @@ private struct TaskChatContentView: View {
                     }
                     .foregroundStyle(.primary)
                 }
-            }
-            ToolbarItem(placement: .trailingBar) {
+            },
+            trailing: {
                 HStack(spacing: 12) {
                     Button { showingSkills = true } label: {
                         Image(systemName: "books.vertical")
                     }
+                    .help("Skills")
                     Button { showingDiff = true } label: {
                         Image(systemName: "plus.forwardslash.minus")
                     }
+                    .help("查看 Diff")
                 }
             }
-        }
+        )
         .sheet(isPresented: $showingDiff) {
             NavigationStack {
                 DiffView(fetch: { await vm.fetchDiff() })
