@@ -6,6 +6,10 @@ struct TerminalTab: Identifiable, Equatable {
     let id: UUID
     var layout: PaneNode
     var focusedPaneID: UUID
+    /// 用户给标签页起的名字。nil 时标签跟随当前窗格的标题(终端 OSC 标题 / 任务名)。
+    /// 每个标签页各自一份,不随窗格切换、也不写回主机名——同一台服务器开三个标签,
+    /// 正需要分别叫「日志」「部署」「数据库」。
+    var customTitle: String? = nil
 }
 
 /// 一个窗口里的全部标签页与窗格。每个窗口各有一个(`@StateObject`)。
@@ -17,6 +21,8 @@ struct TerminalTab: Identifiable, Equatable {
 final class TerminalWorkspace: ObservableObject {
     @Published private(set) var tabs: [TerminalTab] = []
     @Published var selectedTabID: UUID?
+    /// 正在内联重命名的标签页。菜单命令、右键菜单、双击标签都只是把它设上,编辑框由标签自己画。
+    @Published var renamingTabID: UUID?
     @Published private(set) var panes: [UUID: TerminalPane] = [:]
     /// 任务窗格:窗格 id → 任务 id。
     @Published private(set) var taskPanes: [UUID: UUID] = [:]
@@ -184,6 +190,14 @@ final class TerminalWorkspace: ObservableObject {
             disposePane(paneID)
         }
         removeTab(at: index)
+    }
+
+    /// 重命名标签页。空白名字等于恢复默认(跟随窗格标题)。
+    func renameTab(_ tabID: UUID, to title: String?) {
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        tabs[index].customTitle = trimmed.isEmpty ? nil : trimmed
+        if renamingTabID == tabID { renamingTabID = nil }
     }
 
     func closeOtherTabs(keeping tabID: UUID) {

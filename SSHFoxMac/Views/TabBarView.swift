@@ -104,10 +104,18 @@ private struct TabItemView: View {
     let height: CGFloat
 
     @State private var hovering = false
+    @State private var draft = ""
+    @FocusState private var fieldFocused: Bool
+
+    private var isRenaming: Bool { workspace.renamingTabID == tab.id }
 
     var body: some View {
         HStack(spacing: 6) {
-            label
+            if isRenaming {
+                renameField
+            } else {
+                label
+            }
             Spacer(minLength: 2)
             if tab.layout.leaves.count > 1 {
                 Text("\(tab.layout.leaves.count)")
@@ -140,7 +148,9 @@ private struct TabItemView: View {
                 .strokeBorder(isSelected ? Color.white.opacity(0.06) : .clear)
         )
         .contentShape(Rectangle())
+        // 单击立即切换;双击改名用并行手势,单击不用等双击判定超时。
         .onTapGesture { workspace.select(tabID: tab.id) }
+        .simultaneousGesture(TapGesture(count: 2).onEnded { beginRename() })
         .onHover { hovering = $0 }
         .help(number <= 9 ? "⌘\(number)" : "")
         .contextMenu {
@@ -153,6 +163,11 @@ private struct TabItemView: View {
                 workspace.splitFocused(.vertical)
             }
             Divider()
+            Button("重命名…") { beginRename() }
+            if tab.customTitle != nil {
+                Button("恢复默认名称") { workspace.renameTab(tab.id, to: nil) }
+            }
+            Divider()
             Button("关闭标签页") { workspace.closeTab(tab.id) }
             Button("关闭其他标签页") { workspace.closeOtherTabs(keeping: tab.id) }
                 .disabled(workspace.tabs.count < 2)
@@ -162,16 +177,50 @@ private struct TabItemView: View {
     @ViewBuilder
     private var label: some View {
         if let pane = workspace.panes[tab.focusedPaneID] {
-            TerminalTabLabel(pane: pane, isSelected: isSelected)
+            TerminalTabLabel(pane: pane, customTitle: tab.customTitle, isSelected: isSelected)
         } else if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
-            TaskTabLabel(taskID: taskID, isSelected: isSelected)
+            TaskTabLabel(taskID: taskID, customTitle: tab.customTitle, isSelected: isSelected)
         }
+    }
+
+    /// 内联编辑:回车确认,Esc 取消,点别处(失去焦点)也算确认——和 Finder 改名一致。
+    private var renameField: some View {
+        TextField("标签页名称", text: $draft)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12, weight: .medium))
+            .focused($fieldFocused)
+            .onSubmit(commitRename)
+            .onExitCommand { workspace.renamingTabID = nil }
+            .onChange(of: fieldFocused) { _, focused in
+                if !focused && isRenaming { commitRename() }
+            }
+            .onAppear {
+                draft = tab.customTitle ?? currentTitle
+                DispatchQueue.main.async { fieldFocused = true }
+            }
+    }
+
+    private var currentTitle: String {
+        workspace.panes[tab.focusedPaneID]?.displayTitle ?? ""
+    }
+
+    private func beginRename() {
+        workspace.select(tabID: tab.id)
+        workspace.renamingTabID = tab.id
+    }
+
+    private func commitRename() {
+        guard isRenaming else { return }
+        // 改成和默认标题一模一样等于没起名:存 nil,之后继续跟随终端标题变化。
+        workspace.renameTab(tab.id, to: draft == currentTitle && tab.customTitle == nil ? nil : draft)
+        workspace.panes[tab.focusedPaneID]?.requestFocus()
     }
 }
 
 private struct TerminalTabLabel: View {
     /// 单独观察窗格,终端标题(OSC 0/2)变化时只重绘这一个标签。
     @ObservedObject var pane: TerminalPane
+    let customTitle: String?
     let isSelected: Bool
 
     var body: some View {
@@ -179,7 +228,7 @@ private struct TerminalTabLabel: View {
             Image(systemName: pane.symbolName)
                 .font(.system(size: 11))
                 .foregroundStyle(pane.kind.hostID.map(Palette.hostColor) ?? Palette.textSecondary)
-            Text(pane.displayTitle)
+            Text(customTitle ?? pane.displayTitle)
                 .lineLimit(1)
                 .truncationMode(.middle)
             // 本机终端正常运行时不画点:那是常态,点多了反而是噪音。
@@ -196,6 +245,7 @@ private struct TerminalTabLabel: View {
 private struct TaskTabLabel: View {
     @EnvironmentObject private var db: AppDatabase
     let taskID: UUID
+    let customTitle: String?
     let isSelected: Bool
 
     var body: some View {
@@ -204,7 +254,7 @@ private struct TaskTabLabel: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11))
                 .foregroundStyle(Color.accentColor)
-            Text(task.map { $0.title.isEmpty ? "新对话" : $0.title } ?? "已删除的任务")
+            Text(customTitle ?? task.map { $0.title.isEmpty ? "新对话" : $0.title } ?? "已删除的任务")
                 .lineLimit(1)
                 .truncationMode(.middle)
             // 隐藏标签页里的任务在等批准:不提示的话 AgentRuntime 会一直挂着,看起来像假死。

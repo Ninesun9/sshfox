@@ -102,6 +102,11 @@ struct TerminalCommands: Commands {
             Divider()
             Button("重新连接 / 重启") { workspace?.focusedPane?.restart() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+            Button("重命名标签页…") {
+                if let id = workspace?.selectedTabID { workspace?.renamingTabID = id }
+            }
+            .keyboardShortcut("r", modifiers: [.command, .option])
+            .disabled(workspace?.selectedTabID == nil)
             Divider()
             Button("上一个标签页") { workspace?.selectAdjacentTab(-1) }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
