@@ -25,17 +25,21 @@ struct SSHFoxMacApp: App {
         WindowGroup {
             MainWindowView(hosts: hosts)
                 .sharedEnvironment(self)
+                // 整窗深色,与终端同一色系;菜单、弹窗、表单控件也跟着走深色。
+                .preferredColorScheme(.dark)
+                .containerBackground(Palette.chrome, for: .window)
                 .frame(minWidth: 720, minHeight: 420)
                 .onAppear { clipboard.start() }
         }
         .defaultSize(width: 1200, height: 760)
-        // 统一工具栏:标题、副标题和按钮在同一行,与 Xcode / Finder 一致,也不额外占高度。
-        .windowToolbarStyle(.unified(showsTitle: true))
+        // 隐藏标题栏:标签栏与红绿灯同一行(见 `MainWindowView`)。
+        .windowStyle(.hiddenTitleBar)
         .commands { TerminalCommands() }
 
         Settings {
             MacSettingsView()
                 .sharedEnvironment(self)
+                .preferredColorScheme(.dark)
         }
     }
 
@@ -108,6 +112,8 @@ struct TerminalCommands: Commands {
                     .keyboardShortcut(KeyEquivalent(Character(String(number))))
             }
             Divider()
+            Button("显示 / 隐藏侧边栏") { toolPanel?.isSidebarShown.wrappedValue.toggle() }
+                .keyboardShortcut("s", modifiers: [.command, .control])
             Button("显示 / 隐藏右侧面板") { toolPanel?.isShown.wrappedValue.toggle() }
                 .keyboardShortcut("0", modifiers: [.command, .option])
             Button("备忘录") { toolPanel?.show(.memos) }

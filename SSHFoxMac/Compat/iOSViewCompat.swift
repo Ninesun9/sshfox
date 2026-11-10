@@ -44,10 +44,12 @@ extension View {
 // MARK: - 系统颜色
 
 /// iOS 的分层背景色在 Mac 上的对应物。共享页面里写的是 `Color(.secondarySystemBackground)`。
+/// Mac 版整窗深色(见 `MacStyle.swift` 的 `Palette`),这里直接给同一色系的固定值,
+/// 任务对话页的气泡、卡片才和终端、侧边栏是一家人;用系统色会是中性灰,与藏青底色打架。
 extension NSColor {
-    static var systemBackground: NSColor { .windowBackgroundColor }
-    static var secondarySystemBackground: NSColor { .controlBackgroundColor }
-    static var tertiarySystemBackground: NSColor { .underPageBackgroundColor }
+    static var systemBackground: NSColor { TerminalTheme.background }
+    static var secondarySystemBackground: NSColor { NSColor(hex8: 0x1D222B) }
+    static var tertiarySystemBackground: NSColor { NSColor(hex8: 0x252B36) }
     static var separator: NSColor { .separatorColor }
 }
 

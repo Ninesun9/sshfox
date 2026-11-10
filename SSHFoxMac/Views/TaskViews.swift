@@ -68,7 +68,7 @@ struct TaskPaneView: View {
                 ContentUnavailableView("任务已删除", systemImage: "trash")
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Palette.canvas)
         // 点一下任务窗格就算聚焦(终端靠键盘焦点,这里没有统一的焦点来源)。
         .simultaneousGesture(TapGesture().onEnded { workspace.paneDidFocus(paneID) })
         // 与终端窗格同一套焦点提示:分屏时非当前窗格轻微压暗。

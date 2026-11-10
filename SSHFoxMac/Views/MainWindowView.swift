@@ -14,6 +14,7 @@ struct MainWindowView: View {
     @State private var pendingTaskDeletion: TaskRecord?
 
     @State private var showsToolPanel = false
+    @State private var showsSidebar = true
     @State private var toolPanelTab: ToolPanelTab = .memos
     @State private var memoHostOverride: UUID?
 
@@ -21,84 +22,77 @@ struct MainWindowView: View {
         _workspace = StateObject(wrappedValue: TerminalWorkspace(hosts: hosts))
     }
 
+    /// 布局:侧边栏 | 顶栏 + 标签页内容 | 右侧面板,三栏都顶到窗口上沿。
+    ///
+    /// 不用 `NavigationSplitView` + 窗口工具栏:系统侧边栏是半透明材质(透出桌面,
+    /// 和终端底色对不上),工具栏按钮在新系统上是大号玻璃胶囊,和标签栏各占一行,
+    /// 顶部白白多出一条。自己排三栏,顶栏高度取系统标题栏的高度,红绿灯正好落在侧边栏顶上。
     var body: some View {
-        NavigationSplitView {
-            SidebarView(
-                workspace: workspace,
-                onAddHost: { editingHost = .new },
-                onEditHost: { editingHost = .existing($0.id) },
-                onDeleteHost: { pendingHostDeletion = $0 },
-                onImport: { showsImport = true },
-                onShowMemos: { hostID in
-                    memoHostOverride = hostID
-                    toolPanelTab = .memos
-                    showsToolPanel = true
-                },
-                onNewTask: { showsNewTask = true },
-                onDeleteTask: { pendingTaskDeletion = $0 }
-            )
-            .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 360)
-        } detail: {
-            VStack(spacing: 0) {
-                if !workspace.tabs.isEmpty {
-                    TabBarView(workspace: workspace)
+        GeometryReader { proxy in
+            let barHeight = max(proxy.safeAreaInsets.top, MacStyle.minimumBarHeight)
+            HStack(spacing: 0) {
+                if showsSidebar {
+                    SidebarView(
+                        workspace: workspace,
+                        barHeight: barHeight,
+                        onToggleSidebar: toggleSidebar,
+                        onAddHost: { editingHost = .new },
+                        onEditHost: { editingHost = .existing($0.id) },
+                        onDeleteHost: { pendingHostDeletion = $0 },
+                        onImport: { showsImport = true },
+                        onShowMemos: { hostID in
+                            memoHostOverride = hostID
+                            toolPanelTab = .memos
+                            showsToolPanel = true
+                        },
+                        onNewTask: { showsNewTask = true },
+                        onDeleteTask: { pendingTaskDeletion = $0 }
+                    )
+                    .frame(width: MacStyle.sidebarWidth)
+                    .transition(.move(edge: .leading))
+                    Hairline(axis: .vertical)
                 }
-                tabArea
+
+                VStack(spacing: 0) {
+                    TabBarView(
+                        workspace: workspace,
+                        height: barHeight,
+                        leadingInset: showsSidebar ? 0 : MacStyle.trafficLightWidth,
+                        showsSidebar: showsSidebar,
+                        showsToolPanel: showsToolPanel,
+                        onToggleSidebar: toggleSidebar,
+                        onToggleToolPanel: { withAnimation(.easeOut(duration: 0.18)) { showsToolPanel.toggle() } },
+                        onNewTask: { showsNewTask = true }
+                    )
+                    Hairline()
+                    tabArea
+                }
+                .frame(maxWidth: .infinity)
+                .background(Palette.canvas)
+
+                if showsToolPanel {
+                    Hairline(axis: .vertical)
+                    ToolPanelView(
+                        workspace: workspace,
+                        tab: $toolPanelTab,
+                        memoHostOverride: $memoHostOverride,
+                        headerHeight: barHeight
+                    )
+                    .frame(width: MacStyle.toolPanelWidth)
+                    .transition(.move(edge: .trailing))
+                }
             }
-            .background(Color(nsColor: TerminalTheme.background))
-            .inspector(isPresented: $showsToolPanel) {
-                ToolPanelView(workspace: workspace, tab: $toolPanelTab, memoHostOverride: $memoHostOverride)
-                    .inspectorColumnWidth(min: 260, ideal: 300, max: 460)
-            }
+            .ignoresSafeArea()
         }
-        // 标题栏显示当前窗格:标题是名字,副标题是它在哪(user@host、服务器 · 工作区)。
+        .background(Palette.chrome)
+        .foregroundStyle(Palette.textPrimary)
+        .tint(Color.accentColor)
+        // 标题栏隐藏了,但标题仍用于「窗口」菜单与调度中心。
         .navigationTitle(windowTitle.title)
-        .navigationSubtitle(windowTitle.subtitle)
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    Button("本机终端") { workspace.openLocalTab() }
-                    if !hosts.hosts.isEmpty {
-                        Section("服务器") {
-                            ForEach(hosts.hosts) { host in
-                                Button(host.name) { workspace.openSSHTab(hostID: host.id) }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("AI 任务…") { showsNewTask = true }
-                } label: {
-                    Label("新建", systemImage: "plus")
-                } primaryAction: {
-                    workspace.openLocalTab()
-                }
-                .help("新建本机终端;点箭头选择服务器或 AI 任务")
-
-                Button {
-                    workspace.splitFocused(.horizontal)
-                } label: {
-                    Label("向右分屏", systemImage: "rectangle.split.2x1")
-                }
-                .help("向右分屏 (⌘D)")
-
-                Button {
-                    workspace.splitFocused(.vertical)
-                } label: {
-                    Label("向下分屏", systemImage: "rectangle.split.1x2")
-                }
-                .help("向下分屏 (⇧⌘D)")
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showsToolPanel.toggle()
-                } label: {
-                    Label("备忘录与剪贴板", systemImage: "sidebar.trailing")
-                }
-                .help("备忘录 / 剪贴板 / 常用片段 (⌥⌘0)")
-            }
-        }
         .focusedSceneObject(workspace)
-        .focusedSceneValue(\.toolPanel, ToolPanelControl(isShown: $showsToolPanel, tab: $toolPanelTab))
+        .focusedSceneValue(\.toolPanel, ToolPanelControl(
+            isShown: $showsToolPanel, tab: $toolPanelTab, isSidebarShown: $showsSidebar
+        ))
         .onAppear {
             // 第一个窗口打开时直接给一个本机终端,和 Terminal.app 一样不让人面对空白。
             if workspace.tabs.isEmpty { workspace.openLocalTab() }
@@ -149,10 +143,13 @@ struct MainWindowView: View {
         }
         .overlay(alignment: .bottom) {
             if let warning = hosts.storageWarning ?? memos.storageWarning {
-                Text(warning)
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
-                    .padding(10)
-                    .background(.orange.opacity(0.9), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.orange.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
                     .padding()
             }
         }
@@ -166,15 +163,10 @@ struct MainWindowView: View {
     @ViewBuilder
     private var tabArea: some View {
         if workspace.tabs.isEmpty {
-            ContentUnavailableView {
-                Label("没有打开的终端", systemImage: "terminal")
-            } description: {
-                Text("⌘T 打开本机终端,点左侧服务器打开 SSH 终端,或新建一个 AI 任务。")
-            } actions: {
-                Button("新建本机终端") { workspace.openLocalTab() }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
+            EmptyWorkspaceView(
+                onLocal: { workspace.openLocalTab() },
+                onNewTask: { showsNewTask = true }
+            )
         } else {
             ZStack {
                 ForEach(workspace.tabs) { tab in
@@ -206,6 +198,10 @@ struct MainWindowView: View {
         return (pane.displayTitle, "\(host.username)@\(host.hostname)")
     }
 
+    private func toggleSidebar() {
+        withAnimation(.easeOut(duration: 0.18)) { showsSidebar.toggle() }
+    }
+
     private func hostDeletionMessage(_ host: SSHHost) -> String {
         let (workspaces, tasks) = hosts.dependents(of: host.id)
         var parts = ["会同时从钥匙串删除保存的密码或私钥。"]
@@ -226,6 +222,7 @@ struct MainWindowView: View {
 struct ToolPanelControl {
     var isShown: Binding<Bool>
     var tab: Binding<ToolPanelTab>
+    var isSidebarShown: Binding<Bool>
 
     func show(_ target: ToolPanelTab) {
         if isShown.wrappedValue && tab.wrappedValue == target {
@@ -245,5 +242,67 @@ extension FocusedValues {
     var toolPanel: ToolPanelControl? {
         get { self[ToolPanelKey.self] }
         set { self[ToolPanelKey.self] = newValue }
+    }
+}
+
+// MARK: - 空白页
+
+/// 一个标签页都没有时:两个大按钮,而不是一行说明文字。
+private struct EmptyWorkspaceView: View {
+    let onLocal: () -> Void
+    let onNewTask: () -> Void
+
+    var body: some View {
+        VStack(spacing: 22) {
+            VStack(spacing: 6) {
+                Text("没有打开的会话")
+                    .font(.system(size: 18, weight: .semibold))
+                Text("从左侧选择一台服务器,或者从这里开始")
+                    .font(.callout)
+                    .foregroundStyle(Palette.textSecondary)
+            }
+            HStack(spacing: 12) {
+                EmptyActionCard(symbol: "terminal", color: Palette.hostColors[0],
+                                title: "本机终端", shortcut: "⌘T", action: onLocal)
+                EmptyActionCard(symbol: "sparkles", color: Palette.hostColors[2],
+                                title: "AI 任务", shortcut: nil, action: onNewTask)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Palette.canvas)
+    }
+}
+
+private struct EmptyActionCard: View {
+    let symbol: String
+    let color: Color
+    let title: String
+    let shortcut: String?
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 14) {
+                IconTile(symbol: symbol, color: color, size: 30)
+                HStack {
+                    Text(title).font(.system(size: 13, weight: .medium))
+                    Spacer()
+                    if let shortcut {
+                        Text(shortcut)
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Palette.textTertiary)
+                    }
+                }
+            }
+            .padding(14)
+            .frame(width: 168)
+            .background(hovering ? Palette.raised : Palette.chrome,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
