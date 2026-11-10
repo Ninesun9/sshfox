@@ -17,7 +17,7 @@ enum ToolPanelTab: String, CaseIterable, Identifiable {
 struct ToolPanelView: View {
     @ObservedObject var workspace: TerminalWorkspace
     @Binding var tab: ToolPanelTab
-    /// 从主机右键菜单「备忘录…」进来时指定的主机;为 nil 时跟随当前聚焦的终端。
+    /// 从主机右键菜单「备忘录」进来时指定的主机;为 nil 时跟随当前聚焦的终端。
     @Binding var memoHostOverride: UUID?
 
     var body: some View {
@@ -27,8 +27,9 @@ struct ToolPanelView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .padding(10)
-            Divider()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
             switch tab {
             case .memos:
                 MemoPanel(workspace: workspace, hostOverride: $memoHostOverride)
@@ -39,6 +40,74 @@ struct ToolPanelView: View {
             }
         }
         .frame(minWidth: 260)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+// MARK: - 通用小件
+
+/// 面板里分组的小标题(与 Finder 侧边栏分组标题同一个样式)。
+private struct PanelSectionHeader<Accessory: View>: View {
+    let title: String
+    @ViewBuilder var accessory: () -> Accessory
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Spacer()
+            accessory()
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+}
+
+extension PanelSectionHeader where Accessory == EmptyView {
+    init(title: String) {
+        self.title = title
+        self.accessory = { EmptyView() }
+    }
+}
+
+/// 面板底部的操作条。
+private struct PanelFooter<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8, content: content)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+        }
+        .background(.bar)
+    }
+}
+
+private struct PanelEmptyState: View {
+    let symbol: String
+    let title: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -54,13 +123,13 @@ private struct MemoPanel: View {
     @State private var editingID: UUID?
 
     /// 当前关心的主机:右键菜单指定的,否则是聚焦终端所在的主机。
-    private var contextHostID: UUID? {
-        hostOverride ?? workspace.focusedPane?.kind.hostID
+    private var contextHost: SSHHost? {
+        (hostOverride ?? workspace.focusedPane?.kind.hostID).flatMap { hosts.host(id: $0) }
     }
 
     var body: some View {
         if let editingID, let memo = memos.memos.first(where: { $0.id == editingID }) {
-            MemoEditor(memo: memo, onClose: { self.editingID = nil })
+            MemoEditor(memo: memo, workspace: workspace, onClose: { self.editingID = nil })
                 .id(memo.id)
         } else {
             list
@@ -69,66 +138,100 @@ private struct MemoPanel: View {
 
     private var list: some View {
         VStack(spacing: 0) {
-            TextField("搜索备忘", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-            List {
-                if !query.isEmpty {
-                    Section("搜索结果") {
-                        ForEach(memos.search(query)) { row($0, showsScope: true) }
-                    }
-                } else {
-                    if let hostID = contextHostID, let host = hosts.host(id: hostID) {
-                        Section {
-                            ForEach(memos.memos(hostID: hostID)) { row($0, showsScope: false) }
-                            Button {
-                                editingID = memos.create(hostID: hostID).id
-                            } label: {
-                                Label("为 \(host.name) 新建备忘", systemImage: "plus")
-                            }
-                            .buttonStyle(.borderless)
-                        } header: {
-                            HStack {
-                                Text("当前服务器 · \(host.name)")
-                                Spacer()
-                                if hostOverride != nil {
-                                    Button("跟随当前终端") { hostOverride = nil }
-                                        .buttonStyle(.borderless)
-                                        .font(.caption)
+            PanelSearchField(text: $query, placeholder: "搜索备忘")
+                .padding(.horizontal, 12)
+                .padding(.bottom, 4)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !query.isEmpty {
+                        let results = memos.search(query)
+                        PanelSectionHeader(title: "搜索结果 · \(results.count)")
+                        ForEach(results) { row($0, showsScope: true) }
+                    } else {
+                        if let host = contextHost {
+                            PanelSectionHeader(title: host.name) {
+                                HStack(spacing: 2) {
+                                    if hostOverride != nil {
+                                        Button("跟随终端") { hostOverride = nil }
+                                            .buttonStyle(.borderless)
+                                            .font(.caption)
+                                            .help("改为显示当前终端所在服务器的备忘")
+                                    }
+                                    Button {
+                                        editingID = memos.create(hostID: host.id).id
+                                    } label: { Image(systemName: "plus") }
+                                    .buttonStyle(.hoverIcon)
+                                    .help("为 \(host.name) 新建备忘")
                                 }
                             }
+                            let list = memos.memos(hostID: host.id)
+                            if list.isEmpty {
+                                hint("记下这台服务器的常用路径、端口、注意事项。打开它的终端时会显示在这里。")
+                            }
+                            ForEach(list) { row($0, showsScope: false) }
                         }
-                    }
-                    Section("全局") {
-                        ForEach(memos.memos(hostID: nil)) { row($0, showsScope: false) }
-                        Button {
-                            editingID = memos.create(hostID: nil).id
-                        } label: {
-                            Label("新建全局备忘", systemImage: "plus")
+
+                        PanelSectionHeader(title: "全局") {
+                            Button {
+                                editingID = memos.create(hostID: nil).id
+                            } label: { Image(systemName: "plus") }
+                            .buttonStyle(.hoverIcon)
+                            .help("新建全局备忘")
                         }
-                        .buttonStyle(.borderless)
+                        let global = memos.memos(hostID: nil)
+                        if global.isEmpty { hint("和具体服务器无关的笔记放这里。") }
+                        ForEach(global) { row($0, showsScope: false) }
                     }
                 }
+                .padding(.bottom, 12)
             }
-            .listStyle(.sidebar)
         }
     }
 
+    private func hint(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func row(_ memo: Memo, showsScope: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 if memo.pinned {
-                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange)
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.orange)
                 }
-                Text(memo.displayTitle).lineLimit(1)
+                Text(memo.displayTitle)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(memo.updatedAt.formatted(.relative(presentation: .named)))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
-            Text(scopeText(memo, showsScope: showsScope))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            let preview = previewText(memo)
+            if !preview.isEmpty {
+                Text(preview)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if showsScope {
+                Text(memo.hostID.flatMap { hosts.host(id: $0)?.name } ?? "全局")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
         .contentShape(Rectangle())
+        .hoverHighlight()
+        .padding(.horizontal, 4)
         .onTapGesture { editingID = memo.id }
         .contextMenu {
             Button(memo.pinned ? "取消置顶" : "置顶") {
@@ -144,11 +247,11 @@ private struct MemoPanel: View {
         }
     }
 
-    private func scopeText(_ memo: Memo, showsScope: Bool) -> String {
-        let time = memo.updatedAt.formatted(.relative(presentation: .named))
-        guard showsScope else { return time }
-        let scope = memo.hostID.flatMap { hosts.host(id: $0)?.name } ?? "全局"
-        return "\(scope) · \(time)"
+    /// 预览跳过已经用作标题的第一行。
+    private func previewText(_ memo: Memo) -> String {
+        var lines = memo.body.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        if memo.title.trimmingCharacters(in: .whitespaces).isEmpty, !lines.isEmpty { lines.removeFirst() }
+        return lines.joined(separator: " ")
     }
 }
 
@@ -156,31 +259,73 @@ private struct MemoEditor: View {
     @EnvironmentObject private var memos: MemoStore
     @EnvironmentObject private var hosts: HostStore
     @State var memo: Memo
+    @ObservedObject var workspace: TerminalWorkspace
     let onClose: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button {
-                    onClose()
-                } label: {
-                    Label("返回", systemImage: "chevron.left")
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Button(action: onClose) {
+                    Image(systemName: "chevron.left")
                 }
-                .buttonStyle(.borderless)
-                Spacer()
-                Text(memo.hostID.flatMap { hosts.host(id: $0)?.name } ?? "全局")
+                .buttonStyle(.hoverIcon)
+                .keyboardShortcut(.cancelAction)
+                .help("返回列表 (Esc)")
+
+                Label(memo.hostID.flatMap { hosts.host(id: $0)?.name } ?? "全局",
+                      systemImage: memo.hostID == nil ? "globe" : "server.rack")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .labelStyle(.titleAndIcon)
+
+                Spacer()
+
+                Button {
+                    memo.pinned.toggle()
+                } label: {
+                    Image(systemName: memo.pinned ? "pin.fill" : "pin")
+                }
+                .buttonStyle(.hoverIcon)
+                .help(memo.pinned ? "取消置顶" : "置顶")
+
+                Menu {
+                    Button("复制正文") { copyToPasteboard(memo.body) }
+                    Button("粘贴到终端") { workspace.pasteTarget?.paste(memo.body) }
+                        .disabled(workspace.pasteTarget == nil || memo.body.isEmpty)
+                    Divider()
+                    Button("删除备忘", role: .destructive) {
+                        memos.delete(memo.id)
+                        onClose()
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
             }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+
             TextField("标题", text: $memo.title)
                 .textFieldStyle(.plain)
-                .font(.headline)
-            Divider()
+                .font(.title3.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+
             TextEditor(text: $memo.body)
-                .font(.system(.body, design: .monospaced))
+                .font(.system(size: 13))
                 .scrollContentBackground(.hidden)
+                .padding(.horizontal, 9)
+
+            PanelFooter {
+                Text("自动保存 · 修改于 \(memo.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+            }
         }
-        .padding(10)
         // 边写边存:备忘录是随手记的东西,不该有「忘了点保存」这回事。
         .onChange(of: memo) { _, newValue in memos.update(newValue) }
     }
@@ -195,81 +340,117 @@ private struct ClipboardPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                TextField("搜索剪贴板", text: $query)
-                    .textFieldStyle(.roundedBorder)
-                Toggle(isOn: $clipboard.isPaused) {
-                    Image(systemName: clipboard.isPaused ? "pause.circle.fill" : "pause.circle")
-                }
-                .toggleStyle(.button)
-                .buttonStyle(.borderless)
-                .help(clipboard.isPaused ? "已暂停记录,点击恢复" : "暂停记录(复制敏感内容前)")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            PanelSearchField(text: $query, placeholder: "搜索剪贴板")
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
 
             let items = clipboard.filtered(query)
             if items.isEmpty {
-                ContentUnavailableView(
-                    "还没有记录",
-                    systemImage: "doc.on.clipboard",
-                    description: Text("App 运行期间复制的文本会出现在这里。密码管理器标记为敏感的内容不会记录;未置顶的历史退出后即清空。")
+                PanelEmptyState(
+                    symbol: "doc.on.clipboard",
+                    title: query.isEmpty ? "还没有记录" : "没有匹配的内容",
+                    message: "App 运行期间复制的文本会出现在这里。密码管理器标记为敏感的内容不会记录;未置顶的历史退出后即清空。"
                 )
             } else {
-                List(items) { entry in
-                    ClipboardRow(entry: entry)
-                        .contentShape(Rectangle())
-                        // 双击:直接粘贴到当前终端,这是最常用的动作。
-                        .onTapGesture(count: 2) { pasteIntoTerminal(entry) }
-                        .contextMenu {
-                            Button("粘贴到终端") { pasteIntoTerminal(entry) }
-                                .disabled(workspace.pasteTarget == nil)
-                            Button("复制") { clipboard.copy(entry) }
-                            Button(entry.pinned ? "取消置顶" : "置顶") { clipboard.togglePin(entry.id) }
-                            Divider()
-                            Button("删除", role: .destructive) { clipboard.delete(entry.id) }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(items) { entry in
+                            ClipboardRow(
+                                entry: entry,
+                                canPaste: workspace.pasteTarget != nil,
+                                onPaste: { workspace.pasteTarget?.paste(entry.text) },
+                                onCopy: { clipboard.copy(entry) },
+                                onPin: { clipboard.togglePin(entry.id) },
+                                onDelete: { clipboard.delete(entry.id) }
+                            )
+                            Divider().padding(.leading, 14)
                         }
+                    }
                 }
-                .listStyle(.inset)
             }
 
-            Divider()
-            HStack {
-                Text("双击粘贴到当前终端")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            PanelFooter {
+                Button {
+                    clipboard.isPaused.toggle()
+                } label: {
+                    Label(clipboard.isPaused ? "已暂停" : "记录中",
+                          systemImage: clipboard.isPaused ? "pause.circle.fill" : "record.circle")
+                        .foregroundStyle(clipboard.isPaused ? Color.orange : Color.secondary)
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .help(clipboard.isPaused ? "点击恢复记录" : "暂停记录(复制密码等敏感内容前)")
                 Spacer()
-                Button("清空未置顶") { clipboard.clearUnpinned() }
+                Button("清空") { clipboard.clearUnpinned() }
                     .buttonStyle(.borderless)
                     .font(.caption)
+                    .help("清空未置顶的历史")
             }
-            .padding(8)
         }
-    }
-
-    private func pasteIntoTerminal(_ entry: ClipboardEntry) {
-        workspace.pasteTarget?.paste(entry.text)
     }
 }
 
 private struct ClipboardRow: View {
     let entry: ClipboardEntry
+    let canPaste: Bool
+    let onPaste: () -> Void
+    let onCopy: () -> Void
+    let onPin: () -> Void
+    let onDelete: () -> Void
+
+    @State private var hovering = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            if entry.pinned {
-                Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange)
-            }
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(entry.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .lineLimit(3)
-                Text(entry.copiedAt.formatted(date: .omitted, time: .shortened)
-                     + (entry.text.contains("\n") ? " · \(entry.text.split(separator: "\n").count) 行" : ""))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 4) {
+                    if entry.pinned {
+                        Image(systemName: "pin.fill").foregroundStyle(.orange)
+                    }
+                    Text(meta)
+                }
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            }
+            // 悬停才出现的行内操作,和「访达」列表里的悬停按钮一个思路:平时不占视觉。
+            if hovering {
+                HStack(spacing: 2) {
+                    Button(action: onPaste) { Image(systemName: "arrow.down.to.line") }
+                        .disabled(!canPaste)
+                        .help("粘贴到当前终端")
+                    Button(action: onCopy) { Image(systemName: "doc.on.doc") }
+                        .help("复制")
+                    Button(action: onPin) { Image(systemName: entry.pinned ? "pin.slash" : "pin") }
+                        .help(entry.pinned ? "取消置顶" : "置顶")
+                }
+                .buttonStyle(.hoverIcon)
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(hovering ? 0.05 : 0))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        // 双击:直接粘贴到当前终端,这是最常用的动作。
+        .onTapGesture(count: 2, perform: onPaste)
+        .help("双击粘贴到当前终端")
+        .contextMenu {
+            Button("粘贴到终端", action: onPaste).disabled(!canPaste)
+            Button("复制", action: onCopy)
+            Button(entry.pinned ? "取消置顶" : "置顶", action: onPin)
+            Divider()
+            Button("删除", role: .destructive, action: onDelete)
+        }
+    }
+
+    private var meta: String {
+        let time = entry.copiedAt.formatted(date: .omitted, time: .shortened)
+        let lines = entry.text.split(separator: "\n").count
+        return lines > 1 ? "\(time) · \(lines) 行" : time
     }
 }
 
@@ -283,10 +464,10 @@ private struct SnippetPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             if snippets.snippets.isEmpty {
-                ContentUnavailableView(
-                    "没有常用片段",
-                    systemImage: "text.badge.plus",
-                    description: Text("把常敲的命令存成片段,一键送进当前终端。")
+                PanelEmptyState(
+                    symbol: "text.badge.plus",
+                    title: "没有常用片段",
+                    message: "把常敲的命令存成片段,一键送进当前终端。"
                 )
             } else {
                 List {
@@ -306,19 +487,24 @@ private struct SnippetPanel: View {
                     }
                     .onMove { snippets.move(from: $0, to: $1) }
                 }
-                .listStyle(.inset)
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
-            Divider()
-            HStack {
+            PanelFooter {
                 Button {
                     editing = Snippet(title: "", text: "")
                 } label: {
                     Label("新建片段", systemImage: "plus")
                 }
                 .buttonStyle(.borderless)
+                .font(.caption)
                 Spacer()
+                if !snippets.snippets.isEmpty {
+                    Text("拖动排序")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
             }
-            .padding(8)
         }
         .sheet(item: $editing) { snippet in
             SnippetEditor(snippet: snippet)
@@ -332,24 +518,33 @@ private struct SnippetRow: View {
     let onInsert: () -> Void
     let onRun: () -> Void
 
+    @State private var hovering = false
+
     var body: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(snippet.title.isEmpty ? "未命名" : snippet.title).lineLimit(1)
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(snippet.title.isEmpty ? "未命名" : snippet.title)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
                 Text(snippet.text)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
             Spacer(minLength: 4)
-            Button(action: onInsert) { Image(systemName: "text.insert") }
-                .help("插入到当前终端(不执行)")
-                .disabled(!canSend)
-            Button(action: onRun) { Image(systemName: "play.fill") }
-                .help("插入并回车执行")
-                .disabled(!canSend)
+            HStack(spacing: 2) {
+                Button(action: onInsert) { Image(systemName: "text.insert") }
+                    .help("插入到当前终端(不执行)")
+                Button(action: onRun) { Image(systemName: "play.fill") }
+                    .help("插入并回车执行")
+            }
+            .buttonStyle(.hoverIcon)
+            .disabled(!canSend)
+            .opacity(hovering ? 1 : 0.35)
         }
-        .buttonStyle(.borderless)
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
     }
 }
 
@@ -358,31 +553,44 @@ private struct SnippetEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var snippet: Snippet
 
+    private var isNew: Bool { !snippets.snippets.contains { $0.id == snippet.id } }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(snippets.snippets.contains { $0.id == snippet.id } ? "编辑片段" : "新建片段")
-                .font(.headline)
-            TextField("名称", text: $snippet.title, prompt: Text("例如 查看磁盘占用"))
-            TextEditor(text: $snippet.text)
-                .font(.system(.body, design: .monospaced))
-                .frame(minHeight: 120)
-                .border(Color.secondary.opacity(0.3))
-            Text("「运行」会在末尾补一个回车直接执行;「插入」只放进命令行,不执行。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            Form {
+                TextField("名称", text: $snippet.title, prompt: Text("例如 查看磁盘占用"))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("内容")
+                    TextEditor(text: $snippet.text)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(minHeight: 120)
+                        .scrollContentBackground(.hidden)
+                        .padding(4)
+                        .background(Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(Color.primary.opacity(0.12)))
+                    Text("「运行」会在末尾补一个回车直接执行;「插入」只放进命令行,不执行。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") {
+                Button(isNew ? "添加" : "保存") {
                     snippets.upsert(snippet)
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(snippet.text.isEmpty)
             }
+            .padding([.horizontal, .bottom], 20)
         }
-        .padding(20)
-        .frame(width: 460)
+        .frame(width: 480)
+        .navigationTitle(isNew ? "新建片段" : "编辑片段")
     }
 }
 

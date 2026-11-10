@@ -90,6 +90,39 @@ final class TerminalWorkspace: ObservableObject {
         insertSplit(paneID: makePane(resolved).id, axis: axis)
     }
 
+    /// 侧边栏单击:这台主机(或本机)已有窗格就切过去,没有才新开。
+    /// 想再开一个用右键「在新标签页打开」——单击就开新标签的话,点两下就是两个重复会话。
+    func focusOrOpenLocal() {
+        if let pane = firstPane(where: { $0.kind == .local }) {
+            focus(paneID: pane.id)
+        } else {
+            openLocalTab()
+        }
+    }
+
+    func focusOrOpenSSH(hostID: UUID) {
+        if let pane = firstPane(where: {
+            if case .ssh(let id, _) = $0.kind { return id == hostID }
+            return false
+        }) {
+            focus(paneID: pane.id)
+        } else {
+            openSSHTab(hostID: hostID)
+        }
+    }
+
+    /// 按标签页顺序找第一个满足条件的终端窗格(字典顺序不稳定,不能直接用 `panes.values.first`)。
+    private func firstPane(where predicate: (TerminalPane) -> Bool) -> TerminalPane? {
+        // 当前标签页优先,其次按标签顺序。
+        let ordered = (selectedTab.map { [$0] } ?? []) + tabs
+        for tab in ordered {
+            for id in tab.layout.leaves {
+                if let pane = panes[id], predicate(pane) { return pane }
+            }
+        }
+        return nil
+    }
+
     // MARK: - 打开任务
 
     /// 打开一个 AI 任务。已经开着就切过去:同一个任务开两份对话页会各建一个 runtime,
@@ -151,6 +184,12 @@ final class TerminalWorkspace: ObservableObject {
             disposePane(paneID)
         }
         removeTab(at: index)
+    }
+
+    func closeOtherTabs(keeping tabID: UUID) {
+        for tab in tabs where tab.id != tabID {
+            closeTab(tab.id)
+        }
     }
 
     /// 窗口关闭时调用:结束全部 shell、断开全部连接。

@@ -41,23 +41,58 @@ struct MainWindowView: View {
         } detail: {
             VStack(spacing: 0) {
                 if !workspace.tabs.isEmpty {
-                    TabStripView(workspace: workspace)
+                    TabBarView(workspace: workspace)
                 }
                 tabArea
             }
-            .background(Color(nsColor: TerminalTheme.pageBackground))
+            .background(Color(nsColor: TerminalTheme.background))
             .inspector(isPresented: $showsToolPanel) {
                 ToolPanelView(workspace: workspace, tab: $toolPanelTab, memoHostOverride: $memoHostOverride)
                     .inspectorColumnWidth(min: 260, ideal: 300, max: 460)
             }
         }
-        .navigationTitle("SSHFox 终端")
+        // 标题栏显示当前窗格:标题是名字,副标题是它在哪(user@host、服务器 · 工作区)。
+        .navigationTitle(windowTitle.title)
+        .navigationSubtitle(windowTitle.subtitle)
         .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Menu {
+                    Button("本机终端") { workspace.openLocalTab() }
+                    if !hosts.hosts.isEmpty {
+                        Section("服务器") {
+                            ForEach(hosts.hosts) { host in
+                                Button(host.name) { workspace.openSSHTab(hostID: host.id) }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("AI 任务…") { showsNewTask = true }
+                } label: {
+                    Label("新建", systemImage: "plus")
+                } primaryAction: {
+                    workspace.openLocalTab()
+                }
+                .help("新建本机终端;点箭头选择服务器或 AI 任务")
+
+                Button {
+                    workspace.splitFocused(.horizontal)
+                } label: {
+                    Label("向右分屏", systemImage: "rectangle.split.2x1")
+                }
+                .help("向右分屏 (⌘D)")
+
+                Button {
+                    workspace.splitFocused(.vertical)
+                } label: {
+                    Label("向下分屏", systemImage: "rectangle.split.1x2")
+                }
+                .help("向下分屏 (⇧⌘D)")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     showsToolPanel.toggle()
                 } label: {
-                    Label("备忘录与剪贴板", systemImage: "sidebar.right")
+                    Label("备忘录与剪贴板", systemImage: "sidebar.trailing")
                 }
                 .help("备忘录 / 剪贴板 / 常用片段 (⌥⌘0)")
             }
@@ -139,6 +174,7 @@ struct MainWindowView: View {
                 Button("新建本机终端") { workspace.openLocalTab() }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor))
         } else {
             ZStack {
                 ForEach(workspace.tabs) { tab in
@@ -151,6 +187,23 @@ struct MainWindowView: View {
                 }
             }
         }
+    }
+
+    /// 标题栏文字:随当前聚焦的窗格变化。
+    private var windowTitle: (title: String, subtitle: String) {
+        guard let tab = workspace.selectedTab else { return ("SSHFox", "") }
+        if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
+            guard let task = db.tasks.first(where: { $0.id == taskID }) else { return ("AI 任务", "") }
+            let ws = db.workspace(id: task.workspaceID)
+            let host = ws.flatMap { db.host(id: $0.hostID) }
+            return (task.title.isEmpty ? "新对话" : task.title,
+                    [host?.name, ws?.remotePath].compactMap { $0 }.joined(separator: " · "))
+        }
+        guard let pane = workspace.panes[tab.focusedPaneID] else { return ("SSHFox", "") }
+        guard let hostID = pane.kind.hostID, let host = hosts.host(id: hostID) else {
+            return (pane.displayTitle, "本机")
+        }
+        return (pane.displayTitle, "\(host.username)@\(host.hostname)")
     }
 
     private func hostDeletionMessage(_ host: SSHHost) -> String {
@@ -192,237 +245,5 @@ extension FocusedValues {
     var toolPanel: ToolPanelControl? {
         get { self[ToolPanelKey.self] }
         set { self[ToolPanelKey.self] = newValue }
-    }
-}
-
-// MARK: - 侧边栏
-
-private struct SidebarView: View {
-    @EnvironmentObject private var hosts: HostStore
-    @ObservedObject var workspace: TerminalWorkspace
-    let onAddHost: () -> Void
-    let onEditHost: (SSHHost) -> Void
-    let onDeleteHost: (SSHHost) -> Void
-    let onImport: () -> Void
-    let onShowMemos: (UUID) -> Void
-    let onNewTask: () -> Void
-    let onDeleteTask: (TaskRecord) -> Void
-
-    var body: some View {
-        List {
-            Section("本机") {
-                Button {
-                    workspace.openLocalTab()
-                } label: {
-                    Label("新建本机终端", systemImage: "macbook")
-                }
-                .buttonStyle(.plain)
-            }
-
-            Section("服务器") {
-                if hosts.hosts.isEmpty {
-                    Text("还没有服务器。点下方「＋」添加,或从 ~/.ssh/config 导入。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(hosts.hosts) { host in
-                    HostRow(host: host, openCount: openCount(for: host.id))
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) { workspace.openSSHTab(hostID: host.id) }
-                        .contextMenu {
-                            Button("在新标签页打开") { workspace.openSSHTab(hostID: host.id) }
-                            Button("在右侧分屏打开") {
-                                workspace.splitFocused(.horizontal, kind: .ssh(hostID: host.id, slot: 0))
-                            }
-                            Button("在下方分屏打开") {
-                                workspace.splitFocused(.vertical, kind: .ssh(hostID: host.id, slot: 0))
-                            }
-                            Divider()
-                            Button("备忘录…") { onShowMemos(host.id) }
-                            Button("编辑…") { onEditHost(host) }
-                            Button("删除…", role: .destructive) { onDeleteHost(host) }
-                        }
-                }
-            }
-
-            SidebarTaskSection(workspace: workspace, onNewTask: onNewTask, onDeleteTask: onDeleteTask)
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 4) {
-                Button(action: onAddHost) {
-                    Image(systemName: "plus")
-                }
-                .help("添加服务器")
-                Button(action: onImport) {
-                    Image(systemName: "square.and.arrow.down")
-                }
-                .help("从 ~/.ssh/config 导入")
-                Spacer()
-                Button(action: onNewTask) {
-                    Image(systemName: "sparkles")
-                }
-                .help("新建 AI 任务")
-            }
-            .buttonStyle(.borderless)
-            .padding(8)
-        }
-    }
-
-    private func openCount(for hostID: UUID) -> Int {
-        workspace.panes.values.filter { $0.kind.hostID == hostID }.count
-    }
-}
-
-private struct HostRow: View {
-    let host: SSHHost
-    let openCount: Int
-
-    var body: some View {
-        HStack {
-            Image(systemName: "server.rack")
-                .foregroundStyle(openCount > 0 ? Color.green : Color.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(host.name).lineLimit(1)
-                Text("\(host.username)@\(host.hostname)\(host.port == 22 ? "" : ":\(host.port)")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-            if openCount > 0 {
-                Text("\(openCount)")
-                    .font(.caption2.monospacedDigit())
-                    .padding(.horizontal, 5)
-                    .background(.quaternary, in: Capsule())
-            }
-        }
-        .help("双击打开终端;右键查看更多操作")
-    }
-}
-
-// MARK: - 标签栏
-
-private struct TabStripView: View {
-    @ObservedObject var workspace: TerminalWorkspace
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 1) {
-                ForEach(Array(workspace.tabs.enumerated()), id: \.element.id) { index, tab in
-                    let isSelected = tab.id == workspace.selectedTabID
-                    let paneCount = tab.layout.leaves.count
-                    Group {
-                        if let pane = workspace.panes[tab.focusedPaneID] {
-                            TerminalTabLabel(pane: pane, paneCount: paneCount)
-                        } else if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
-                            TaskTabLabel(taskID: taskID, paneCount: paneCount)
-                        }
-                    }
-                    .modifier(TabChrome(
-                        number: index + 1,
-                        isSelected: isSelected,
-                        onSelect: { workspace.select(tabID: tab.id) },
-                        onClose: { workspace.closeTab(tab.id) }
-                    ))
-                }
-                Button {
-                    workspace.openLocalTab()
-                } label: {
-                    Image(systemName: "plus")
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.borderless)
-                .help("新建本机终端 (⌘T)")
-            }
-            .padding(.horizontal, 6)
-        }
-        .frame(height: 32)
-        .background(.bar)
-    }
-}
-
-/// 标签的外壳:背景、关闭按钮、点击选中。终端与任务两种标签共用。
-private struct TabChrome: ViewModifier {
-    let number: Int
-    let isSelected: Bool
-    let onSelect: () -> Void
-    let onClose: () -> Void
-    @State private var hovering = false
-
-    func body(content: Content) -> some View {
-        HStack(spacing: 6) {
-            content
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-            }
-            .buttonStyle(.borderless)
-            .opacity(hovering || isSelected ? 1 : 0)
-            .help("关闭标签页")
-        }
-        .font(.callout)
-        .padding(.horizontal, 10)
-        .frame(height: 26)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isSelected ? Color.primary.opacity(0.12) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .onHover { hovering = $0 }
-        .help(number <= 9 ? "⌘\(number)" : "")
-    }
-}
-
-private struct TerminalTabLabel: View {
-    /// 单独观察窗格,终端标题(OSC 0/2)变化时只重绘这一个标签。
-    @ObservedObject var pane: TerminalPane
-    let paneCount: Int
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: pane.kind.hostID == nil ? "terminal" : "server.rack")
-                .font(.caption)
-                .foregroundStyle(statusColor)
-            Text(pane.displayTitle + (paneCount > 1 ? " · \(paneCount)" : ""))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 180, alignment: .leading)
-        }
-    }
-
-    private var statusColor: Color {
-        switch pane.status {
-        case .starting: return .orange
-        case .running: return pane.kind.hostID == nil ? .secondary : .green
-        case .ended: return .red
-        }
-    }
-}
-
-private struct TaskTabLabel: View {
-    @EnvironmentObject private var db: AppDatabase
-    let taskID: UUID
-    let paneCount: Int
-
-    var body: some View {
-        let task = db.tasks.first { $0.id == taskID }
-        HStack(spacing: 6) {
-            Image(systemName: "sparkles")
-                .font(.caption)
-                .foregroundStyle(task?.status.color ?? .secondary)
-            Text(((task?.title).flatMap { $0.isEmpty ? nil : $0 } ?? "新对话")
-                 + (paneCount > 1 ? " · \(paneCount)" : ""))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 180, alignment: .leading)
-            // 隐藏的标签页里有任务在等批准:不提示的话 AgentRuntime 会一直挂着,看起来像假死。
-            if task?.status == .waitingApproval {
-                Circle().fill(.orange).frame(width: 6, height: 6)
-                    .help("等待你批准")
-            }
-        }
     }
 }

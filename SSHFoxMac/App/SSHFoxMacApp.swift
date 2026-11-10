@@ -29,6 +29,8 @@ struct SSHFoxMacApp: App {
                 .onAppear { clipboard.start() }
         }
         .defaultSize(width: 1200, height: 760)
+        // 统一工具栏:标题、副标题和按钮在同一行,与 Xcode / Finder 一致,也不额外占高度。
+        .windowToolbarStyle(.unified(showsTitle: true))
         .commands { TerminalCommands() }
 
         Settings {

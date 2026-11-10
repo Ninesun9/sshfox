@@ -146,10 +146,10 @@ final class PaneContainerView: NSView {
         terminal.translatesAutoresizingMaskIntoConstraints = false
         addSubview(terminal)
         NSLayoutConstraint.activate([
-            terminal.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            terminal.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            terminal.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            terminal.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            terminal.leadingAnchor.constraint(equalTo: leadingAnchor, constant: MacStyle.terminalInset.left),
+            terminal.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -MacStyle.terminalInset.right),
+            terminal.topAnchor.constraint(equalTo: topAnchor, constant: MacStyle.terminalInset.top),
+            terminal.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -MacStyle.terminalInset.bottom),
         ])
     }
 
