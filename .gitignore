@@ -19,3 +19,6 @@ testlab/
 _to_delete/
 *.tar.gz
 *.tgz
+
+# 打包产物(dmg)
+dist/
