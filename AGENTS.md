@@ -95,6 +95,15 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    `RemoteFile` 的每个命令构造器都刻意把多步合成一条，**不要为了可读性拆回多次往返**：蜂窝网下一趟就是几百毫秒，而这些都在用户等待路径上。尤其 `commitCommand` 的「解码 + 字节校验 + 覆盖 + 清理」必须在同一条命令里——拆开的话连接抖动会让「校验通过」与「实际写入」错开。同理 `PathGuard.canonicalizeCommand` 一次解析根与目标。当前往返：`read_file` 2 次、`apply_patch` 6 次。
 
 8b. **`apply_patch` 的备份写在工作区 `.sshfox/backups`，不是 `/tmp`。** `/tmp` 在多用户服务器上共享，默认 umask 下备份对其他用户可读，固定名字还可能被抢先创建成符号链接。目录用 `mkdir -m 700`，里面放一个内容为 `*` 的 `.gitignore` 让它对 git 隐身，并滚动保留最近 50 份。`.sshfox` 也在 `grepExcludeDirectories` 里，否则 `search_files` 会命中备份里的旧副本。
+   - `PatchTool.backupScript` **先拒绝符号链接**（`.sshfox`、`backups`、`.gitignore` 任一是链接就不做）。仓库里提交一个 `.sshfox/backups -> ~`，滚动清理就会在家目录里删文件。
+   - 备份没真正落盘（哨兵不是 `backupOK`）就**放弃修改**，不能再回「备份:xxx」骗人。
+   - `cp -p` 之后必须 `touch`：`-p` 带过来源文件的旧 mtime，新备份会在 `ls -t` 里排到最旧、被当场清理。
+
+8d. **写入类工具不许碰 `.git/` 与 `.sshfox/`**（`PathGuard.writeProtectedDirectories`，`apply_patch` 走 `resolveCanonical(forWriting: true)`，`create_file` 总是带写保护，文件名也不能是 `.git`）。这是代码执行问题而非隐私问题：`.git/config` 里的 `core.fsmonitor`、`.git/hooks/*` 会让此后**自动放行**的 `git_status` / `git_diff` 执行任意命令。读取不受限。
+
+8e. **写入类工具的审批卡片必须展示将写入的内容**（`ApprovalRequest.detail`，由 `AgentRuntime.approvalDetail` 生成：`apply_patch` 逐处 `-`/`+`，`create_file` 正文，超长部分明确标注省略）。审批是唯一安全边界，只给路径等于盲批。
+
+8f. **`run_command` 的命令放在子 shell `( )` 里**（`CitadelSSHService.wrap`），不能用 `{ }`。命令里的 `exit` 会退掉整个 shell，退出标记打不出来，Citadel 抛 `CommandFailed`，输出整段丢失。与 8c 是同一个坑，shell 测试第 1 组守着。
 
 8c. **后台 Job 在 `~/.sshfox/jobs`，不是 `/tmp`；命令必须包在子 shell 里。** Job 的全部意义是"活得比这次连接久"，放 `/tmp` 与之相抵：重启清空、tmp 清理器几天扫掉日志、多用户机器上构建输出对别人可读。
 

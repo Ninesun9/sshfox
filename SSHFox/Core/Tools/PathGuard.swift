@@ -6,6 +6,7 @@ enum PathGuardError: LocalizedError {
     case cannotResolve(String)
     case notAFilePath(String)
     case invalidWorkspaceRoot(String)
+    case writeProtected(String)
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +21,10 @@ enum PathGuardError: LocalizedError {
         case .invalidWorkspaceRoot(let root):
             return "工作区根目录「\(root)」不可用于文件工具。"
                 + "请在「工作区」里重新选择一个具体的项目目录(不能选整个根目录 /)。"
+        case .writeProtected(let path):
+            return "写入类工具不允许修改 .git 或 .sshfox 下的内容:\(path)。"
+                + "改动 git 配置或钩子可以让之后的 git 命令执行任意代码;"
+                + "确有需要请用 run_command(需要用户批准)。"
         }
     }
 }
@@ -48,6 +53,24 @@ struct PathGuard {
     static let grepExcludeGlobs: [String] = [
         ".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*",
     ]
+
+    /// 写入类工具(`apply_patch` / `create_file`)不允许触碰的目录。
+    ///
+    /// 这不是隐私问题,是**代码执行**问题:`.git/config` 里加一行 `core.fsmonitor = <命令>`,
+    /// 或者往 `.git/hooks/` 放一个脚本,之后自动放行的 `git_status` / `git_diff`
+    /// 每次都会执行它——一次看起来无害的「修改 .git/config(1 处变更)」审批,
+    /// 换来的是此后不经审批的任意命令。根目录下新建一个名为 `.git` 的**文件**
+    /// (`gitdir: /别处`)同样能把 git 指向一份恶意配置。
+    /// `.sshfox` 是本 App 的备份目录,模型没有理由改它。
+    static let writeProtectedDirectories: Set<String> = [".git", ".sshfox"]
+
+    /// `path` 相对于 `root` 的部分是否落进写保护目录(含它们本身)。
+    /// 只看相对部分:工作区根本身的路径里有什么不归这里管。
+    static func isWriteProtected(_ path: String, root: String) -> Bool {
+        let base = root.hasSuffix("/") ? String(root.dropLast()) : root
+        let relative = path == base ? "" : (path.hasPrefix(base + "/") ? String(path.dropFirst(base.count + 1)) : path)
+        return relative.split(separator: "/").contains { writeProtectedDirectories.contains(String($0)) }
+    }
 
     /// 路径(任意形式)是否命中敏感文件/目录规则。
     /// 供 `read_file` 边界与 `search_files` 结果二次过滤共用,避免 grep 扫到 .env 内容。
@@ -165,9 +188,16 @@ struct PathGuard {
     ///
     /// 词法检查只能阻止 `..`，无法阻止工作区内指向外部的符号链接。
     /// 文件工具、cwd 与 git 路径必须使用此入口。
-    func resolveCanonical(_ rawPath: String?, ssh: SSHService) async throws -> String {
+    /// `forWriting` 为真时(`apply_patch`)额外拒绝 `.git` / `.sshfox` 内的路径,
+    /// 词法与 canonical 两层都查:符号链接可以把一个普通名字指进 `.git`。
+    func resolveCanonical(
+        _ rawPath: String?, ssh: SSHService, forWriting: Bool = false
+    ) async throws -> String {
         let lexical = try resolve(rawPath)
         let lexicalRoot = try resolve(nil)
+        if forWriting, Self.isWriteProtected(lexical, root: lexicalRoot) {
+            throw PathGuardError.writeProtected(lexical)
+        }
         guard !lexicalRoot.isEmpty else {
             // workspaceRoot == "/" 时去掉尾斜杠会得到空串,realpath '' 必然失败。
             // 与其让每个文件工具报「路径不存在」,不如在这里说清楚原因。
@@ -209,6 +239,9 @@ struct PathGuard {
         if Self.isSensitivePath(canonicalTarget) {
             throw PathGuardError.sensitiveFile(canonicalTarget)
         }
+        if forWriting, Self.isWriteProtected(canonicalTarget, root: canonicalRoot) {
+            throw PathGuardError.writeProtected(canonicalTarget)
+        }
         return canonicalTarget
     }
 
@@ -218,11 +251,17 @@ struct PathGuard {
     /// 再把文件名拼回去。父目录必须已经存在——这是刻意的:
     /// 让边界校验只依赖「一个确实存在、能被 realpath 证实的目录」,
     /// 而不是去推断一串还不存在的路径段。需要建目录时由用户批准 `mkdir -p`。
+    ///
+    /// 它只服务于写入(`create_file`),所以总是带写保护:父目录走 `forWriting`,
+    /// 文件名本身也不能是 `.git`(根目录下的 `.git` 文件能把 git 指向别处的配置)。
     func resolveCanonicalForNewFile(_ rawPath: String?, ssh: SSHService) async throws -> String {
         let lexical = try resolve(rawPath)
         let lexicalRoot = try resolve(nil)
         guard lexical != lexicalRoot else {
             throw PathGuardError.notAFilePath(lexical)
+        }
+        if Self.isWriteProtected(lexical, root: lexicalRoot) {
+            throw PathGuardError.writeProtected(lexical)
         }
 
         let parent = (lexical as NSString).deletingLastPathComponent
@@ -232,10 +271,13 @@ struct PathGuard {
         }
 
         // 父目录走完整的 canonical 校验(含符号链接与敏感目录)。
-        let canonicalParent = try await resolveCanonical(parent, ssh: ssh)
+        let canonicalParent = try await resolveCanonical(parent, ssh: ssh, forWriting: true)
         let target = canonicalParent.hasSuffix("/")
             ? canonicalParent + filename
             : canonicalParent + "/" + filename
+        if Self.writeProtectedDirectories.contains(filename) {
+            throw PathGuardError.writeProtected(target)
+        }
 
         if Self.isSensitivePath(target) {
             throw PathGuardError.sensitiveFile(target)

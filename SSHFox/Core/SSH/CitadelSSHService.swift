@@ -362,6 +362,7 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
             case .commandExited(let code):
                 // 命令确实跑了,只是以非零码退出(典型原因:生成的命令有 shell 语法错误,
                 // 远端 shell 在 printf 出退出标记之前就死了,所以拿不到输出)。
+                // 命令里的 `exit` 已由 `wrap` 的子 shell 兜住,不会再走到这里。
                 // 如实把退出码交给模型,让它自己判断下一步,不要伪装成连接问题。
                 return CommandResult(
                     output: "命令未正常结束(退出码 \(code)),没有取到输出。"
@@ -465,14 +466,20 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     /// - `sleep 1 &`:`& ;` 语法错误
     /// - `echo hi;`:`; ;` 语法错误
     ///
-    /// cwd 用 `cd X && { … }` 包住整条命令,而不是只接在第一条前面:
+    /// cwd 用 `cd X && ( … )` 包住整条命令,而不是只接在第一条前面:
     /// 原来的 `cd X && cmd1; cmd2` 在 cd 失败时,cmd2 会在家目录里照跑。
+    ///
+    /// ⚠️ 命令必须放进子 shell `( )`,不能用花括号 `{ }`。花括号在当前 shell 里执行,
+    /// 命令里的 `exit`(`make || exit 1`、脚本式的 `exit 0`)会把整个 shell 退掉,
+    /// 退出标记打不出来;Citadel 随即按非零退出码抛 `CommandFailed`,
+    /// **已经产生的输出整段丢失**,模型只拿到一句「没有取到输出」。
+    /// 与 `JobTools` 的 `( )` 是同一个坑(硬约束 8c)。shell 测试第 1 组守着这一条。
     static func wrap(command: String, cwd: String?, marker: String) -> String {
         let body: String
         if let cwd, !cwd.isEmpty {
-            body = "{ cd \(shellQuoted(cwd)) && {\n\(command)\n}; }"
+            body = "{ cd \(shellQuoted(cwd)) && (\n\(command)\n); }"
         } else {
-            body = "{\n\(command)\n}"
+            body = "(\n\(command)\n)"
         }
         return "\(body) 2>&1; printf '\n\(marker)%d__' \"$?\""
     }

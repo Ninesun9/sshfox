@@ -12,9 +12,9 @@ mkdir -p "$ROOT/ws"
 # 1. 退出码标记包装(CitadelSSHService.wrap 的形态:命令前后是换行,cwd 包住整条命令)
 wrap() { # command [cwd]
   if [ -n "$2" ]; then
-    printf '{ cd %s && {\n%s\n}; } 2>&1; printf '"'"'\\n__SSHFOX_EXIT:%%d__'"'"' "$?"' "'$2'" "$1"
+    printf '{ cd %s && (\n%s\n); } 2>&1; printf '"'"'\\n__SSHFOX_EXIT:%%d__'"'"' "$?"' "'$2'" "$1"
   else
-    printf '{\n%s\n} 2>&1; printf '"'"'\\n__SSHFOX_EXIT:%%d__'"'"' "$?"' "$1"
+    printf '(\n%s\n) 2>&1; printf '"'"'\\n__SSHFOX_EXIT:%%d__'"'"' "$?"' "$1"
   fi
 }
 out=$(sh -c "$(wrap 'pwd' "$ROOT/ws")")
@@ -38,6 +38,20 @@ for c in 'ls / # list' 'sleep 0 &' 'echo hi;'; do
     *) check "exit-marker survives [$c]" ok "BAD: $out" ;;
   esac
 done
+
+# 命令里的 exit 不能把整个 shell 退掉:输出和退出码都必须拿得到(子 shell 包裹)
+for c in 'echo BEFORE_EXIT; exit 3' 'echo BEFORE_EXIT; false || exit 3'; do
+  out=$(sh -c "$(wrap "$c" "$ROOT/ws")" 2>&1)
+  case "$out" in
+    *BEFORE_EXIT*"__SSHFOX_EXIT:3__") check "exit inside command keeps output [$c]" ok ok ;;
+    *) check "exit inside command keeps output [$c]" ok "BAD: $out" ;;
+  esac
+done
+out=$(sh -c "$(wrap 'echo NO_CWD; exit 4')" 2>&1)
+case "$out" in
+  *NO_CWD*"__SSHFOX_EXIT:4__") check "exit inside command keeps output (no cwd)" ok ok ;;
+  *) check "exit inside command keeps output (no cwd)" ok "BAD: $out" ;;
+esac
 
 # cd 失败时后面的命令一条都不能跑(原来的 `cd X && a; b` 会在家目录里跑 b)
 out=$(sh -c "$(wrap 'echo SHOULD_NOT_RUN_A; echo SHOULD_NOT_RUN_B' "$ROOT/missing")" 2>&1)
@@ -263,19 +277,53 @@ rm -f '$b64file' '$binfile' 2>/dev/null
 probe_out=$(sh -c "if [ ! -d '$ROOT/ws' ]; then echo NO_PARENT; elif [ -e '$lnk' ] || [ -L '$lnk' ]; then echo EXISTS; else echo FREE; fi")
 check "create_file probe treats dangling symlink as existing" "EXISTS" "$probe_out"
 
-# 12. PatchTool 备份目录:700 权限、自忽略 .gitignore、滚动清理
+# 12. PatchTool.backupScript:拒绝符号链接、700 权限、自忽略 .gitignore、滚动清理
+backup_script() { # ws src dst keep
+  _d="$1/.sshfox/backups"
+  cat <<EOS
+if [ -L '$1/.sshfox' ] || [ -L '$_d' ] || [ -L '$_d/.gitignore' ]; then
+  echo '__SSHFOX_BACKUP_SYMLINK__'
+elif mkdir -p -m 700 '$_d' && { [ -f '$_d/.gitignore' ] || printf '*\n' > '$_d/.gitignore'; } && cp -p '$2' '$3' && touch '$3'; then
+  echo '__SSHFOX_BACKUP_OK__'
+  (cd '$_d' && ls -1t 2>/dev/null | grep -v '^\.gitignore\$' | tail -n +$(($4 + 1)) | while IFS= read -r f; do rm -f -- "\$f"; done) 2>/dev/null
+else
+  echo '__SSHFOX_BACKUP_FAILED__'
+fi
+EOS
+}
 bdir="$ROOT/ws/.sshfox/backups"
 src="$ROOT/ws/read.txt"
-sh -c "mkdir -p -m 700 '$bdir' && { [ -f '$bdir/.gitignore' ] || printf '*\n' > '$bdir/.gitignore'; } && cp -p '$src' '$bdir/1-aaa-read.txt'"
+out=$(sh -c "$(backup_script "$ROOT/ws" "$src" "$bdir/1-aaa-read.txt" 3)")
+check "backup reports OK" "__SSHFOX_BACKUP_OK__" "$out"
 perm=$(ls -ld "$bdir" | cut -c1-10)
 check "backup dir is 700" "drwx------" "$perm"
 check "backup dir self-ignores" "*" "$(cat "$bdir/.gitignore")"
-# 造 5 个备份,只保留最近 3 份(生产是 50,这里缩小验证逻辑)
+check "backup content copied" "$(cat "$src")" "$(cat "$bdir/1-aaa-read.txt")"
+# 造若干备份,只保留最近 3 份(生产是 50,这里缩小验证逻辑)
 i=1; while [ $i -le 5 ]; do printf 'x' > "$bdir/bak$i"; sleep 0.05; i=$((i+1)); done
-sh -c "(cd '$bdir' && ls -1t 2>/dev/null | grep -v '^\.gitignore\$' | tail -n +4 | while IFS= read -r f; do rm -f -- \"\$f\"; done) 2>/dev/null; true"
+sleep 0.05
+sh -c "$(backup_script "$ROOT/ws" "$src" "$bdir/2-bbb-read.txt" 3)" >/dev/null
 kept=$(ls -1 "$bdir" | grep -v '^\.gitignore$' | wc -l | tr -d ' ')
 check "backup rotation keeps newest N" 3 "$kept"
+check "backup rotation keeps the new backup" 1 "$([ -f "$bdir/2-bbb-read.txt" ] && echo 1 || echo 0)"
 check "backup rotation spares .gitignore" 1 "$([ -f "$bdir/.gitignore" ] && echo 1 || echo 0)"
+# 源文件不存在:必须报失败,不能谎称有备份
+out=$(sh -c "$(backup_script "$ROOT/ws" "$ROOT/ws/no-such-file" "$bdir/3-ccc" 3)" 2>/dev/null)
+check "backup reports failure when cp fails" "__SSHFOX_BACKUP_FAILED__" "$out"
+# 攻击:仓库里提交 .sshfox/backups -> 工作区外的目录。不能往里写,更不能在里面跑清理
+victim="$ROOT/victim"; mkdir -p "$victim" "$ROOT/ws2/.sshfox"
+i=1; while [ $i -le 6 ]; do printf 'precious' > "$victim/file$i"; i=$((i+1)); done
+ln -s "$victim" "$ROOT/ws2/.sshfox/backups"
+cp "$src" "$ROOT/ws2/read.txt"
+out=$(sh -c "$(backup_script "$ROOT/ws2" "$ROOT/ws2/read.txt" "$ROOT/ws2/.sshfox/backups/1-x-read.txt" 3)")
+check "backup refuses symlinked backups dir" "__SSHFOX_BACKUP_SYMLINK__" "$out"
+check "symlinked backups dir: victim files untouched" 6 "$(ls -1 "$victim" | wc -l | tr -d ' ')"
+check "symlinked backups dir: no .gitignore planted" 0 "$([ -e "$victim/.gitignore" ] && echo 1 || echo 0)"
+# .sshfox 本身是链接同样拒绝
+mkdir -p "$ROOT/ws3"; ln -s "$victim" "$ROOT/ws3/.sshfox"; cp "$src" "$ROOT/ws3/read.txt"
+out=$(sh -c "$(backup_script "$ROOT/ws3" "$ROOT/ws3/read.txt" "$ROOT/ws3/.sshfox/backups/1-x" 3)")
+check "backup refuses symlinked .sshfox" "__SSHFOX_BACKUP_SYMLINK__" "$out"
+check "symlinked .sshfox: victim untouched" 0 "$([ -e "$victim/backups" ] && echo 1 || echo 0)"
 
 # 13. RemoteTaskStore:同步目录与列表(用隔离的 HOME,不碰真实家目录)
 FAKEHOME="$ROOT/home"; mkdir -p "$FAKEHOME"
