@@ -92,7 +92,7 @@ private struct HostPickList: View {
             }
         }
         .navigationTitle("新任务")
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") { dismiss() }
@@ -156,7 +156,7 @@ private struct WorkspacePickList: View {
             }
         }
         .navigationTitle(host.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineNavigationTitle()
         .sheet(item: $paywall) { PaywallView(trigger: $0) }
     }
 }

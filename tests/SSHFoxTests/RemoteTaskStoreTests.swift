@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// 跨设备同步一旦出错就是**丢对话**,而且用户往往过很久才发现。值得穷举。
 final class RemoteTaskStoreTests: XCTestCase {

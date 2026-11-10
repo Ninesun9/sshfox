@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// 写入类工具的三道防线:写保护目录、审批卡片的内容展示、备份脚本拒绝符号链接。
 /// 以及 run_command 包装对 `exit` 的兜底。

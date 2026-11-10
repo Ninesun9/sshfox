@@ -88,6 +88,14 @@ struct SplitTreeView: View {
                     showsFocusRing: tab.layout.leaves.count > 1,
                     onClose: { workspace.closePane(paneID) }
                 )
+            } else if let taskID = workspace.taskID(ofPane: paneID) {
+                TaskPaneView(
+                    workspace: workspace,
+                    paneID: paneID,
+                    taskID: taskID,
+                    isFocused: tab.focusedPaneID == paneID,
+                    showsFocusRing: tab.layout.leaves.count > 1
+                )
             } else {
                 Color(nsColor: TerminalTheme.background)
             }

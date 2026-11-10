@@ -157,3 +157,52 @@ final class KeychainOnMacTests: XCTestCase {
         XCTAssertNil(store.read(key: key))
     }
 }
+
+@MainActor
+final class ClipboardHistoryTests: XCTestCase {
+    func testDeduplicatesAndKeepsNewestFirst() {
+        let history = ClipboardHistory()
+        history.clearUnpinned()
+        history.record("a")
+        history.record("b")
+        history.record("a")
+        XCTAssertEqual(history.entries.filter { !$0.pinned }.map(\.text), ["a", "b"])
+    }
+
+    func testIgnoresBlankText() {
+        let history = ClipboardHistory()
+        history.clearUnpinned()
+        let before = history.entries.count
+        history.record("   \n")
+        XCTAssertEqual(history.entries.count, before)
+    }
+
+    func testTrimKeepsPinnedEntries() {
+        let history = ClipboardHistory()
+        history.clearUnpinned()
+        history.record("keep-me")
+        let keep = history.entries.first { $0.text == "keep-me" }!
+        history.togglePin(keep.id)
+        for i in 0..<(ClipboardHistory.maxEntries + 20) { history.record("item \(i)") }
+        XCTAssertLessThanOrEqual(history.entries.count, ClipboardHistory.maxEntries)
+        XCTAssertTrue(history.entries.contains { $0.text == "keep-me" && $0.pinned })
+        // 测试不该在本机留下置顶数据。
+        history.delete(keep.id)
+    }
+}
+
+final class MemoOrderTests: XCTestCase {
+    func testPinnedFirstThenRecent() {
+        let old = Memo(title: "old", updatedAt: Date(timeIntervalSince1970: 1))
+        let new = Memo(title: "new", updatedAt: Date(timeIntervalSince1970: 2))
+        var pinned = Memo(title: "pinned", updatedAt: Date(timeIntervalSince1970: 0))
+        pinned.pinned = true
+        let sorted = [old, new, pinned].sorted(by: MemoStore.order)
+        XCTAssertEqual(sorted.map(\.title), ["pinned", "new", "old"])
+    }
+
+    func testDisplayTitleFallsBackToFirstLine() {
+        XCTAssertEqual(Memo(title: " ", body: "\nfirst\nsecond").displayTitle, "first")
+        XCTAssertEqual(Memo(title: "").displayTitle, "无标题")
+    }
+}

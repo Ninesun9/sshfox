@@ -10,12 +10,16 @@ struct TerminalTab: Identifiable, Equatable {
 
 /// 一个窗口里的全部标签页与窗格。每个窗口各有一个(`@StateObject`)。
 ///
-/// 窗格对象(含终端视图与进程)只在这里按 id 持有;标签页和分屏树里存的都是 id。
+/// 窗格有两种:终端(`TerminalPane`,持有终端视图与进程/连接)和 AI 任务对话(只记 taskID,
+/// 对话页本身是与 iPhone 共享的 `TaskChatView`)。标签页和分屏树里存的都只是窗格 id,
+/// 两种窗格可以在同一个标签页里左右分屏。
 @MainActor
 final class TerminalWorkspace: ObservableObject {
     @Published private(set) var tabs: [TerminalTab] = []
     @Published var selectedTabID: UUID?
     @Published private(set) var panes: [UUID: TerminalPane] = [:]
+    /// 任务窗格:窗格 id → 任务 id。
+    @Published private(set) var taskPanes: [UUID: UUID] = [:]
 
     let hosts: HostStore
     /// 字号对整个 App 生效,存 UserDefaults。
@@ -38,49 +42,81 @@ final class TerminalWorkspace: ObservableObject {
         tabs.first { $0.id == selectedTabID }
     }
 
+    /// 当前聚焦的**终端**窗格。聚焦的是任务窗格时为 nil。
     var focusedPane: TerminalPane? {
         selectedTab.flatMap { panes[$0.focusedPaneID] }
     }
 
-    func title(of tab: TerminalTab) -> String {
-        guard let pane = panes[tab.focusedPaneID] else { return "终端" }
-        let count = tab.layout.leaves.count
-        return count > 1 ? "\(pane.displayTitle) (\(count))" : pane.displayTitle
+    /// 最近一次获得焦点的终端窗格。剪贴板 / 片段「粘贴到终端」用它:
+    /// 用户点了右侧面板里的按钮,键盘焦点已经离开终端,但他想粘贴的显然还是刚才那个。
+    var pasteTarget: TerminalPane? {
+        if let focused = focusedPane, focused.status == .running { return focused }
+        guard let tab = selectedTab else { return nil }
+        return tab.layout.leaves.compactMap { panes[$0] }.first { $0.status == .running }
     }
 
-    // MARK: - 打开
+    // MARK: - 打开终端
 
     func openLocalTab() {
-        openTab(with: makePane(.local))
+        openTab(with: makePane(.local).id)
     }
 
     /// 在新标签页打开一台服务器。同一台主机已开着的窗格不受影响,新窗格接到下一个空闲的 tmux 会话。
     func openSSHTab(hostID: UUID) {
-        openTab(with: makePane(sshKind(for: hostID)))
+        openTab(with: makePane(sshKind(for: hostID)).id)
+    }
+
+    /// 打开某个工作区的终端(AI 任务页里的「打开终端」)。已经开着就直接切过去,
+    /// 不再开第二个——它们会接到同一个 tmux 会话,两个窗格显示同一屏只会让人困惑。
+    func openWorkspaceTerminal(hostID: UUID, workspaceID: UUID) {
+        let kind = TerminalPane.Kind.workspace(hostID: hostID, workspaceID: workspaceID)
+        if let existing = panes.values.first(where: { $0.kind == kind }) {
+            focus(paneID: existing.id)
+            return
+        }
+        openTab(with: makePane(kind).id)
     }
 
     /// 把当前窗格一分为二。`kind` 为 nil 时新窗格与当前窗格同类(同一台主机或本机)。
     func splitFocused(_ axis: SplitAxis, kind: TerminalPane.Kind? = nil) {
-        let index = selectedIndex
-        let current = index.flatMap { panes[tabs[$0].focusedPaneID] }
-        // 传进来的 SSH 槽位不作数,一律按当前占用情况重新分配。
-        let resolvedKind: TerminalPane.Kind
-        switch kind ?? current?.kind ?? .local {
-        case .local: resolvedKind = .local
-        case .ssh(let hostID, _): resolvedKind = sshKind(for: hostID)
+        // 传进来的 SSH 槽位不作数,一律按当前占用情况重新分配;
+        // 从工作区终端或任务窗格分屏,得到的是这台主机的普通 SSH 终端 / 本机终端。
+        let base = kind ?? focusedPane?.kind ?? .local
+        let resolved: TerminalPane.Kind
+        switch base {
+        case .local: resolved = .local
+        case .ssh(let hostID, _), .workspace(let hostID, _): resolved = sshKind(for: hostID)
         }
-        guard let index else {
-            // 还没有任何标签页时,「分屏」等同于新开一个。
-            openTab(with: makePane(resolvedKind))
+        insertSplit(paneID: makePane(resolved).id, axis: axis)
+    }
+
+    // MARK: - 打开任务
+
+    /// 打开一个 AI 任务。已经开着就切过去:同一个任务开两份对话页会各建一个 runtime,
+    /// 两边同时往同一份转录里写。
+    func openTask(_ taskID: UUID, splitting axis: SplitAxis? = nil) {
+        if let existing = taskPanes.first(where: { $0.value == taskID })?.key {
+            focus(paneID: existing)
             return
         }
-        let pane = makePane(resolvedKind)
-        tabs[index].layout = tabs[index].layout.splitting(
-            tabs[index].focusedPaneID, axis: axis, newPane: pane.id
-        )
-        tabs[index].focusedPaneID = pane.id
-        pane.start()
-        pane.requestFocus()
+        let paneID = UUID()
+        taskPanes[paneID] = taskID
+        if let axis {
+            insertSplit(paneID: paneID, axis: axis)
+        } else {
+            openTab(with: paneID)
+        }
+    }
+
+    /// 任务被删掉后,关掉显示它的窗格。
+    func closeTaskPanes(taskID: UUID) {
+        for (paneID, id) in taskPanes where id == taskID {
+            closePane(paneID)
+        }
+    }
+
+    func taskID(ofPane paneID: UUID) -> UUID? {
+        taskPanes[paneID]
     }
 
     // MARK: - 关闭
@@ -96,7 +132,7 @@ final class TerminalWorkspace: ObservableObject {
 
     func closePane(_ paneID: UUID) {
         guard let index = tabs.firstIndex(where: { $0.layout.contains(paneID) }) else { return }
-        panes.removeValue(forKey: paneID)?.close()
+        disposePane(paneID)
 
         if let remaining = tabs[index].layout.removing(paneID) {
             tabs[index].layout = remaining
@@ -112,7 +148,7 @@ final class TerminalWorkspace: ObservableObject {
     func closeTab(_ tabID: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         for paneID in tabs[index].layout.leaves {
-            panes.removeValue(forKey: paneID)?.close()
+            disposePane(paneID)
         }
         removeTab(at: index)
     }
@@ -121,6 +157,7 @@ final class TerminalWorkspace: ObservableObject {
     func closeAll() {
         for pane in panes.values { pane.close() }
         panes.removeAll()
+        taskPanes.removeAll()
         tabs.removeAll()
         selectedTabID = nil
     }
@@ -149,14 +186,28 @@ final class TerminalWorkspace: ObservableObject {
         tabs[index].layout = tabs[index].layout.settingRatio(ratio, forSplit: splitID)
     }
 
+    /// 窗格获得焦点(终端拿到键盘焦点,或点了任务窗格)。
+    func paneDidFocus(_ paneID: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.layout.contains(paneID) }),
+              tabs[index].focusedPaneID != paneID
+        else { return }
+        tabs[index].focusedPaneID = paneID
+    }
+
     // MARK: - 内部
 
     private var selectedIndex: Int? {
         tabs.firstIndex { $0.id == selectedTabID }
     }
 
-    private func openTab(with pane: TerminalPane) {
-        let tab = TerminalTab(id: UUID(), layout: .leaf(pane.id), focusedPaneID: pane.id)
+    private func focus(paneID: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.layout.contains(paneID) }) else { return }
+        tabs[index].focusedPaneID = paneID
+        select(tabID: tabs[index].id)
+    }
+
+    private func openTab(with paneID: UUID) {
+        let tab = TerminalTab(id: UUID(), layout: .leaf(paneID), focusedPaneID: paneID)
         // 新标签页插在当前标签页右边,和浏览器、Terminal.app 的习惯一致。
         if let index = selectedIndex {
             tabs.insert(tab, at: index + 1)
@@ -164,8 +215,32 @@ final class TerminalWorkspace: ObservableObject {
             tabs.append(tab)
         }
         selectedTabID = tab.id
+        startIfTerminal(paneID)
+    }
+
+    private func insertSplit(paneID: UUID, axis: SplitAxis) {
+        guard let index = selectedIndex else {
+            // 还没有任何标签页时,「分屏」等同于新开一个。
+            openTab(with: paneID)
+            return
+        }
+        tabs[index].layout = tabs[index].layout.splitting(
+            tabs[index].focusedPaneID, axis: axis, newPane: paneID
+        )
+        tabs[index].focusedPaneID = paneID
+        startIfTerminal(paneID)
+    }
+
+    private func startIfTerminal(_ paneID: UUID) {
+        guard let pane = panes[paneID] else { return }
         pane.start()
         pane.requestFocus()
+    }
+
+    private func disposePane(_ paneID: UUID) {
+        panes.removeValue(forKey: paneID)?.close()
+        // 任务窗格:视图离开层级时 `TaskChatView.onDisappear` 会 detach runtime,这里只删记录。
+        taskPanes.removeValue(forKey: paneID)
     }
 
     private func removeTab(at index: Int) {
@@ -202,16 +277,21 @@ final class TerminalWorkspace: ObservableObject {
                 fontSize: fontSize
             )
             pane = TerminalPane(kind: kind, baseTitle: slot > 1 ? "\(name) #\(slot)" : name, session: session)
+        case .workspace(let hostID, let workspaceID):
+            let hostName = hosts.host(id: hostID)?.name ?? "服务器"
+            let workspace = hosts.appState.database.workspace(id: workspaceID)
+            let session = SSHTerminalSession(
+                hostID: hostID,
+                tmuxSession: TerminalSession.name(workspaceID: workspaceID),
+                startDirectory: workspace?.remotePath,
+                hosts: hosts,
+                fontSize: fontSize
+            )
+            let title = workspace.map { "\(hostName) · \($0.name)" } ?? hostName
+            pane = TerminalPane(kind: kind, baseTitle: title, session: session)
         }
         pane.onFocused = { [weak self] id in self?.paneDidFocus(id) }
         panes[pane.id] = pane
         return pane
-    }
-
-    private func paneDidFocus(_ paneID: UUID) {
-        guard let index = tabs.firstIndex(where: { $0.layout.contains(paneID) }),
-              tabs[index].focusedPaneID != paneID
-        else { return }
-        tabs[index].focusedPaneID = paneID
     }
 }

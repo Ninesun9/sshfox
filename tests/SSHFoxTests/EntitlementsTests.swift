@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// 付费墙门槛:免费额度的边界、以及后台 Job 在工具层的开关。
 final class EntitlementsTests: XCTestCase {

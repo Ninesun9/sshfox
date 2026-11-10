@@ -8,20 +8,50 @@ import AppKit
 @main
 struct SSHFoxMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var hosts = HostStore()
+    /// 与 iPhone 共用的依赖容器:数据库、钥匙串、AI 用的 SSH exec 会话。
+    @StateObject private var appState: AppState
+    @StateObject private var hosts: HostStore
+    @StateObject private var memos = MemoStore()
+    @StateObject private var clipboard = ClipboardHistory()
+    @StateObject private var snippets = SnippetStore()
+
+    init() {
+        let appState = AppState()
+        _appState = StateObject(wrappedValue: appState)
+        _hosts = StateObject(wrappedValue: HostStore(appState: appState))
+    }
 
     var body: some Scene {
         WindowGroup {
             MainWindowView(hosts: hosts)
-                .environmentObject(hosts)
-                .frame(minWidth: 640, minHeight: 360)
+                .sharedEnvironment(self)
+                .frame(minWidth: 720, minHeight: 420)
+                .onAppear { clipboard.start() }
         }
-        .defaultSize(width: 1100, height: 700)
+        .defaultSize(width: 1200, height: 760)
         .commands { TerminalCommands() }
 
         Settings {
-            SettingsView()
+            MacSettingsView()
+                .sharedEnvironment(self)
         }
+    }
+
+    fileprivate func inject<V: View>(_ view: V) -> some View {
+        view
+            .environmentObject(appState)
+            .environmentObject(appState.database)
+            .environmentObject(appState.store)
+            .environmentObject(hosts)
+            .environmentObject(memos)
+            .environmentObject(clipboard)
+            .environmentObject(snippets)
+    }
+}
+
+private extension View {
+    func sharedEnvironment(_ app: SSHFoxMacApp) -> some View {
+        app.inject(self)
     }
 }
 
@@ -39,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct TerminalCommands: Commands {
     @FocusedObject private var workspace: TerminalWorkspace?
+    @FocusedValue(\.toolPanel) private var toolPanel
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
@@ -75,6 +106,15 @@ struct TerminalCommands: Commands {
                     .keyboardShortcut(KeyEquivalent(Character(String(number))))
             }
             Divider()
+            Button("显示 / 隐藏右侧面板") { toolPanel?.isShown.wrappedValue.toggle() }
+                .keyboardShortcut("0", modifiers: [.command, .option])
+            Button("备忘录") { toolPanel?.show(.memos) }
+                .keyboardShortcut("m", modifiers: [.command, .option])
+            Button("剪贴板历史") { toolPanel?.show(.clipboard) }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+            Button("常用片段") { toolPanel?.show(.snippets) }
+                .keyboardShortcut("s", modifiers: [.command, .option])
+            Divider()
             Button("放大字号") { workspace?.fontSize += 1 }
                 .keyboardShortcut("=")
             Button("缩小字号") { workspace?.fontSize -= 1 }
@@ -82,23 +122,5 @@ struct TerminalCommands: Commands {
             Button("默认字号") { workspace?.fontSize = TerminalTheme.defaultFontSize }
                 .keyboardShortcut("0")
         }
-    }
-}
-
-// MARK: - 设置
-
-private struct SettingsView: View {
-    @AppStorage(TerminalPreferences.allowRemoteClipboardKey) private var allowRemoteClipboard = false
-
-    var body: some View {
-        Form {
-            Toggle("允许服务器写入本机剪贴板(OSC 52)", isOn: $allowRemoteClipboard)
-            Text("开启后 tmux / vim 里的「复制到系统剪贴板」才能用。代价是信任连接的服务器:它可以在你不知情时替换剪贴板内容。本机终端不受此开关限制。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(20)
-        .frame(width: 460)
     }
 }

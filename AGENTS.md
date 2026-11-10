@@ -127,14 +127,18 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 16. **iPad 与 iPhone 共用同一套页面，只换外壳。** `RootTabView` 按 `horizontalSizeClass` 分叉：紧凑宽度（手机、iPad 的 Slide Over 与 1/3 分屏）走底部标签栏，常规宽度（iPad 全屏与 1/2 分屏）走 `NavigationSplitView` 侧边栏。分页、页内导航栈、`AppState.selectedTab` 这个跨页跳转出口都是共用的；标签标题与图标统一由 `MainTab` 提供，不要在两个外壳里各写一份。不要为 iPad 复制页面出来——那两份会立刻开始各自长歪。`TARGETED_DEVICE_FAMILY = "1,2"`，iPad 四个方向都要支持（否则系统拒绝 Split View）。对话流与输入栏用 `ChatMetrics.readableWidth` 居中限宽，付费墙与引导页同理：iPad 横屏铺满时一行排一百多个汉字，眼睛跟不上换行。
 
-17. **macOS 端(`SSHFoxMac` target)只共享平台无关的那一层,按文件列在 `project.yml` 里。** 共享的是 `Core/SSH/*`、`Core/Domain/Models.swift`、`JSONStore`、`KeychainStore`、`TerminalSession`、`TerminalTheme`;界面全部在 `SSHFoxMac/` 单独写,不要把 iOS 的 SwiftUI 页面拉进来。改这些共享文件时**两个 target 都要编译**(iOS 用 `-destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO` 就能编,不依赖模拟器)。配套约束:
-   - 最低 macOS 15:Citadel 的 `withPTY` 在 macOS 上标注为 15+。
-   - **不开 App Sandbox**,本地 shell 才是完整的 shell;代价是不能上 Mac App Store,分发走 Developer ID。
-   - SSH 窗格**每个窗格一个 `CitadelSSHService`**,不要改成按主机复用:service 内只有一条终端连接,一个窗格的 shell 结束会把同主机其它窗格一起断掉。
-   - tmux 会话名按「主机 + 槽位」取 `sshfox-mac-N`(`TmuxNaming`),新窗格取最小空闲编号,关掉重开能接回原会话。刻意不与 iPhone 的 `sshfox-main` 共用——多客户端 attach 时 tmux 会把窗口缩到最小那个。
-   - 终端视图归 `TerminalPane` 所有,`NSViewRepresentable` 只负责挂载,不能在 dismantle 里结束会话,否则切个标签页本地 shell 就被杀了。
-   - 本地 shell 关闭发 `SIGHUP`,不是 `LocalProcess.terminate()` 的 SIGTERM——交互式 shell 忽略 SIGTERM。
-   - SSH 窗格的 OSC 52 写剪贴板默认关(设置里开),本地窗格不拦。数据目录是 `Application Support/<bundle id>/sshfox-db`(`JSONStore` 里的 `#if os(macOS)` 分支,不去碰 `~/Documents`,那会触发系统授权弹窗)。
+17. **macOS 端(`SSHFoxMac` target)与 iPhone 共享整个 `Core`(除 `AppLock`)、`AppState`,以及任务对话 / Skills / Diff / 模型配置这几组 SwiftUI 页面,按路径列在 `project.yml` 里。** 终端、标签页、分屏、主机管理、备忘录、剪贴板是 Mac 专属,写在 `SSHFoxMac/`。改共享文件时**两个 target 都要编译**(iOS 用 `-destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO`,不依赖模拟器),`tests/SSHFoxTests` 也编进了 `SSHFoxMacTests`,在 Mac 上直接跑。配套约束:
+   - 共享页面里**不要散落 `#if os(...)`**。macOS 上被标为 unavailable 的修饰符走 `DesignSystem/Theme.swift` 里的 `inlineNavigationTitle()` / `.trailingBar`;Mac 上压根不存在的(`keyboardType`、`Color(.secondarySystemBackground)`、`PaywallView`、`ConsoleView`)由 `SSHFoxMac/Compat` 与 `SSHFoxMac/Views/TaskViews.swift` 给出同名实现。
+   - `PurchaseManager.isPro` 在 macOS 上恒为 true(Mac 版没有内购商品)。上架前要定 Mac 版怎么收费,改那一处。
+   - 钥匙串 service 在 macOS 上是 `dev.ninesun.SSHFoxMac`(`AppState.init`),沿用 Mac 第一版,别改,否则已存凭据读不回来。
+   - **任务标签页隐藏而不销毁**(`MainWindowView.tabArea` 用 ZStack 叠放全部标签页)。`TaskChatView` 离开层级会 `detach()` runtime,只渲染选中标签页的话切去终端看一眼任务就停了。隐藏标签页里的任务等批准时,标签上有橙点。
+   - 最低 macOS 15:Citadel 的 `withPTY` 在 macOS 上标注为 15+。**不开 App Sandbox**,本地 shell 才是完整的 shell;代价是不能上 Mac App Store。
+   - SSH 终端窗格**每个窗格一个 `CitadelSSHService`**,不要改成按主机复用:service 内只有一条终端连接,一个窗格的 shell 结束会把同主机其它窗格一起断掉。AI 任务仍走 `AppState.sshSessions` 的 exec 连接,与终端互不影响。
+   - tmux 会话名:普通 SSH 窗格按「主机 + 槽位」取 `sshfox-mac-N`(`TmuxNaming`,最小空闲编号,关掉重开接回原会话);任务页「打开终端」开的是工作区终端,用 `TerminalSession.name(workspaceID:)`,同一工作区只开一个窗格。
+   - 终端视图归 `TerminalPane` 所有,`NSViewRepresentable` 只负责挂载。本地 shell 关闭发 `SIGHUP`(交互式 shell 忽略 SIGTERM)。SSH 窗格的 OSC 52 默认关,本地窗格不拦。
+   - 往终端送文本统一走 `TerminalPane.paste`:括号粘贴模式下包 `ESC[200~…ESC[201~`,只有「片段 → 运行」才补回车。
+   - 剪贴板历史**只记文本**,跳过 `org.nspasteboard.ConcealedType` 等敏感标记;**未置顶的只在内存**,置顶的才写盘。不要改成默认落盘——终端里复制的常是 token 和连接串。删主机时它的备忘转为全局,不跟着删。
+   - 数据目录是 `Application Support/<bundle id>/sshfox-db`(`JSONStore` 的 `#if os(macOS)` 分支,不碰 `~/Documents`,否则会触发系统授权弹窗)。
 
 ---
 
@@ -160,8 +164,8 @@ SSHFox/
                   + TaskChatView + TaskChatViewModel + ChatComponents
     Terminal / DiffViewer / Skills / Settings / Onboarding
 tests/SSHFoxTests/  纯逻辑单元测试
-SSHFoxMac/          macOS 多终端管理器(标签页 + 分屏,本机 shell 与 SSH 混用)
-tests/SSHFoxMacTests/ macOS 端纯逻辑测试(分屏树、ssh_config 解析、tmux 槽位、钥匙串),本机直接跑
+SSHFoxMac/          macOS 多终端管理器(标签页 + 分屏,本机 shell / SSH / AI 任务混排;备忘录、剪贴板、片段面板)
+tests/SSHFoxMacTests/ macOS 端纯逻辑测试;SSHFoxTests 也一并编进来,本机直接跑
 ```
 
 工具集：`read_file` `list_directory` `search_files` `run_command` `apply_patch` `create_file` `git_status` `git_diff` `start_background_job` `read_job_log` `kill_job` `list_skills` `load_skill`。只读工具自动放行，写入与命令执行需用户批准。

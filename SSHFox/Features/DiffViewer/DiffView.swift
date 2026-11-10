@@ -70,7 +70,7 @@ struct DiffView: View {
             }
         }
         .navigationTitle("变更审查")
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("完成") { dismiss() }

@@ -16,10 +16,16 @@ final class TerminalPane: ObservableObject, Identifiable {
         case local
         /// `slot` 决定 tmux 会话名,见 `TmuxNaming`。
         case ssh(hostID: UUID, slot: Int)
+        /// 某个工作区(项目目录)的终端:从 AI 任务页「打开终端」进来。
+        /// tmux 会话名按工作区算(`TerminalSession.name(workspaceID:)`),首次创建时落在项目目录,
+        /// 与 iPhone 端同一套规则——同一个项目每次进来都接回同一个会话。
+        case workspace(hostID: UUID, workspaceID: UUID)
 
         var hostID: UUID? {
-            if case .ssh(let id, _) = self { return id }
-            return nil
+            switch self {
+            case .local: return nil
+            case .ssh(let id, _), .workspace(let id, _): return id
+            }
         }
     }
 
@@ -85,6 +91,22 @@ final class TerminalPane: ObservableObject, Identifiable {
         if session.terminalView.font.pointSize != target.pointSize {
             session.terminalView.font = target
         }
+    }
+
+    /// 把一段文本送进终端,等同于用户粘贴。
+    ///
+    /// 终端开了括号粘贴模式(zsh、bash 5、vim 都会开)时用 `ESC[200~ … ESC[201~` 包起来:
+    /// 这样多行内容不会被 shell 逐行当命令执行,用户还有机会看一眼再回车。
+    /// `run` 为真时在末尾补一个回车——只给「常用片段 → 运行」这种用户明确要执行的入口用。
+    func paste(_ text: String, run: Bool = false) {
+        guard status == .running else { return }
+        var payload = text
+        if session.terminalView.getTerminal().bracketedPasteMode {
+            payload = "\u{1b}[200~" + text + "\u{1b}[201~"
+        }
+        if run { payload += "\r" }
+        session.terminalView.send(data: Array(payload.utf8)[...])
+        requestFocus()
     }
 
     /// 下一次挂到窗口上时把键盘焦点给它(新开窗格、切换标签页后)。

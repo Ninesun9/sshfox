@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// SkillImporter 的纯逻辑部分:链接解析、路径转义、HTML 兜底。网络与 AI 不在单测范围。
 final class SkillImporterTests: XCTestCase {

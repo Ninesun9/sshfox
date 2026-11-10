@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// 退出码标记解析 + Host Key 解析 + 上下文裁剪,都是纯逻辑。
 final class CommandOutputTests: XCTestCase {
