@@ -163,3 +163,49 @@ enum SSHConfigParser {
         return path
     }
 }
+
+// MARK: - 读取 IdentityFile
+
+/// 读 `IdentityFile` 指向的私钥,失败时给出能让用户照着做的原因。
+///
+/// 导入时逐台调用;不在这里解析出密钥本体,只用 `OpenSSHKeyInspector` 认一下形态——
+/// 真正的解析在连接时做,和手动粘贴走同一条路。
+enum IdentityFileLoader {
+    enum Failure: Error, Equatable {
+        case missing(String)
+        case unreadable(String)
+        case invalid(String)
+
+        var reason: String {
+            switch self {
+            case .missing(let path): return "找不到 \(path)"
+            case .unreadable(let path): return "读不了 \(path)"
+            case .invalid(let message): return message
+            }
+        }
+    }
+
+    static func load(path: String) -> Result<String, Failure> {
+        guard FileManager.default.fileExists(atPath: path) else { return .failure(.missing(path)) }
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return .failure(.unreadable(path))
+        }
+        do {
+            _ = try OpenSSHKeyInspector.format(of: text)
+            return .success(text)
+        } catch let error as OpenSSHKeyInspector.InspectError {
+            switch error {
+            case .passphraseProtected:
+                return .failure(.invalid("私钥带 passphrase,暂不支持(可用 ssh-keygen -p 去掉)"))
+            case .looksLikePublicKey:
+                return .failure(.invalid("指向的是公钥"))
+            case .notAPrivateKey:
+                return .failure(.invalid("不是私钥文件"))
+            case .malformed(let detail):
+                return .failure(.invalid("私钥格式有问题:\(detail)"))
+            }
+        } catch {
+            return .failure(.invalid(error.localizedDescription))
+        }
+    }
+}

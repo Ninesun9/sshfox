@@ -129,6 +129,75 @@ final class SSHConfigParserTests: XCTestCase {
     }
 }
 
+@MainActor
+final class TabRenameTests: XCTestCase {
+    func testRenameTrimsAndBlankRestoresDefault() throws {
+        let workspace = TerminalWorkspace(hosts: HostStore(appState: AppState()))
+        workspace.openLocalTab()
+        workspace.openLocalTab()
+        let first = workspace.tabs[0].id, second = workspace.tabs[1].id
+        workspace.renamingTabID = first
+        workspace.renameTab(first, to: "  日志  ")
+        XCTAssertEqual(workspace.tabs[0].customTitle, "日志")
+        XCTAssertNil(workspace.tabs[1].customTitle, "改名只影响那一个标签页")
+        XCTAssertNil(workspace.renamingTabID)
+        workspace.renameTab(first, to: "   ")
+        XCTAssertNil(workspace.tabs[0].customTitle)
+        _ = second
+        workspace.closeAll()
+    }
+}
+
+final class IdentityFileLoaderTests: XCTestCase {
+    private var dir: URL!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("idload-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func keygen(_ name: String, passphrase: String = "") throws -> String {
+        let path = dir.appendingPathComponent(name).path
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+        process.arguments = ["-q", "-t", "ed25519", "-N", passphrase, "-f", path]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        return path
+    }
+
+    func testReadsUnencryptedKey() throws {
+        let path = try keygen("id_ok")
+        guard case .success(let text) = IdentityFileLoader.load(path: path) else {
+            return XCTFail("应当读取成功")
+        }
+        XCTAssertTrue(text.contains("PRIVATE KEY"))
+    }
+
+    func testMissingFile() {
+        let path = dir.appendingPathComponent("nope").path
+        XCTAssertEqual(IdentityFileLoader.load(path: path), .failure(.missing(path)))
+    }
+
+    func testPublicKeyIsRejected() throws {
+        let path = try keygen("id_pub") + ".pub"
+        XCTAssertEqual(IdentityFileLoader.load(path: path), .failure(.invalid("指向的是公钥")))
+    }
+
+    func testPassphraseKeyIsRejectedWithReason() throws {
+        let path = try keygen("id_enc", passphrase: "secret-pass")
+        guard case .failure(.invalid(let reason)) = IdentityFileLoader.load(path: path) else {
+            return XCTFail("带 passphrase 的私钥应当被拒绝")
+        }
+        XCTAssertTrue(reason.contains("passphrase"))
+    }
+}
+
 final class LocalShellTests: XCTestCase {
     func testExitStatusDescription() {
         XCTAssertEqual(LocalShellSession.describeExit(status: 0), "shell 已退出。")

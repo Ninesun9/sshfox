@@ -184,6 +184,7 @@ struct MainWindowView: View {
     /// 标题栏文字:随当前聚焦的窗格变化。
     private var windowTitle: (title: String, subtitle: String) {
         guard let tab = workspace.selectedTab else { return ("SSHFox", "") }
+        if let custom = tab.customTitle { return (custom, "") }
         if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
             guard let task = db.tasks.first(where: { $0.id == taskID }) else { return ("AI 任务", "") }
             let ws = db.workspace(id: task.workspaceID)
