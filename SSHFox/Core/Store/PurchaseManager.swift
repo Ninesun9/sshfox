@@ -42,10 +42,16 @@ final class PurchaseManager: ObservableObject {
 
     /// 门槛判断唯一应该读的入口。
     var isPro: Bool {
+#if os(macOS)
+        // Mac 版(SSHFoxMac)目前没有内购商品,也没有付费墙界面:先不设门槛。
+        // 上架前要决定 Mac 版怎么收费,届时改这一处即可(门槛判断都读 `isPro`)。
+        return true
+#else
 #if DEBUG
         if debugUnlocksPro { return true }
 #endif
         return storeIsPro
+#endif
     }
     /// 已拥有永久版。用来在付费墙上隐藏"再买一次"的选项,也让设置页显示对的文案。
     @Published private(set) var ownsLifetime = false

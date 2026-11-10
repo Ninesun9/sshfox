@@ -201,7 +201,7 @@ private struct TaskChatContentView: View {
                 .frame(maxWidth: ChatMetrics.readableWidth)
                 .frame(maxWidth: .infinity)
         }
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineNavigationTitle()
         .toolbar {
             // 标题做成菜单:对话里想确认工作区路径、或者临时开个终端看一眼,
             // 不用退回服务器详情页再点。终端走独立的 PTY 连接,
@@ -230,7 +230,7 @@ private struct TaskChatContentView: View {
                     .foregroundStyle(.primary)
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .trailingBar) {
                 HStack(spacing: 12) {
                     Button { showingSkills = true } label: {
                         Image(systemName: "books.vertical")

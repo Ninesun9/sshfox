@@ -87,10 +87,27 @@ targets:
     platform: macOS
     sources:
       - path: SSHFoxMac
-      - path: SSHFox/Core/SSH
-      - path: SSHFox/Core/Domain/Models.swift
-      - path: SSHFox/Core/Persistence/JSONStore.swift
-      - path: SSHFox/Core/Security/KeychainStore.swift
+      # 整个 Core 共享(SSH、Agent、工具、策略、模型供应商、Skills、数据库、内购门槛)。
+      # 唯一例外是 AppLock:Face ID 遮挡依赖 UIKit 的场景 API。
+      - path: SSHFox/Core
+        excludes:
+          - Security/AppLock.swift
+      - path: SSHFox/App/AppState.swift
+      - path: SSHFox/DesignSystem/Theme.swift
+      - path: SSHFox/Resources
+      - path: SSHFox/Assets.xcassets
+      # 任务对话、Skills、Diff、模型配置:这些 SwiftUI 页面本身平台无关,直接复用;
+      # 少数 iOS 专属修饰符由 SSHFoxMac/Compat 里的空实现兜住,不在共享文件里散落 #if。
+      - path: SSHFox/Features/Tasks/ChatComponents.swift
+      - path: SSHFox/Features/Tasks/ChatLayout.swift
+      - path: SSHFox/Features/Tasks/TaskChatView.swift
+      - path: SSHFox/Features/Tasks/TaskChatViewModel.swift
+      - path: SSHFox/Features/Tasks/TaskRowViews.swift
+      - path: SSHFox/Features/Tasks/NewTaskFlowView.swift
+      - path: SSHFox/Features/Skills
+      - path: SSHFox/Features/Settings/ModelConfigEditView.swift
+      - path: SSHFox/Features/DiffViewer/DiffView.swift
+      - path: SSHFox/Features/Workspaces/RemoteDirectoryPickerView.swift
       - path: SSHFox/Features/Terminal/TerminalSession.swift
       - path: SSHFox/Features/Terminal/TerminalTheme.swift
     dependencies:
@@ -114,13 +131,20 @@ targets:
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: YES
         COMBINE_HIDPI_IMAGES: YES
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
 
-  # macOS 端的纯逻辑测试:分屏树、ssh_config 解析、tmux 会话编号。直接在本机跑,不依赖模拟器。
+  # macOS 端的纯逻辑测试:分屏树、ssh_config 解析、tmux 会话编号、剪贴板/备忘,外加共享 Core 的全部单测。
+  # 直接在本机跑,不依赖模拟器。
   SSHFoxMacTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - path: tests/SSHFoxMacTests
+      # iPhone 端的纯逻辑测试(PathGuard、PolicyEngine、RemoteFile…)测的是共享的 Core,
+      # 在 macOS 上同样成立。模拟器不可用时这是验证 Core 改动最快的办法。
+      - path: tests/SSHFoxTests
+        excludes:
+          - AppLockTests.swift
     dependencies:
       - target: SSHFoxMac
     settings:

@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 final class ChatLayoutTests: XCTestCase {
     private func msg(_ role: String, _ minutesFromNow: Double = 0, day dayOffset: Int = 0) -> ProviderMessage {

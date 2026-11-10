@@ -1,104 +1,84 @@
 import Foundation
 import Combine
 
-/// macOS 端的主机列表与凭据。
+/// macOS 端主机管理的窄接口,背后是与 iPhone 端共用的 `AppDatabase` + `AppState`。
 ///
-/// 数据格式与 iOS 端一致(`[SSHHost]` 存 `hosts.json`,凭据进 Keychain,键名同 `SecretKey.host`),
-/// 但两端**不互通**:项目明确不做云同步,Mac 上的主机在 Mac 上单独维护。
-/// 格式保持一致是为了以后真要做「从 iPhone 导出 / 导入」时不用再转换一次。
+/// 第一版 Mac 端自己读写 `hosts.json`。接入 AI 任务之后,工作区、任务都挂在主机上,
+/// 主机就必须和它们在同一个数据库里(删主机要级联删工作区和任务)。文件名与格式一直和
+/// iOS 相同,所以老数据原样被 `AppDatabase` 读进来;钥匙串 service 也沿用 Mac 第一版的
+/// (见 `AppState.init`),已保存的凭据不会丢。
 ///
-/// 同 iOS 端的硬约束:解码失败绝不当成"没有数据",见 `JSONStore`。
+/// 保留这一层而不是让页面直接碰 `AppDatabase`:改密码 / 重置指纹之后必须让 AI 用的
+/// exec 会话失效(硬约束 4b),这件事收在这里,页面不用记得。
 @MainActor
 final class HostStore: ObservableObject {
-    @Published private(set) var hosts: [SSHHost] = []
-    /// 主机文件损坏被隔离时给用户看的提示。非 nil 时本次运行不会写回主机文件。
-    @Published private(set) var storageWarning: String?
+    let appState: AppState
+    private var cancellable: AnyCancellable?
 
-    private static let filename = "hosts.json"
-    private let keychain = KeychainStore(service: "dev.ninesun.SSHFoxMac")
-    /// 主机文件解码失败时置位:此时再保存会用空列表盖掉用户还没导出的原数据。
-    private var saveBlocked = false
-
-    init() {
-        switch JSONStore.loadResult([SSHHost].self, from: Self.filename) {
-        case .value(let list):
-            hosts = list
-        case .missing:
-            hosts = []
-        case .corrupted(let backup):
-            saveBlocked = true
-            storageWarning = "主机列表无法读取,原文件已备份到 "
-                + (backup?.path ?? "数据目录")
-                + "。本次运行中的修改不会被保存。"
+    init(appState: AppState) {
+        self.appState = appState
+        // 数据库变了,依赖主机列表的页面跟着刷新。
+        cancellable = appState.database.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
     }
 
-    func host(id: UUID) -> SSHHost? {
-        hosts.first { $0.id == id }
-    }
+    private var db: AppDatabase { appState.database }
 
-    // MARK: - 增删改
+    var hosts: [SSHHost] { db.hosts }
+    var storageWarning: String? { db.storageWarning }
+
+    func host(id: UUID) -> SSHHost? {
+        db.host(id: id)
+    }
 
     /// 新增或更新。`secret` 为 nil 表示不修改已存凭据(编辑时没动密码框)。
     @discardableResult
     func upsert(_ host: SSHHost, secret: String?) -> Bool {
-        if let index = hosts.firstIndex(where: { $0.id == host.id }) {
-            hosts[index] = host
-        } else {
-            hosts.append(host)
-        }
-        save()
-        guard let secret else { return true }
-        if secret.isEmpty {
-            keychain.delete(key: SecretKey.host(host.id))
+        db.upsertHost(host)
+        guard let secret else {
+            // 地址、端口、用户名可能变了:旧会话指向旧端点,丢掉。
+            appState.invalidateSSHSession(hostID: host.id)
             return true
         }
-        return keychain.save(key: SecretKey.host(host.id), value: secret)
+        if secret.isEmpty {
+            appState.deleteSecrets(for: host)
+            return true
+        }
+        return appState.setHostSecret(secret, for: host)
     }
 
+    /// 删除主机:连带删除它的工作区、任务与对话记录、钥匙串凭据。
     func delete(id: UUID) {
-        hosts.removeAll { $0.id == id }
-        keychain.delete(key: SecretKey.host(id))
-        save()
+        guard let host = db.host(id: id) else { return }
+        db.deleteHost(host)
+        appState.invalidateSSHSession(hostID: id)
     }
 
     func secret(for hostID: UUID) -> String? {
-        keychain.read(key: SecretKey.host(hostID))
+        appState.keychain.read(key: SecretKey.host(hostID))
+    }
+
+    /// 已有工作区与任务的数量,删除确认框要把后果说成具体数字(同 iOS 硬约束 4g)。
+    func dependents(of hostID: UUID) -> (workspaces: Int, tasks: Int) {
+        let workspaceIDs = Set(db.workspaces.filter { $0.hostID == hostID }.map(\.id))
+        let tasks = db.tasks.filter { workspaceIDs.contains($0.workspaceID) }.count
+        return (workspaceIDs.count, tasks)
     }
 
     // MARK: - Host Key(TOFU)
 
-    /// 首次连接采到的服务器公钥。已有记录时不覆盖——那是强校验的依据,
-    /// 只有用户显式「重置指纹」才能清掉。
     func recordHostKeys(hostID: UUID, keys: [HostKeyUtil.ParsedKey]) {
-        guard !keys.isEmpty,
-              let index = hosts.firstIndex(where: { $0.id == hostID }),
-              !hosts[index].hasTrustedHostKey
-        else { return }
-        hosts[index].hostPublicKeys = keys.map(\.normalizedLine)
-        hosts[index].hostKeyFingerprints = keys.map { "\($0.keyType) \($0.fingerprint)" }
-        save()
+        db.recordHostKeys(hostID: hostID, keys: keys)
     }
 
     func resetHostKey(hostID: UUID) {
-        guard let index = hosts.firstIndex(where: { $0.id == hostID }) else { return }
-        hosts[index].hostPublicKeys = nil
-        hosts[index].hostKeyFingerprints = nil
-        hosts[index].hostPublicKey = nil
-        hosts[index].hostKeyFingerprint = nil
-        save()
+        appState.resetHostKey(hostID: hostID)
     }
 
     func markConnected(hostID: UUID) {
-        guard let index = hosts.firstIndex(where: { $0.id == hostID }) else { return }
-        hosts[index].lastConnectedAt = Date()
-        save()
-    }
-
-    // MARK: -
-
-    private func save() {
-        guard !saveBlocked else { return }
-        JSONStore.save(hosts, to: Self.filename)
+        guard var host = db.host(id: hostID) else { return }
+        host.lastConnectedAt = Date()
+        db.upsertHost(host)
     }
 }

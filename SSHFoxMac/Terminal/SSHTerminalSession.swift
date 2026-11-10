@@ -18,6 +18,8 @@ final class SSHTerminalSession: NSObject, PaneSession {
 
     private let hostID: UUID
     private let tmuxSession: String
+    /// tmux 会话**首次创建**时的目录;会话已存在时 tmux 忽略它。
+    private let startDirectory: String?
     private let hosts: HostStore
     private var service: SSHService?
     private var inputs: AsyncStream<TerminalInput>.Continuation?
@@ -28,9 +30,10 @@ final class SSHTerminalSession: NSObject, PaneSession {
     /// SSH 连接是否允许通过 OSC 52 写本机剪贴板。默认关闭,理由见 iOS 端 `TerminalPreferences`。
     static let allowRemoteClipboardKey = TerminalPreferences.allowRemoteClipboardKey
 
-    init(hostID: UUID, tmuxSession: String, hosts: HostStore, fontSize: Double) {
+    init(hostID: UUID, tmuxSession: String, startDirectory: String? = nil, hosts: HostStore, fontSize: Double) {
         self.hostID = hostID
         self.tmuxSession = tmuxSession
+        self.startDirectory = startDirectory
         self.hosts = hosts
         terminalView = TerminalView(frame: .zero)
         super.init()
@@ -73,7 +76,7 @@ final class SSHTerminalSession: NSObject, PaneSession {
         if terminal.cols > 0, terminal.rows > 0 {
             continuation.yield(.resize(columns: terminal.cols, rows: terminal.rows))
         }
-        let bootstrap = TerminalSession.bootstrapCommand(sessionName: tmuxSession, startDirectory: nil)
+        let bootstrap = TerminalSession.bootstrapCommand(sessionName: tmuxSession, startDirectory: startDirectory)
         continuation.yield(.data(Data(bootstrap.utf8)))
 
         onStatus?(.starting)

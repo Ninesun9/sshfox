@@ -1,6 +1,11 @@
 import XCTest
 import SwiftUI
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// 应用锁的状态机测试。
 ///

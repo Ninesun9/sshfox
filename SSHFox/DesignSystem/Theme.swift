@@ -50,3 +50,32 @@ struct StatusBadge: View {
         }
     }
 }
+
+// MARK: - 跨平台导航修饰符
+
+// 任务、Diff 等页面与 macOS 端(SSHFoxMac)共享源文件。`navigationBarTitleDisplayMode` 与
+// `.topBarTrailing` 在 macOS 上被标为 unavailable,不能靠同名兜底函数绕过去,
+// 所以收拢成这两个入口:iOS 上行为与原来完全一致。
+
+extension View {
+    /// iOS:导航栏标题用 inline 样式。macOS:没有这个概念,原样返回。
+    @ViewBuilder
+    func inlineNavigationTitle() -> some View {
+        #if os(iOS)
+        navigationBarTitleDisplayMode(.inline)
+        #else
+        self
+        #endif
+    }
+}
+
+extension ToolbarItemPlacement {
+    /// iOS:导航栏右侧。macOS:窗口工具栏的主操作位。
+    static var trailingBar: ToolbarItemPlacement {
+        #if os(iOS)
+        .topBarTrailing
+        #else
+        .primaryAction
+        #endif
+    }
+}

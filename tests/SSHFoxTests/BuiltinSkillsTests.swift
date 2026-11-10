@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// 内置 skill 的资源如果打包漏了、frontmatter 写坏了,运行时是**静默不出现**
 /// (`load` 返回 nil),用户只会觉得"怎么没有这个技能"。所以必须在这里挡住。
@@ -9,7 +14,7 @@ final class BuiltinSkillsTests: XCTestCase {
     /// 测试 bundle 与 App bundle 是分开的,资源要从被测 target 的 bundle 里找。
     private func loadAllFromAppBundle() -> [LocalSkill] {
         // @testable import 下,主 App 的 bundle 可以通过其中任意一个类型定位。
-        let appBundle = Bundle(for: AppLock.self)
+        let appBundle = Bundle(for: AppDatabase.self)
         return BuiltinSkills.all.compactMap {
             BuiltinSkills.load($0, bundle: appBundle) ?? BuiltinSkills.load($0, bundle: bundle)
         }

@@ -1,5 +1,10 @@
 import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
 @testable import SSHFox
+#endif
 
 /// `RemoteFile` 是唯一会**覆写用户文件**的代码路径,值得穷举。
 final class RemoteFileTests: XCTestCase {

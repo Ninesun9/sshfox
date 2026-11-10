@@ -66,7 +66,12 @@ final class AppState: ObservableObject {
     @Published var selectedTab: MainTab = .servers
 
     init() {
+        #if os(macOS)
+        // Mac 端从第一版起就用这个 service 存主机凭据,沿用它,已保存的密码/私钥才读得回来。
+        let keychain = KeychainStore(service: "dev.ninesun.SSHFoxMac")
+        #else
         let keychain = KeychainStore(service: "dev.ninesun.sshfox")
+        #endif
         self.keychain = keychain
         // 数据库持有 Keychain,删除主机/模型配置时才能连带清掉凭据。
         let database = AppDatabase(keychain: keychain)
