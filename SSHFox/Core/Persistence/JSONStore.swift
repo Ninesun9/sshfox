@@ -43,6 +43,18 @@ enum JSONStore {
     /// 迁移失败则继续用老位置,宁可不搬也不能丢。
     static var baseDirectory: URL = {
         let fm = FileManager.default
+        #if os(macOS)
+        // macOS 端(SSHFoxMac)不在沙盒里:Documents 是用户真实的「文稿」目录,
+        // 去探测里面的老数据会触发系统的文件访问授权弹窗,而 macOS 端也根本没有老数据可搬。
+        // Application Support 在非沙盒下是所有 App 共用的,所以按 bundle id 再分一层。
+        let supportRoot = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return prepared(
+            supportRoot
+                .appendingPathComponent(Bundle.main.bundleIdentifier ?? "dev.ninesun.SSHFoxMac")
+                .appendingPathComponent("sshfox-db", isDirectory: true)
+        )
+        #else
         let legacy = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("sshfox-db", isDirectory: true)
 
@@ -56,6 +68,7 @@ enum JSONStore {
             return prepared(target)
         }
         return prepared(legacy)
+        #endif
     }()
 
     /// 确保目录存在并标记为不参与 iCloud / iTunes 备份。

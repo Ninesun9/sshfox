@@ -3,6 +3,7 @@ options:
   bundleIdPrefix: dev.ninesun
   deploymentTarget:
     iOS: "17.0"
+    macOS: "15.0"
   createIntermediateGroups: true
 
 packages:
@@ -73,6 +74,62 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: F77N68HPKY
 
+  # macOS 多终端管理器:一个窗口里多个标签页 + 分屏,本地 shell 与 SSH 服务器终端混用。
+  # 与 iOS 共享的只有平台无关的那一层(按文件列出,不整目录引入——Features 下的 SwiftUI 页面
+  # 大多是 UIKit 绑定的,也没有必要给 Mac 用)。Citadel 依然只在 Core/SSH 的两个文件里 import。
+  #
+  # 最低 macOS 15:Citadel 的 `withPTY` 与 `TTYOutput` 的 AsyncSequence 在 macOS 上标注为 15+。
+  #
+  # 不开 App Sandbox:沙盒里的本地 shell 看不到用户文件、跑不了常用命令,等于不能用。
+  # 代价是不能上 Mac App Store,分发走 Developer ID 公证。
+  SSHFoxMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: SSHFoxMac
+      - path: SSHFox/Core/SSH
+      - path: SSHFox/Core/Domain/Models.swift
+      - path: SSHFox/Core/Persistence/JSONStore.swift
+      - path: SSHFox/Core/Security/KeychainStore.swift
+      - path: SSHFox/Features/Terminal/TerminalSession.swift
+      - path: SSHFox/Features/Terminal/TerminalTheme.swift
+    dependencies:
+      - package: Citadel
+      - package: swift-crypto
+        product: _CryptoExtras
+      - package: SwiftTerm
+    info:
+      path: SSHFoxMac/Info.plist
+      properties:
+        CFBundleDisplayName: SSHFox 终端
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSHumanReadableCopyright: ""
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ninesun.SSHFoxMac
+        PRODUCT_NAME: SSHFoxMac
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: F77N68HPKY
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        COMBINE_HIDPI_IMAGES: YES
+
+  # macOS 端的纯逻辑测试:分屏树、ssh_config 解析、tmux 会话编号。直接在本机跑,不依赖模拟器。
+  SSHFoxMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: tests/SSHFoxMacTests
+    dependencies:
+      - target: SSHFoxMac
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: F77N68HPKY
+
 schemes:
   SSHFox:
     build:
@@ -88,3 +145,14 @@ schemes:
       config: Debug
       targets:
         - SSHFoxTests
+  SSHFoxMac:
+    build:
+      targets:
+        SSHFoxMac: all
+        SSHFoxMacTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SSHFoxMacTests
