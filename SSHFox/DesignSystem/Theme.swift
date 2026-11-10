@@ -58,6 +58,20 @@ struct StatusBadge: View {
 // 所以收拢成这两个入口:iOS 上行为与原来完全一致。
 
 extension View {
+    /// 列表里「整行可点」的按钮。iOS 的 List 本来就把按钮画成整行;macOS 会画成一个个
+    /// 宽窄不一的灰色按钮,这里改成铺满整行、无边框,点哪都算。
+    @ViewBuilder
+    func listRowButton() -> some View {
+        #if os(iOS)
+        self
+        #else
+        self
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        #endif
+    }
+
     /// iOS:导航栏标题用 inline 样式。macOS:没有这个概念,原样返回。
     @ViewBuilder
     func inlineNavigationTitle() -> some View {

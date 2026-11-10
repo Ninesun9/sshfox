@@ -84,10 +84,19 @@ struct TaskPaneView: View {
 /// 新建任务向导:与 iPhone 共用 `NewTaskFlowView`(选服务器 → 选/建工作区),
 /// 建好之后在当前窗口开一个任务标签页。
 struct NewTaskSheet: View {
+    @Binding var isPresented: Bool
     let onCreated: (UUID) -> Void
 
     var body: some View {
-        NewTaskFlowView(onCreated: onCreated)
-            .frame(width: 520, height: 560)
+        // 关闭由这里直接改 sheet 状态,不靠工具栏里的 `dismiss`(见 `NewTaskFlowView.onCancel`)。
+        NewTaskFlowView(
+            onCreated: { taskID in
+                isPresented = false
+                onCreated(taskID)
+            },
+            onCancel: { isPresented = false }
+        )
+        .frame(width: 520, height: 560)
+        .onExitCommand { isPresented = false }
     }
 }
