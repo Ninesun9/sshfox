@@ -1,44 +1,98 @@
 import SwiftUI
 
-/// 标签栏:Terminal.app / Safari 的样式——标签等宽铺满,选中的标签与内容区同色、其余略暗,
-/// 关闭按钮在标签左侧、悬停才出现(macOS 的惯例,和 iOS 的右上角 × 相反)。
+/// 顶栏:与红绿灯同一行,左边是标签,右边是新建 / 分屏 / 面板开关。
+///
+/// 标签是「胶囊」而不是 Safari 那种铺满等宽:选中的抬起一档(`Palette.raised`),其余平铺在外壳上;
+/// 关闭按钮在标签右侧、悬停才出现。顶栏的空白处可以拖动窗口(标题栏已隐藏)。
 struct TabBarView: View {
+    @EnvironmentObject private var hosts: HostStore
     @ObservedObject var workspace: TerminalWorkspace
+    let height: CGFloat
+    /// 侧边栏收起时,给左上角的红绿灯让出位置。
+    let leadingInset: CGFloat
+    let showsSidebar: Bool
+    let showsToolPanel: Bool
+    let onToggleSidebar: () -> Void
+    let onToggleToolPanel: () -> Void
+    let onNewTask: () -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(workspace.tabs.enumerated()), id: \.element.id) { index, tab in
-                let isSelected = tab.id == workspace.selectedTabID
-                let nextIsSelected = workspace.tabs.indices.contains(index + 1)
-                    && workspace.tabs[index + 1].id == workspace.selectedTabID
+        HStack(spacing: 6) {
+            if !showsSidebar {
+                Button(action: onToggleSidebar) { Image(systemName: "sidebar.left") }
+                    .buttonStyle(HoverIconButtonStyle(size: 26))
+                    .help("显示侧边栏 (⌃⌘S)")
+            }
 
-                TabItemView(
-                    workspace: workspace,
-                    tab: tab,
-                    number: index + 1,
-                    isSelected: isSelected
-                )
-
-                // 选中标签两侧不画分隔线,让它和内容区连成一片。
-                if index < workspace.tabs.count - 1 {
-                    Rectangle()
-                        .fill(Color.primary.opacity(isSelected || nextIsSelected ? 0 : 0.12))
-                        .frame(width: 1, height: 16)
+            HStack(spacing: 4) {
+                ForEach(Array(workspace.tabs.enumerated()), id: \.element.id) { index, tab in
+                    TabItemView(
+                        workspace: workspace,
+                        tab: tab,
+                        number: index + 1,
+                        isSelected: tab.id == workspace.selectedTabID,
+                        height: height - 10
+                    )
                 }
             }
 
-            Button {
-                workspace.openLocalTab()
-            } label: {
-                Image(systemName: "plus")
+            newMenu
+
+            // 空白处:拖动窗口、双击缩放。
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .windowDragArea()
+
+            HStack(spacing: 2) {
+                Button { workspace.splitFocused(.horizontal) } label: {
+                    Image(systemName: "rectangle.split.2x1")
+                }
+                .help("向右分屏 (⌘D)")
+                Button { workspace.splitFocused(.vertical) } label: {
+                    Image(systemName: "rectangle.split.1x2")
+                }
+                .help("向下分屏 (⇧⌘D)")
+                Hairline(axis: .vertical).frame(height: 14).padding(.horizontal, 4)
+                Button(action: onToggleToolPanel) {
+                    Image(systemName: "sidebar.right")
+                        .foregroundStyle(showsToolPanel ? Color.accentColor : Palette.textSecondary)
+                }
+                .help("备忘录 / 剪贴板 / 常用片段 (⌥⌘0)")
             }
-            .buttonStyle(HoverIconButtonStyle(size: 24))
-            .help("新建本机终端 (⌘T)")
-            .padding(.horizontal, 6)
+            .buttonStyle(HoverIconButtonStyle(size: 26))
+            .disabled(workspace.tabs.isEmpty)
         }
-        .frame(height: MacStyle.tabBarHeight)
-        .background(Color.primary.opacity(0.045))
-        .overlay(alignment: .bottom) { Divider() }
+        .padding(.leading, 8 + leadingInset)
+        .padding(.trailing, 8)
+        .frame(height: height)
+        .background(Palette.chrome)
+    }
+
+    /// 「＋」:单击开本机终端,长按 / 点箭头选服务器或 AI 任务。
+    private var newMenu: some View {
+        Menu {
+            Button("本机终端") { workspace.openLocalTab() }
+            if !hosts.hosts.isEmpty {
+                Section("服务器") {
+                    ForEach(hosts.hosts) { host in
+                        Button(host.name) { workspace.openSSHTab(hostID: host.id) }
+                    }
+                }
+            }
+            Divider()
+            Button("AI 任务…", action: onNewTask)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Palette.textSecondary)
+        } primaryAction: {
+            workspace.openLocalTab()
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26, height: 26)
+        .fixedSize()
+        .help("新建本机终端 (⌘T);长按选择服务器或 AI 任务")
     }
 }
 
@@ -47,40 +101,44 @@ private struct TabItemView: View {
     let tab: TerminalTab
     let number: Int
     let isSelected: Bool
+    let height: CGFloat
 
     @State private var hovering = false
 
     var body: some View {
-        ZStack {
-            // 标题居中,不随关闭按钮的出现而跳动。
+        HStack(spacing: 6) {
             label
-                .padding(.horizontal, 26)
-
-            HStack {
-                Button {
-                    workspace.closeTab(tab.id)
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(HoverIconButtonStyle(size: 16))
-                .opacity(hovering ? 1 : 0)
-                .help("关闭标签页")
-                Spacer()
-                if tab.layout.leaves.count > 1 {
-                    Text("\(tab.layout.leaves.count)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
-                        .help("这个标签页里有 \(tab.layout.leaves.count) 个分屏")
-                }
+            Spacer(minLength: 2)
+            if tab.layout.leaves.count > 1 {
+                Text("\(tab.layout.leaves.count)")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Palette.textSecondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .help("这个标签页里有 \(tab.layout.leaves.count) 个分屏")
             }
-            .padding(.horizontal, 6)
+            Button {
+                workspace.closeTab(tab.id)
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(HoverIconButtonStyle(size: 16))
+            .opacity(hovering || isSelected ? 1 : 0)
+            .help("关闭标签页")
         }
-        .frame(minWidth: 110, maxWidth: 260)
-        .frame(maxHeight: .infinity)
-        .background(background)
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .frame(minWidth: 96, idealWidth: 180, maxWidth: 200)
+        .frame(height: height)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isSelected ? Palette.raised : (hovering ? Palette.hover : .clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(isSelected ? Color.white.opacity(0.06) : .clear)
+        )
         .contentShape(Rectangle())
         .onTapGesture { workspace.select(tabID: tab.id) }
         .onHover { hovering = $0 }
@@ -109,18 +167,6 @@ private struct TabItemView: View {
             TaskTabLabel(taskID: taskID, isSelected: isSelected)
         }
     }
-
-    private var background: some View {
-        Group {
-            if isSelected {
-                Color(nsColor: .windowBackgroundColor)
-            } else if hovering {
-                Color.primary.opacity(0.04)
-            } else {
-                Color.clear
-            }
-        }
-    }
 }
 
 private struct TerminalTabLabel: View {
@@ -132,7 +178,7 @@ private struct TerminalTabLabel: View {
         HStack(spacing: 5) {
             Image(systemName: pane.symbolName)
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(pane.kind.hostID.map(Palette.hostColor) ?? Palette.textSecondary)
             Text(pane.displayTitle)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -143,7 +189,7 @@ private struct TerminalTabLabel: View {
             }
         }
         .font(.system(size: 12, weight: isSelected ? .medium : .regular))
-        .foregroundStyle(isSelected ? .primary : .secondary)
+        .foregroundStyle(isSelected ? Palette.textPrimary : Palette.textSecondary)
     }
 }
 
@@ -168,6 +214,6 @@ private struct TaskTabLabel: View {
             }
         }
         .font(.system(size: 12, weight: isSelected ? .medium : .regular))
-        .foregroundStyle(isSelected ? .primary : .secondary)
+        .foregroundStyle(isSelected ? Palette.textPrimary : Palette.textSecondary)
     }
 }

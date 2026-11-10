@@ -19,16 +19,21 @@ struct ToolPanelView: View {
     @Binding var tab: ToolPanelTab
     /// 从主机右键菜单「备忘录」进来时指定的主机;为 nil 时跟随当前聚焦的终端。
     @Binding var memoHostOverride: UUID?
+    /// 与顶栏同高,三栏的上沿对齐成一条线。
+    var headerHeight: CGFloat = MacStyle.minimumBarHeight
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $tab) {
-                ForEach(ToolPanelTab.allCases) { Text($0.title).tag($0) }
+            HStack(spacing: 2) {
+                ForEach(ToolPanelTab.allCases) { item in
+                    PanelTabButton(title: item.title, isSelected: tab == item) { tab = item }
+                }
+                Spacer()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 8)
+            .frame(height: headerHeight)
+            .background(Color.clear.windowDragArea())
+            Hairline()
 
             switch tab {
             case .memos:
@@ -40,7 +45,32 @@ struct ToolPanelView: View {
             }
         }
         .frame(minWidth: 260)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Palette.chrome)
+    }
+}
+
+/// 面板顶部的分页按钮:文字标签 + 选中抬起,与顶栏的标签同一种语言,不用系统分段控件。
+private struct PanelTabButton: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? Palette.textPrimary : Palette.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isSelected ? Palette.raised : (hovering ? Palette.hover : .clear))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -78,12 +108,12 @@ private struct PanelFooter<Content: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Divider()
+            Hairline()
             HStack(spacing: 8, content: content)
                 .padding(.horizontal, 10)
-                .frame(height: 32)
+                .frame(height: 34)
         }
-        .background(.bar)
+        .background(Palette.chrome)
     }
 }
 

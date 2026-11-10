@@ -17,8 +17,7 @@ extension View {
         return safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                        .foregroundStyle(Color.accentColor)
+                    IconTile(symbol: "sparkles", color: Palette.hostColors[2], size: 20)
                     title
                         .menuStyle(.borderlessButton)
                         .fixedSize()
@@ -27,11 +26,11 @@ extension View {
                         .buttonStyle(.borderless)
                         .labelStyle(.iconOnly)
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 36)
-                Divider()
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                Hairline()
             }
-            .background(.bar)
+            .background(Palette.chrome)
         }
     }
 }

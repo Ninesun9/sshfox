@@ -8,12 +8,15 @@ enum SidebarItem: Hashable {
     case task(UUID)
 }
 
-/// 原生 macOS 侧边栏:系统 sidebar 列表样式、分组标题右侧放「＋」,行内只放一个状态点。
+/// 侧边栏:实心深色底(不用系统半透明材质),顶部一行留给红绿灯,
+/// 主机用彩色图标块 + 名字 / 地址两行,和 Termius 一类工具的主机列表同一个读法。
 struct SidebarView: View {
     @EnvironmentObject private var hosts: HostStore
     @EnvironmentObject private var db: AppDatabase
     @ObservedObject var workspace: TerminalWorkspace
 
+    let barHeight: CGFloat
+    let onToggleSidebar: () -> Void
     let onAddHost: () -> Void
     let onEditHost: (SSHHost) -> Void
     let onDeleteHost: (SSHHost) -> Void
@@ -23,92 +26,115 @@ struct SidebarView: View {
     let onDeleteTask: (TaskRecord) -> Void
 
     var body: some View {
-        List(selection: selection) {
-            Section {
-                Label {
-                    Text("本机终端")
-                } icon: {
-                    Image(systemName: "macbook")
-                }
-                .badge(count(of: { $0.kind == .local }))
-                .tag(SidebarItem.local)
-                .contextMenu {
-                    Button("在新标签页打开") { workspace.openLocalTab() }
-                    Button("在右侧分屏打开") { workspace.splitFocused(.horizontal, kind: .local) }
-                }
+        VStack(spacing: 0) {
+            // 红绿灯那一行:空白处拖动窗口,右侧收起侧边栏。
+            HStack {
+                Color.clear.windowDragArea()
+                Button(action: onToggleSidebar) { Image(systemName: "sidebar.left") }
+                    .buttonStyle(HoverIconButtonStyle(size: 26))
+                    .help("隐藏侧边栏 (⌃⌘S)")
             }
+            .padding(.trailing, 8)
+            .frame(height: barHeight)
 
-            Section {
-                if hosts.hosts.isEmpty {
-                    emptyHint("添加一台服务器,或从 ~/.ssh/config 导入。")
-                }
-                ForEach(hosts.hosts) { host in
-                    HostRow(host: host, panes: panes(of: host.id))
-                        .tag(SidebarItem.host(host.id))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    SidebarRow(isSelected: currentItem == .local, action: { select(.local) }) {
+                        IconTile(symbol: "terminal", color: Color(white: 0.38))
+                        Text("本机终端")
+                            .font(.system(size: 13, weight: .medium))
+                        Spacer(minLength: 4)
+                        CountBadge(count: count(of: { $0.kind == .local }))
+                    }
+                    .contextMenu {
+                        Button("在新标签页打开") { workspace.openLocalTab() }
+                        Button("在右侧分屏打开") { workspace.splitFocused(.horizontal, kind: .local) }
+                    }
+
+                    SidebarSectionHeader(title: "服务器", count: hosts.hosts.count) {
+                        Menu {
+                            Button("添加服务器…", action: onAddHost)
+                            Button("从 ~/.ssh/config 导入…", action: onImport)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Palette.textSecondary)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .frame(width: 20, height: 20)
+                        .fixedSize()
+                        .help("添加服务器")
+                    }
+
+                    if hosts.hosts.isEmpty {
+                        EmptySectionCard(
+                            symbol: "server.rack",
+                            message: "还没有服务器",
+                            primary: ("添加服务器", onAddHost),
+                            secondary: ("从 ~/.ssh/config 导入", onImport)
+                        )
+                    }
+                    ForEach(hosts.hosts) { host in
+                        HostRow(
+                            host: host,
+                            panes: panes(of: host.id),
+                            isSelected: currentItem == .host(host.id),
+                            action: { select(.host(host.id)) }
+                        )
                         .contextMenu { hostMenu(host) }
-                }
-            } header: {
-                SectionHeader(title: "服务器") {
-                    Menu {
-                        Button("添加服务器…", action: onAddHost)
-                        Button("从 ~/.ssh/config 导入…", action: onImport)
-                    } label: {
-                        Image(systemName: "plus")
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("添加服务器")
-                }
-            }
 
-            Section {
-                if db.modelConfigs.isEmpty {
-                    SettingsLink {
-                        Label("先在设置里配置模型", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(Color.caution)
+                    SidebarSectionHeader(title: "AI 任务", count: db.tasks.count) {
+                        Button(action: onNewTask) { Image(systemName: "plus") }
+                            .buttonStyle(HoverIconButtonStyle(size: 20))
+                            .help("新建 AI 任务")
                     }
-                    .buttonStyle(.plain)
-                }
-                if db.tasks.isEmpty {
-                    emptyHint("让 AI 在服务器上读代码、改文件、跑命令。每一步写入都要你批准。")
-                }
-                ForEach(sortedTasks) { task in
-                    TaskRow(task: task)
-                        .tag(SidebarItem.task(task.id))
+
+                    if db.modelConfigs.isEmpty {
+                        ModelSetupCard()
+                    } else if db.tasks.isEmpty {
+                        EmptySectionCard(
+                            symbol: "sparkles",
+                            message: "让 AI 在服务器上读代码、改文件、跑命令,每一步写入都要你批准。",
+                            primary: ("新建任务", onNewTask),
+                            secondary: nil
+                        )
+                    }
+                    ForEach(sortedTasks) { task in
+                        TaskRow(
+                            task: task,
+                            isSelected: currentItem == .task(task.id),
+                            action: { select(.task(task.id)) }
+                        )
                         .contextMenu {
                             Button("打开") { workspace.openTask(task.id) }
                             Button("在右侧分屏打开") { workspace.openTask(task.id, splitting: .horizontal) }
                             Divider()
                             Button("删除…", role: .destructive) { onDeleteTask(task) }
                         }
+                    }
                 }
-            } header: {
-                SectionHeader(title: "AI 任务") {
-                    Button(action: onNewTask) { Image(systemName: "plus") }
-                        .buttonStyle(.hoverIcon)
-                        .help("新建 AI 任务")
-                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 12)
             }
+            .scrollIndicators(.never)
+
+            Hairline()
+            SidebarFooter()
         }
-        .listStyle(.sidebar)
+        .background(Palette.chrome)
     }
 
     // MARK: - 选中
 
-    /// get:当前聚焦窗格对应的行。set:单击某行 = 切到它已有的窗格,没有就新开。
-    private var selection: Binding<SidebarItem?> {
-        Binding(
-            get: { currentItem },
-            set: { item in
-                guard let item else { return }
-                switch item {
-                case .local: workspace.focusOrOpenLocal()
-                case .host(let id): workspace.focusOrOpenSSH(hostID: id)
-                case .task(let id): workspace.openTask(id)
-                }
-            }
-        )
+    /// 单击某行 = 切到它已有的窗格,没有就新开。高亮由 `currentItem` 反推。
+    private func select(_ item: SidebarItem) {
+        switch item {
+        case .local: workspace.focusOrOpenLocal()
+        case .host(let id): workspace.focusOrOpenSSH(hostID: id)
+        case .task(let id): workspace.openTask(id)
+        }
     }
 
     private var currentItem: SidebarItem? {
@@ -158,32 +184,181 @@ struct SidebarView: View {
         Divider()
         Button("删除…", role: .destructive) { onDeleteHost(host) }
     }
-
-    private func emptyHint(_ text: String) -> some View {
-        Text(text)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .selectionDisabled()
-    }
 }
 
-// MARK: - 分组标题
+// MARK: - 部件
 
-/// 分组标题:左边是系统样式的标题,右边一个小操作按钮(悬停分组时才显眼)。
-private struct SectionHeader<Accessory: View>: View {
-    let title: String
-    @ViewBuilder let accessory: () -> Accessory
+/// 一行:圆角选中底 + 悬停底。内容由调用方给,保证主机、任务、本机三种行的边距完全一致。
+private struct SidebarRow<Content: View>: View {
+    let isSelected: Bool
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
     @State private var hovering = false
 
     var body: some View {
-        HStack {
+        HStack(spacing: 10, content: content)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Palette.selection : (hovering ? Palette.hover : .clear))
+            )
+            .overlay(alignment: .leading) {
+                // 选中行左侧一道强调色,比整行染色克制。
+                if isSelected {
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: 3, height: 16)
+                        .offset(x: -6)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: action)
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct SidebarSectionHeader<Accessory: View>: View {
+    let title: String
+    let count: Int
+    @ViewBuilder let accessory: () -> Accessory
+
+    var body: some View {
+        HStack(spacing: 6) {
             Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Palette.textSecondary)
+            if count > 0 {
+                Text("\(count)")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(Palette.textTertiary)
+            }
             Spacer()
             accessory()
-                .opacity(hovering ? 1 : 0.55)
         }
-        .onHover { hovering = $0 }
+        .padding(.leading, 8)
+        .padding(.trailing, 2)
+        .padding(.top, 18)
+        .padding(.bottom, 4)
+    }
+}
+
+private struct CountBadge: View {
+    let count: Int
+
+    var body: some View {
+        if count > 0 {
+            Text("\(count)")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(Palette.textSecondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Color.white.opacity(0.07), in: Capsule())
+                .help("已打开 \(count) 个窗格")
+        }
+    }
+}
+
+/// 分组为空时的引导卡片:虚线框 + 按钮,而不是一行灰字。
+private struct EmptySectionCard: View {
+    let symbol: String
+    let message: String
+    let primary: (String, () -> Void)
+    let secondary: (String, () -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.textTertiary)
+                    .padding(.top, 1)
+                Text(message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                Button(primary.0, action: primary.1)
+                    .buttonStyle(SidebarCardButtonStyle(prominent: true))
+                if let secondary {
+                    Button(secondary.0, action: secondary.1)
+                        .buttonStyle(SidebarCardButtonStyle(prominent: false))
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.1), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+        )
+        .padding(.top, 2)
+    }
+}
+
+/// 没有配置模型时的提示:黄色只用在图标上,文字保持正常颜色,深色底上才读得清。
+private struct ModelSetupCard: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.caution)
+                    .padding(.top, 1)
+                Text("AI 任务需要先配置一个模型(OpenAI 兼容接口,自带 DeepSeek 预设)。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            SettingsLink { Text("配置模型…") }
+                .buttonStyle(SidebarCardButtonStyle(prominent: true))
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.caution.opacity(0.18)))
+        .padding(.top, 2)
+    }
+}
+
+private struct SidebarCardButtonStyle: ButtonStyle {
+    let prominent: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(prominent ? Color.white : Palette.textPrimary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(prominent ? Color.accentColor : Color.white.opacity(0.08))
+            )
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
+/// 底部:设置入口。
+private struct SidebarFooter: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            SettingsLink {
+                Label("设置", systemImage: "gearshape")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Palette.textSecondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .hoverHighlight()
+            .help("模型、Skills 与通用设置 (⌘,)")
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 36)
     }
 }
 
@@ -192,27 +367,34 @@ private struct SectionHeader<Accessory: View>: View {
 private struct HostRow: View {
     let host: SSHHost
     let panes: [TerminalPane]
+    let isSelected: Bool
+    let action: () -> Void
 
     var body: some View {
-        Label {
+        SidebarRow(isSelected: isSelected, action: action) {
+            IconTile(symbol: "server.rack", color: Palette.hostColor(host.id))
+                .overlay(alignment: .bottomTrailing) {
+                    if let color = statusColor {
+                        Circle()
+                            .fill(color)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().strokeBorder(Palette.chrome, lineWidth: 1.5))
+                            .offset(x: 2, y: 2)
+                            .help(statusHelp)
+                    }
+                }
             VStack(alignment: .leading, spacing: 1) {
                 Text(host.name)
+                    .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
                 Text(address)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-        } icon: {
-            Image(systemName: "server.rack")
-        }
-        .badge(panes.count > 1 ? panes.count : 0)
-        .overlay(alignment: .trailing) {
-            if let color = statusColor, panes.count <= 1 {
-                StatusDot(color: color)
-                    .help(statusHelp)
-            }
+            Spacer(minLength: 4)
+            CountBadge(count: panes.count > 1 ? panes.count : 0)
         }
         .help("单击打开或切到它的终端;右键查看更多")
     }
@@ -241,37 +423,46 @@ private struct HostRow: View {
 private struct TaskRow: View {
     @EnvironmentObject private var db: AppDatabase
     let task: TaskRecord
+    let isSelected: Bool
+    let action: () -> Void
 
     var body: some View {
-        Label {
+        SidebarRow(isSelected: isSelected, action: action) {
+            IconTile(symbol: icon, color: tileColor)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(task.title.isEmpty ? "新对话" : task.title)
+                        .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text(task.updatedAt.formatted(.relative(presentation: .named)))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.textTertiary)
                         .lineLimit(1)
                 }
                 HStack(spacing: 4) {
-                    if task.status == .waitingApproval || task.status == .running || task.status == .failed {
+                    if isUrgentOrActive {
                         Text(task.status.displayName)
                             .foregroundStyle(task.status.color)
-                        Text("·").foregroundStyle(.tertiary)
+                        Text("·").foregroundStyle(Palette.textTertiary)
                     }
                     Text(location)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .font(.caption)
+                .font(.system(size: 11))
             }
-        } icon: {
-            Image(systemName: icon)
-                .foregroundStyle(task.status == .paused || task.status == .completed
-                                 ? Color.secondary : task.status.color)
         }
+    }
+
+    private var isUrgentOrActive: Bool {
+        task.status == .waitingApproval || task.status == .running || task.status == .failed
+    }
+
+    /// 平时是中性的紫;需要关注时换成状态色,一眼能从列表里跳出来。
+    private var tileColor: Color {
+        isUrgentOrActive ? task.status.color : Palette.hostColors[2].opacity(0.85)
     }
 
     private var location: String {
@@ -284,9 +475,9 @@ private struct TaskRow: View {
         switch task.status {
         case .running: return "sparkles"
         case .waitingApproval: return "hand.raised.fill"
-        case .failed: return "exclamationmark.triangle.fill"
-        case .completed: return "checkmark.circle"
-        case .paused: return "bubble.left.and.text.bubble.right"
+        case .failed: return "exclamationmark"
+        case .completed: return "checkmark"
+        case .paused: return "sparkles"
         }
     }
 }
