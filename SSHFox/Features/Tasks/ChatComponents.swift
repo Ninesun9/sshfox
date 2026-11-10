@@ -297,6 +297,22 @@ struct ApprovalCardView: View {
                     .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
             }
 
+            // 写入类工具:把要写的内容摆出来。只看路径就批准等于盲批。
+            if let detail = request.detail {
+                Text(request.toolName == "create_file" ? "将写入的内容" : "将做的替换(- 原文 / + 新文)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ScrollView([.vertical, .horizontal]) {
+                    Text(detail)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(8)
+                }
+                .frame(maxHeight: 240)
+                .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             Label(request.cwd, systemImage: "folder")
                 .font(.caption)
                 .foregroundStyle(.secondary)

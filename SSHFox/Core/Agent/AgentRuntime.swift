@@ -9,6 +9,12 @@ struct ApprovalRequest: Identifiable, Sendable {
     let cwd: String
     let risk: RiskLevel
     let reason: String
+    /// 写入类工具将要写下的内容(`apply_patch` 的逐处替换、`create_file` 的正文)。
+    ///
+    /// 审批是唯一真实的安全边界,而 `preview` 只有「修改 package.json(1 处变更)」——
+    /// 用户看不到内容就等于盲批。`apply_patch` 是精确字符串替换,
+    /// 所以把 old/new 原样摆出来就是这次改动的全部,不需要先去远端算 diff。
+    var detail: String? = nil
 }
 
 enum AgentEvent: Sendable {
@@ -285,7 +291,8 @@ actor AgentRuntime {
             case .ask(let risk, let reason):
                 let request = ApprovalRequest(
                     id: call.id, toolName: name, preview: preview,
-                    cwd: workspaceRoot, risk: risk, reason: reason
+                    cwd: workspaceRoot, risk: risk, reason: reason,
+                    detail: Self.approvalDetail(toolName: name, args: args)
                 )
                 emit(.approvalRequired(request))
                 let outcome = await withCheckedContinuation { continuation in
@@ -346,6 +353,41 @@ actor AgentRuntime {
         transcript.append(.toolResult(callID: call.id, name: call.function.name, output: output))
         emit(.toolFinished(id: call.id, name: call.function.name, output: output, denied: denied))
         emit(.transcriptUpdated(transcript))
+    }
+
+    /// 审批卡片上展示的内容上限。超出部分明确标注省略,而不是悄悄截掉——
+    /// 用户看到「已省略」至少知道自己没看全,可以选择拒绝。
+    static let approvalDetailLimit = 8_000
+
+    /// 写入类工具的审批详情(纯逻辑,便于单测)。其他工具返回 nil。
+    static func approvalDetail(toolName: String, args: [String: Any]) -> String? {
+        var text: String
+        switch toolName {
+        case "apply_patch":
+            guard let edits = args["edits"] as? [[String: Any]], !edits.isEmpty else { return nil }
+            text = edits.enumerated().map { index, edit in
+                let old = edit["old_string"] as? String ?? ""
+                let new = edit["new_string"] as? String ?? ""
+                let removed = old.split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { "- " + $0 }.joined(separator: "\n")
+                let added = new.isEmpty
+                    ? "+ (删除,替换为空)"
+                    : new.split(separator: "\n", omittingEmptySubsequences: false)
+                        .map { "+ " + $0 }.joined(separator: "\n")
+                return "── 第 \(index + 1) 处 ──\n\(removed)\n\(added)"
+            }.joined(separator: "\n")
+        case "create_file":
+            let content = args["content"] as? String ?? ""
+            text = content.isEmpty ? "(空文件)" : content
+        default:
+            return nil
+        }
+        if text.count > approvalDetailLimit {
+            let omitted = text.count - approvalDetailLimit
+            text = String(text.prefix(approvalDetailLimit))
+                + "\n…[以下省略 \(omitted) 字符,未在此展示。没看全就不要批准]"
+        }
+        return text
     }
 
     private static func preview(toolName: String, args: [String: Any]) -> String {
