@@ -1,5 +1,15 @@
-import UIKit
 import SwiftTerm
+#if canImport(UIKit)
+import UIKit
+/// iOS 与 macOS 共用这一份主题(macOS 端见 `SSHFoxMac`):颜色与字体类型按平台取别名,
+/// 调色板与字号规则只写一份,两端不会各自长歪。
+typealias TerminalPlatformColor = UIColor
+typealias TerminalPlatformFont = UIFont
+#else
+import AppKit
+typealias TerminalPlatformColor = NSColor
+typealias TerminalPlatformFont = NSFont
+#endif
 
 /// 终端的行为开关(与外观分开,便于设置页与 Coordinator 共用同一个键)。
 enum TerminalPreferences {
@@ -23,15 +33,15 @@ enum TerminalTheme {
     // MARK: - 基础色
 
     /// 终端底色 #10141A
-    static let background = UIColor(hex8: 0x10141A)
+    static let background = TerminalPlatformColor(hex8: 0x10141A)
     /// 默认前景 #D7DCE2(不用纯白,降低对比疲劳)
-    static let foreground = UIColor(hex8: 0xD7DCE2)
+    static let foreground = TerminalPlatformColor(hex8: 0xD7DCE2)
     /// 光标 #4ADE80
-    static let caret = UIColor(hex8: 0x4ADE80)
+    static let caret = TerminalPlatformColor(hex8: 0x4ADE80)
     /// 选中背景
-    static let selection = UIColor(hex8: 0x2C4F6B)
+    static let selection = TerminalPlatformColor(hex8: 0x2C4F6B)
     /// 终端卡片外的页面底色,比终端本身再深一点,让圆角卡片浮起来
-    static let pageBackground = UIColor(hex8: 0x0A0D12)
+    static let pageBackground = TerminalPlatformColor(hex8: 0x0A0D12)
 
     // MARK: - ANSI 调色板
 
@@ -70,15 +80,15 @@ enum TerminalTheme {
 
     /// 等宽字体:优先 SF Mono,回退 Menlo,再回退系统等宽。
     /// SF Mono 在部分系统上不能按名字直接取到,所以必须有回退链。
-    static func font(size: Double) -> UIFont {
+    static func font(size: Double) -> TerminalPlatformFont {
         let points = CGFloat(clampFontSize(size))
-        if let sfMono = UIFont(name: "SFMono-Regular", size: points) {
+        if let sfMono = TerminalPlatformFont(name: "SFMono-Regular", size: points) {
             return sfMono
         }
-        if let menlo = UIFont(name: "Menlo-Regular", size: points) {
+        if let menlo = TerminalPlatformFont(name: "Menlo-Regular", size: points) {
             return menlo
         }
-        return UIFont.monospacedSystemFont(ofSize: points, weight: .regular)
+        return TerminalPlatformFont.monospacedSystemFont(ofSize: points, weight: .regular)
     }
 
     /// 一次性把主题应用到终端视图。
@@ -94,7 +104,7 @@ enum TerminalTheme {
 
 // MARK: - 颜色小工具
 
-extension UIColor {
+extension TerminalPlatformColor {
     /// 用 0xRRGGBB 构造。
     convenience init(hex8 value: UInt32) {
         self.init(
