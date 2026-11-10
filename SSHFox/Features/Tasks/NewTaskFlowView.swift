@@ -15,6 +15,11 @@ struct NewTaskFlowView: View {
 
     /// 任务建好后回调给外层——外层负责关掉这张 sheet 之后把新任务 push 进它自己的导航栈。
     let onCreated: (UUID) -> Void
+    /// 取消。由外层显式关闭 sheet;为 nil 时退回环境里的 `dismiss`。
+    ///
+    /// Mac 上取消按钮放在 sheet 的工具栏里,那里拿到的 `dismiss` 实测关不掉 sheet(点了没反应),
+    /// 所以 Mac 端由持有 sheet 状态的窗口直接传关闭动作进来,不依赖环境推断。
+    var onCancel: (() -> Void)? = nil
 
     fileprivate enum Step: Hashable {
         case workspaces(hostID: UUID)
@@ -25,7 +30,7 @@ struct NewTaskFlowView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            HostPickList(path: $path)
+            HostPickList(path: $path, onCancel: onCancel ?? { dismiss() })
                 .navigationDestination(for: Step.self) { step in
                     switch step {
                     case .workspaces(let hostID):
@@ -53,8 +58,8 @@ struct NewTaskFlowView: View {
 
 private struct HostPickList: View {
     @EnvironmentObject private var db: AppDatabase
-    @Environment(\.dismiss) private var dismiss
     @Binding var path: [NewTaskFlowView.Step]
+    let onCancel: () -> Void
 
     var body: some View {
         List {
@@ -88,6 +93,7 @@ private struct HostPickList: View {
                             }
                         }
                     }
+                    .listRowButton()
                 }
             }
         }
@@ -95,7 +101,7 @@ private struct HostPickList: View {
         .inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("取消") { dismiss() }
+                Button("取消", action: onCancel)
             }
         }
     }
@@ -139,6 +145,7 @@ private struct WorkspacePickList: View {
                                     .truncationMode(.head)
                             }
                         }
+                        .listRowButton()
                     }
                 }
             }
@@ -153,6 +160,7 @@ private struct WorkspacePickList: View {
                 } label: {
                     Label("新建工作区", systemImage: "folder.badge.plus")
                 }
+                .listRowButton()
             }
         }
         .navigationTitle(host.name)

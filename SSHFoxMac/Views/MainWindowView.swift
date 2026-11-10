@@ -105,7 +105,7 @@ struct MainWindowView: View {
             SSHConfigImportView()
         }
         .sheet(isPresented: $showsNewTask) {
-            NewTaskSheet { taskID in workspace.openTask(taskID) }
+            NewTaskSheet(isPresented: $showsNewTask) { taskID in workspace.openTask(taskID) }
         }
         .confirmationDialog(
             "删除服务器「\(pendingHostDeletion?.name ?? "")」?",

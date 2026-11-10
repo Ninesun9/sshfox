@@ -119,13 +119,18 @@ targets:
     info:
       path: SSHFoxMac/Info.plist
       properties:
-        CFBundleDisplayName: SSHFox 终端
+        CFBundleDisplayName: SSHFox
         LSApplicationCategoryType: public.app-category.developer-tools
         NSHumanReadableCopyright: ""
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.ninesun.SSHFoxMac
-        PRODUCT_NAME: SSHFoxMac
+        # 与 iPhone 同名同图标:App 叫 SSHFox(菜单栏、Dock、「关于」都显示这个)。
+        # 模块名仍是 SSHFoxMac——测试里 `@testable import SSHFoxMac`;bundle id 也不改,
+        # 否则钥匙串与 Application Support 里的数据都对不上。
+        PRODUCT_NAME: SSHFox
+        PRODUCT_MODULE_NAME: SSHFoxMac
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon-Mac
         SWIFT_VERSION: "5.9"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: F77N68HPKY
@@ -152,6 +157,9 @@ targets:
       base:
         SWIFT_VERSION: "5.9"
         GENERATE_INFOPLIST_FILE: YES
+        # 宿主 App 的产物名是 SSHFox(不是 target 名 SSHFoxMac),XcodeGen 按 target 名推断会找不到。
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/SSHFox.app/Contents/MacOS/SSHFox
+        BUNDLE_LOADER: $(TEST_HOST)
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: F77N68HPKY
 

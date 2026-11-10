@@ -129,6 +129,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 17. **macOS 端(`SSHFoxMac` target)与 iPhone 共享整个 `Core`(除 `AppLock`)、`AppState`,以及任务对话 / Skills / Diff / 模型配置这几组 SwiftUI 页面,按路径列在 `project.yml` 里。** 终端、标签页、分屏、主机管理、备忘录、剪贴板是 Mac 专属,写在 `SSHFoxMac/`。改共享文件时**两个 target 都要编译**(iOS 用 `-destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO`,不依赖模拟器),`tests/SSHFoxTests` 也编进了 `SSHFoxMacTests`,在 Mac 上直接跑。配套约束:
    - 共享页面里**不要散落 `#if os(...)`**。macOS 上被标为 unavailable 的修饰符走 `DesignSystem/Theme.swift` 里的 `inlineNavigationTitle()` / `.trailingBar`;Mac 上压根不存在的(`keyboardType`、`Color(.secondarySystemBackground)`、`PaywallView`、`ConsoleView`)由 `SSHFoxMac/Compat` 与 `SSHFoxMac/Views/TaskViews.swift` 给出同名实现。任务页顶部的标题菜单与 Skills / Diff 按钮走 `taskChatChrome`:iOS 实现(`Features/Tasks/TaskChatChrome.swift`,只编进 iOS)放导航栏,Mac 实现(`SSHFoxMac/Compat/TaskChatChrome+Mac.swift`)放窗格自己的头部栏——Mac 上所有任务标签页同时在层级里,往窗口工具栏塞会叠成好几组。
+   - Mac 产物名是 **SSHFox**(与 iPhone 同名,图标 `AppIcon-Mac` 由 iOS 图标加 macOS 圆角模板生成),但**模块名保持 `SSHFoxMac`**、bundle id 保持 `dev.ninesun.SSHFoxMac`:前者是测试的 `@testable import`,后者决定钥匙串与数据目录。测试 target 的 `TEST_HOST` 因此要手写。
    - `PurchaseManager.isPro` 在 macOS 上恒为 true(Mac 版没有内购商品)。上架前要定 Mac 版怎么收费,改那一处。
    - 钥匙串 service 在 macOS 上是 `dev.ninesun.SSHFoxMac`(`AppState.init`),沿用 Mac 第一版,别改,否则已存凭据读不回来。
    - **任务标签页隐藏而不销毁**(`MainWindowView.tabArea` 用 ZStack 叠放全部标签页)。`TaskChatView` 离开层级会 `detach()` runtime,只渲染选中标签页的话切去终端看一眼任务就停了。隐藏标签页里的任务等批准时,标签上有橙点。
