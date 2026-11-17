@@ -126,3 +126,108 @@ extension SSHService {
 func shellQuoted(_ s: String) -> String {
     "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
+
+// MARK: - 文件管理(SFTP)
+
+/// 远端目录里的一项。
+struct RemoteFileEntry: Identifiable, Hashable, Sendable {
+    enum Kind: Sendable {
+        case directory
+        case file
+        case symlink
+        case other
+    }
+
+    var id: String { path }
+    let name: String
+    /// 绝对路径(父目录已经 realpath 过)。
+    let path: String
+    let kind: Kind
+    let size: UInt64?
+    let modifiedAt: Date?
+    /// POSIX 权限位(含文件类型位)。
+    let permissions: UInt32?
+
+    var isDirectory: Bool { kind == .directory }
+    var isHidden: Bool { name.hasPrefix(".") }
+
+    /// 从 POSIX mode 的类型位推断。SFTP v3 的 readdir 返回的是 lstat 结果,
+    /// 符号链接会被如实标成链接,而不是它指向的东西。
+    static func kind(fromPermissions mode: UInt32?) -> Kind {
+        guard let mode else { return .other }
+        switch mode & 0o170000 {
+        case 0o040000: return .directory
+        case 0o100000: return .file
+        case 0o120000: return .symlink
+        default: return .other
+        }
+    }
+
+    /// 目录在前,然后按名字的自然顺序(`file2` 排在 `file10` 前面)。
+    static func sorted(_ entries: [RemoteFileEntry]) -> [RemoteFileEntry] {
+        entries.sorted { a, b in
+            if a.isDirectory != b.isDirectory { return a.isDirectory }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// 拼接子路径。父路径是 `/` 时不能变成 `//x`。
+    static func join(_ parent: String, _ name: String) -> String {
+        parent.hasSuffix("/") ? parent + name : parent + "/" + name
+    }
+}
+
+/// 文件操作失败。分清「连接好的、服务器拒绝了这次操作」与「连接断了」:
+/// 前者只需要给用户看原因,后者要丢连接、下次重建(同 `ExecFailure` 的思路)。
+enum RemoteFileError: LocalizedError {
+    case notFound(String)
+    case permissionDenied(String)
+    case alreadyExists(String)
+    case operationFailed(String)
+    case connectionLost(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notFound(let path): return "找不到:\(path)"
+        case .permissionDenied(let path): return "没有权限:\(path)"
+        case .alreadyExists(let path): return "已存在同名项目:\(path)"
+        case .operationFailed(let detail): return "操作失败:\(detail)"
+        case .connectionLost(let detail): return "文件连接已断开,请重试。\(detail)"
+        }
+    }
+}
+
+/// 文件管理用的接口。和 `SSHService` 分开,是为了不让每个 `SSHService` 的实现
+/// (包括测试替身)都得补一套 SFTP;目前只有 `CitadelSSHService` 同时实现两者。
+///
+/// 路径都是远端路径;以 `~/` 开头的由实现负责展开。
+protocol RemoteFileService: AnyObject, Sendable {
+    /// 解析成绝对路径(展开 `~`、去掉 `..`、解开符号链接)。
+    func realPath(_ path: String) async throws -> String
+    /// 列出目录。返回的 entries 不含 `.` 与 `..`,未排序。
+    func listDirectory(_ path: String) async throws -> [RemoteFileEntry]
+    /// 跟随符号链接查询类型。点到一个链接时才用,列目录时不逐个查。
+    func itemKind(_ path: String) async throws -> RemoteFileEntry.Kind
+    func exists(_ path: String) async throws -> Bool
+    /// 下载到本地文件。`progress` 参数是已传输字节数。
+    func download(
+        _ remotePath: String, to localURL: URL,
+        progress: @escaping @Sendable (UInt64) -> Void
+    ) async throws
+    /// 上传本地文件。目标已存在且 `overwrite` 为假时抛 `alreadyExists`。
+    func upload(
+        from localURL: URL, to remotePath: String, overwrite: Bool,
+        progress: @escaping @Sendable (UInt64) -> Void
+    ) async throws
+    /// 建一层目录。`permissions` 为 nil 时按服务器 umask。
+    func createDirectory(_ path: String, permissions: UInt32?) async throws
+    /// 删除文件或**空**目录。不做递归删除:手机上一指误触删掉一棵目录树,代价太大。
+    func remove(_ path: String, isDirectory: Bool) async throws
+    func rename(_ path: String, to newPath: String) async throws
+}
+
+extension RemoteFileService {
+    func createDirectory(_ path: String) async throws {
+        try await createDirectory(path, permissions: nil)
+    }
+}

@@ -36,6 +36,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 | `tests/SSHFoxTests/` | `@testable import SSHFox` | 确认 Debug 配置下 `ENABLE_TESTABILITY = YES` |
 
 真机 SSH 链路（连接、TOFU、PTY、后台 Job）**尚未在真实设备上端到端验证过**。
+2026-11-17 新增的文件管理（SFTP）通过了两端构建与单元测试，SFTP 传输同样**还没对真服务器跑过**；拖出到访达的延迟下载也只编译过、没实际拖过。
 
 ---
 
@@ -83,7 +84,24 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 
 5d. **`CancellationError` 绝不能写进转录。** `AgentRuntime` 执行工具的 catch 必须先 `catch is CancellationError` 并重新抛出。曾经被 catch-all 吞掉，于是用户一切屏就在转录里永久留下一条「工具执行失败:…CancellationError()」——转录只追加，模型此后**每一轮**都会看到这条假消息并以为远端坏了。正确的中断说明由 `appendMissingToolResults` 负责。
 
-6. **exec 与 PTY 是两条独立 SSH 连接**（`CitadelSSHService` 内部）。命令超时必须 `close()` 连接才能解除 NIO 阻塞，共用一条会掐断用户正开着的终端。不要合并。
+6. **exec、PTY、文件（SFTP）是三条独立 SSH 连接**（`CitadelSSHService` 内部）。命令超时必须 `close()` 连接才能解除 NIO 阻塞，共用一条会掐断用户正开着的终端或传了一半的文件。不要合并。文件连接只在文件页打开时才建。
+
+6c. **SFTP 会话每列 64 次目录就换新的**（`CitadelSSHService.listingsPerSFTPSession`）。Citadel 0.12 的 `listDirectory` 打开目录句柄后从不关闭，不换会话的话长时间浏览会撞上服务器的 `ulimit -n`。有传输在进行时不换。Citadel 修好后可删。
+   - **文件页不轮询。** 刷新时机是进入页面 / 进目录、下拉或 ⌘R、自己的上传与增删改之后、App 回到前台。SFTP 没有变更通知，轮询就是定时 readdir：蜂窝网下纯消耗，还会加速上面那个句柄泄漏。要加回来先想清楚为什么这几个时机不够。
+   - 传输失败留在列表里可重试，不能一闪就没；iOS 切后台用 `PlatformBackgroundTask`（`beginBackgroundTask`）争取收尾时间，到点取消，**不**声明后台模式（同 5b）。
+   - 拖出到访达 / 「文件」走 `FileBrowserModel.dragItem`，放下时才下载；目录不支持拖出与递归下载。
+   - SFTP 的接口是独立协议 `RemoteFileService`（不并进 `SSHService`，测试替身不用跟着实现），实例走 `SSHSessionManager.fileService(for:secret:)`，与 AI 共用同一套凭据比对与失效规则。
+   - 上传新文件先写同目录的 `.名字.sshfox-part-xxx` 再改名：公共文件夹里的文件随时可能被 AI 读，不能让它读到半截。覆盖已有文件则直接截断写入（改名会丢原文件权限，同硬约束 8）。
+   - 删除只删文件与**空**目录，不做递归删除。
+
+6d. **公共文件夹（`@shared/`）和工作区同等受 `PathGuard` 约束。** 每台主机一个（`SSHHost.sharedFolderPath`：nil / 空串 = 关闭，**默认关闭**，开启时预填 `~/sshfox-shared`），这台服务器上所有任务都能访问，用来在对话之间、在用户与 AI 之间传文件。默认关闭是用户定的：它把 AI 无需审批就能读的范围扩到工作区之外，这个决定只能由用户逐台做。
+   - 模型只能通过 `@shared/…` 前缀访问它，`PathGuard.resolveScoped` 换根后走与工作区完全相同的词法、realpath、敏感文件、写保护校验。**不要**为了方便改成接受落在里面的绝对路径——那要在本地知道 `$HOME` 展开后的值，而它只有远端知道。
+   - `~/` 开头的根在远端命令里由 `PathGuard.shellPathArgument` 展开成 `"$HOME"/'…'`，不能整体 `shellQuoted`（那样 `~` 不展开）。
+   - 根的校验分两层：`SharedFolder.validate`（保存设置时，词法）拒绝 `/`、`~`、含 `..`、系统目录本身（`/etc`、`/home`…）、敏感目录、以及任何一段是 `.sshfox` / `.git` 的路径（写保护只看根**以下**，根设在 `~/.sshfox` 里模型就能改 Job 与同步记录）；`SharedFolder.isAcceptableCanonicalRoot`（每次工具调用，realpath 之后）再拒绝真实路径是家目录或其上层的根——`/home/dev`、指向 `~` 的符号链接在词法上看不出来。为此公共文件夹范围的 `canonicalizeCommand(includeHome: true)` 在同一趟往返里多带一行 `$HOME`，工作区范围的命令形状不变。
+   - 第一次打开时用 SFTP 以 0700 建目录（`SharedFolder.directoryPermissions`）。模型不会自己建（硬约束 3 的思路），找不到时 `sharedFolderMissing` 告诉它请用户打开或经批准 `mkdir`。
+   - 写入公共文件夹的审批卡片最前面带 `AgentRuntime.sharedWriteNotice`：别的任务能读到、读取不需审批。
+   - 公共文件夹设置固化在 runtime 的 `ToolContext` 里，`TaskChatViewModel` 在 send 前比较 `runtimeBuiltWithShared`，变了就重建——否则用户关掉之后 AI 照样能读。
+
 
 6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。
    按当前架构这更接近保险而非止血——工具调用是串行的，监控与对话也不会同时开着；它真正会被踩到是在 P1「`AgentRuntime` 提升到 `AppState`、多任务并行」之后。不要因为"现在触发不了"就把它改回简单写法。
@@ -160,6 +178,7 @@ SSHFox/
     Tools/        ToolRouter + PathGuard + RemoteFile（远端读写共用层）
                   + File/Exec/Patch/CreateFile/Job 各工具
   Features/
+    Files/        FileBrowserView（SFTP 文件管理，两端共用）+ 公共文件夹设置
     Hosts/        ServerListView（第一页）+ ServerDetailView + ServerMetricsSection + HostEditView
     Workspaces/   RemoteDirectoryPickerView（选工作区目录）
     Tasks/        TaskTabView（第二页，跨服务器列表）+ TaskRowViews（共用行）
@@ -192,6 +211,7 @@ tests/SSHFoxMacTests/ macOS 端纯逻辑测试;SSHFoxTests 也一并编进来,�
 2. 真机端到端验证五件事：连接 Mac mini 跑 `git status` → DeepSeek 流式 tool call → Agent 读文件回传 → `apply_patch` + Diff → `create_file` 建一个新文件。
 3. TOFU 实测：已有主机先「重置指纹」再连一次，确认多把公钥都被记录；改错主机地址确认拒绝连接的文案正确。新建主机时先点「测试连接」再保存，确认指纹这时就已记录（`draftID` 保证测试与保存是同一个 host id）。
 3b. 顺带验证本轮改动在真机上的表现：`.sshfox/backups` 生成且 `git status` 干净；一边开监控页一边跑任务，确认只建一条 exec 连接（服务器 `ss -tnp | grep ssh` 或 `who` 看会话数）。
+3c. 文件管理实测：上传 / 下载一个上百 MB 的文件看速度与进度，中途取消确认远端没有留下 `.名字.sshfox-part-*`；传输中切后台确认到点取消并可重试；Mac 上从 Finder 拖入、拖出到 Finder 各一次；开启公共文件夹后在任务里让 AI `list_directory @shared`，再把公共文件夹改成家目录的符号链接确认被拒。
 
 **P1 — 已知欠账**
 

@@ -107,6 +107,8 @@ targets:
       - path: SSHFox/Features/Tasks/NewTaskFlowView.swift
       - path: SSHFox/Features/Skills
       - path: SSHFox/Features/Settings/ModelConfigEditView.swift
+      # 文件管理(SFTP):两端共用同一份页面,入口各自放(iPhone 服务器详情 / Mac 侧边栏主机右键菜单)。
+      - path: SSHFox/Features/Files
       - path: SSHFox/Features/DiffViewer/DiffView.swift
       - path: SSHFox/Features/Workspaces/RemoteDirectoryPickerView.swift
       - path: SSHFox/Features/Terminal/TerminalSession.swift

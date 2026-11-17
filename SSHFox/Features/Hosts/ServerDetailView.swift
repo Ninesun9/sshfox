@@ -30,6 +30,8 @@ struct ServerDetailView: View {
     let host: SSHHost
 
     @State private var showingTerminal = false
+    /// 文件管理从哪里开始;nil = 没打开。
+    @State private var fileBrowserStart: FileBrowserModel.Start?
     @State private var showingEdit = false
     @State private var pickingWorkspace = false
     /// 等待确认删除的工作区。删除会级联清掉任务与转录,必须先让用户确认。
@@ -78,6 +80,23 @@ struct ServerDetailView: View {
                     Label("打开终端", systemImage: "terminal.fill")
                         .font(.body.weight(.medium))
                 }
+                Button {
+                    fileBrowserStart = .home
+                } label: {
+                    Label("文件", systemImage: "folder")
+                        .font(.body.weight(.medium))
+                }
+                if live.sharedFolder != nil {
+                    Button {
+                        fileBrowserStart = .shared
+                    } label: {
+                        Label("公共文件夹", systemImage: "tray.full")
+                    }
+                }
+            } footer: {
+                if live.sharedFolder != nil {
+                    Text("公共文件夹里的文件,这台服务器上的所有任务都能用 @shared/文件名 访问。")
+                }
             }
 
             workspaceSection
@@ -105,6 +124,16 @@ struct ServerDetailView: View {
         .task { await metrics.run(appState: appState) }
         .sheet(isPresented: $showingTerminal) {
             NavigationStack { ConsoleView(host: live) }
+        }
+        .sheet(
+            isPresented: .init(
+                get: { fileBrowserStart != nil },
+                set: { if !$0 { fileBrowserStart = nil } }
+            )
+        ) {
+            NavigationStack {
+                FileBrowserView(host: live, appState: appState, start: fileBrowserStart ?? .home)
+            }
         }
         .sheet(isPresented: $showingEdit) {
             NavigationStack { HostEditView(host: live) }

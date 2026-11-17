@@ -22,6 +22,7 @@ struct SidebarView: View {
     let onDeleteHost: (SSHHost) -> Void
     let onImport: () -> Void
     let onShowMemos: (UUID) -> Void
+    let onBrowseFiles: (SSHHost, FileBrowserModel.Start) -> Void
     let onNewTask: () -> Void
     let onDeleteTask: (TaskRecord) -> Void
 
@@ -179,6 +180,10 @@ struct SidebarView: View {
             workspace.splitFocused(.vertical, kind: .ssh(hostID: host.id, slot: 0))
         }
         Divider()
+        Button("浏览文件…") { onBrowseFiles(host, .home) }
+        if host.sharedFolder != nil {
+            Button("公共文件夹…") { onBrowseFiles(host, .shared) }
+        }
         Button("备忘录") { onShowMemos(host.id) }
         Button("编辑…") { onEditHost(host) }
         Divider()

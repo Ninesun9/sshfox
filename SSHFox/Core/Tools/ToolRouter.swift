@@ -16,7 +16,9 @@ struct ToolContext {
     /// 关掉时只撤 `start_background_job`:查询和终止已有 Job 永远可用,
     /// 不能让人买过又退订之后,眼看着远端还在跑的 Job 却停不掉。
     var backgroundJobsEnabled = true
-    var pathGuard: PathGuard { PathGuard(workspaceRoot: workspaceRoot) }
+    /// 这台服务器的公共文件夹(`SSHHost.sharedFolder`),nil 表示关闭。
+    var sharedRoot: String? = nil
+    var pathGuard: PathGuard { PathGuard(workspaceRoot: workspaceRoot, sharedRoot: sharedRoot) }
 }
 
 enum ToolError: LocalizedError {
