@@ -72,6 +72,16 @@ extension View {
         #endif
     }
 
+    /// macOS 的 sheet 按内容收缩,列表会塌成一小条,要给个尺寸;iOS 的 sheet 自己铺满,原样返回。
+    @ViewBuilder
+    func macSheetFrame(width: CGFloat = 460, height: CGFloat = 480) -> some View {
+        #if os(iOS)
+        self
+        #else
+        frame(minWidth: width, idealWidth: width, minHeight: height, idealHeight: height)
+        #endif
+    }
+
     /// iOS:导航栏标题用 inline 样式。macOS:没有这个概念,原样返回。
     @ViewBuilder
     func inlineNavigationTitle() -> some View {

@@ -46,20 +46,17 @@ final class FakeSSHService: SSHService, @unchecked Sendable {
     // 命令形状变化时测试自动跟随,只有构造器本身的行为需要单独测。
 
     /// 登记 `PathGuard.resolveCanonical` 的一次往返。
-    /// `home` 非 nil 表示公共文件夹范围:命令多带一行 `$HOME`,输出第一行就是它。
     func stubCanonicalize(
         root: String,
         target: String,
         canonicalRoot: String? = nil,
-        canonicalTarget: String,
-        home: String? = nil
+        canonicalTarget: String
     ) {
-        let command = PathGuard.canonicalizeCommand(root: root, target: target, includeHome: home != nil)
-        let prefix = home.map { $0 + "\n" } ?? ""
+        let command = PathGuard.canonicalizeCommand(root: root, target: target)
         if target == root {
-            responses[command] = prefix + canonicalTarget
+            responses[command] = canonicalTarget
         } else {
-            responses[command] = prefix + "\(canonicalRoot ?? root)\n\(canonicalTarget)"
+            responses[command] = "\(canonicalRoot ?? root)\n\(canonicalTarget)"
         }
     }
 

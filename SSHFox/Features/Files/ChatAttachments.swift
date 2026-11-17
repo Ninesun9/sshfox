@@ -3,22 +3,21 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-/// 对话附件:把本机文件 / 照片传进这台服务器的**公共文件夹**,发消息时附上 `@shared/…` 引用。
+/// 对话附件:把本机文件 / 照片传进**当前任务的工作区**(`sshfox-attachments/`),
+/// 发消息时附上工作区内的相对路径,AI 用现有的 `read_file` / `list_directory` 去读
+/// (只读自动放行、照样过 PathGuard,不需要给 AI 开任何额外的读取范围)。
 ///
-/// 为什么不直接把文件内容塞进消息:模型上下文贵、图片和二进制塞不进去,而且发出去就只属于这一个任务。
-/// 放进公共文件夹,AI 用现有的 `read_file` / `list_directory` 去读(只读自动放行、照样过 PathGuard),
-/// 别的任务也能接着用——这正是公共文件夹要解决的「对话之间互传文件」。
+/// 为什么不直接把文件内容塞进消息:模型上下文贵、图片和二进制塞不进去。
 ///
-/// 所以附件**依赖公共文件夹开启**。关着的时候不偷偷替用户打开:那等于替用户扩大了 AI 的可读范围
-/// (公共文件夹默认关闭的理由,见 AGENTS.md 6d)。
-///
-/// 文件名同名时自动改名(`a (1).png`),永远不覆盖公共文件夹里已有的东西——那可能是别的任务的产出。
+/// 目录第一次建出来时(0700)顺手放一个内容为 `*` 的 `.gitignore`,
+/// 让附件对 git 隐身——不然用户一传截图,`git status` 里就多出一堆未跟踪文件。
+/// 文件名同名时自动改名(`a (1).png`),永远不覆盖工作区里已有的东西。
 @MainActor
 final class ChatAttachmentModel: ObservableObject {
     struct Item: Identifiable {
         enum State {
             case uploading(done: UInt64, total: UInt64?)
-            /// 已传好,`reference` 是给 AI 的 `@shared/…`。
+            /// 已传好,`reference` 是给 AI 的工作区相对路径(`sshfox-attachments/…`)。
             case ready(reference: String)
             case failed(String)
         }
@@ -52,16 +51,21 @@ final class ChatAttachmentModel: ObservableObject {
     /// 由页面在出现时绑定(`@StateObject` 只能无参构造,EnvironmentObject 在 init 里还拿不到)。
     private var appState: AppState?
     private var hostID: UUID?
+    private var workspacePath: String?
     private var service: RemoteFileService?
     private let scratch = FileManager.default.temporaryDirectory
         .appendingPathComponent("sshfox-attachments", isDirectory: true)
         .appendingPathComponent(UUID().uuidString, isDirectory: true)
 
-    func bind(appState: AppState, hostID: UUID) {
+    func bind(appState: AppState, hostID: UUID, workspacePath: String) {
         guard self.appState == nil else { return }
         self.appState = appState
         self.hostID = hostID
+        self.workspacePath = workspacePath
     }
+
+    /// 工作区里放附件的目录名。
+    nonisolated static let directoryName = "sshfox-attachments"
 
     deinit {
         try? FileManager.default.removeItem(at: scratch)
@@ -78,15 +82,11 @@ final class ChatAttachmentModel: ObservableObject {
         return appState.database.host(id: hostID)
     }
 
-    /// 公共文件夹没开时的说明;开着返回 nil。
+    /// 传不了时的说明;能传返回 nil。
     var unavailableReason: String? {
-        guard let host else { return "找不到这台服务器。" }
-        guard host.sharedFolder != nil else {
-            return "附件会放进这台服务器的公共文件夹,再让 AI 用 @shared/文件名 去读。"
-                + "「\(host.name)」还没有开启公共文件夹,可以在服务器的连接设置里打开。"
-        }
-        if SharedFolder.isReadOnlyOnThisDevice {
-            return "附件要上传到公共文件夹。" + SharedFolder.readOnlyNotice
+        guard host != nil else { return "找不到这台服务器。" }
+        guard let workspacePath, !workspacePath.isEmpty, workspacePath != "/" else {
+            return "这个任务的工作区不可用,附件没有地方放。"
         }
         return nil
     }
@@ -136,7 +136,7 @@ final class ChatAttachmentModel: ObservableObject {
 
     // MARK: - 移除 / 重试
 
-    /// 上传中的取消;已传好的只从这条消息里拿掉(文件留在公共文件夹,别的任务可能已经在用)。
+    /// 上传中的取消;已传好的只从这条消息里拿掉(文件留在工作区里,不去删用户可能已经在用的东西)。
     func remove(_ id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].task?.cancel()
@@ -181,15 +181,15 @@ final class ChatAttachmentModel: ObservableObject {
             }
             defer { background.end() }
             do {
-                guard let shared = self.host?.sharedFolder else {
-                    throw RemoteFileError.operationFailed("公共文件夹已关闭。")
+                guard let workspace = self.workspacePath else {
+                    throw RemoteFileError.operationFailed("这个任务的工作区不可用。")
                 }
                 let service = try await self.fileService()
                 let scoped = source.url.startAccessingSecurityScopedResource()
                 defer { if scoped { source.url.stopAccessingSecurityScopedResource() } }
                 let reference = try await Self.upload(
-                    source.url, name: initial.name, sharedRoot: shared, service: service,
-                    reserved: self.reservedNames(excluding: id)
+                    source.url, name: initial.name, workspace: workspace, service: service,
+                    scratch: self.scratch, reserved: self.reservedNames(excluding: id)
                 ) { bytes in
                     Task { @MainActor [weak self] in self?.update(id) { $0.state = .uploading(done: bytes, total: size) } }
                 }
@@ -246,44 +246,39 @@ final class ChatAttachmentModel: ObservableObject {
 
     // MARK: - 纯逻辑(可测)
 
-    /// 把一个本地文件传进公共文件夹根,返回 `@shared/<实际文件名>`。
+    /// 把一个本地文件传进工作区的 `sshfox-attachments/`,返回给 AI 的相对路径。
     ///
-    /// 公共文件夹不存在就先建(0700);同名时改名,绝不覆盖。
+    /// 目录不存在就建(0700),新建时顺手写一个 `*` 的 `.gitignore`;同名时改名,绝不覆盖。
     /// 静态、只依赖 `RemoteFileService`,集成测试直接拿真服务器跑它。
     nonisolated static func upload(
-        _ url: URL, name: String, sharedRoot: String, service: RemoteFileService,
-        reserved: Set<String> = [],
+        _ url: URL, name: String, workspace: String, service: RemoteFileService,
+        scratch: URL, reserved: Set<String> = [],
         progress: @escaping @Sendable (UInt64) -> Void
     ) async throws -> String {
-        try await service.ensureDirectory(sharedRoot, permissions: SharedFolder.directoryPermissions)
-        var existing = Set(try await service.listDirectory(sharedRoot).map(\.name)).union(reserved)
-        let base = sanitizedName(name)
-        // 同时传两个同名文件时,两边列目录看到的是同一个状态、会挑中同一个名字;
-        // 后到的那个在改名那一步撞上 alreadyExists,把名字记下来换一个再试。
-        for attempt in 0..<4 {
-            let remoteName = RemotePath.uniqueName(base, existing: existing)
-            do {
-                try await service.upload(
-                    from: url, to: RemoteFileEntry.join(sharedRoot, remoteName),
-                    overwrite: false, progress: progress
-                )
-                return SharedFolder.pathPrefix + "/" + remoteName
-            } catch RemoteFileError.alreadyExists where attempt < 3 {
-                existing.insert(remoteName)
-            }
+        let directory = RemoteFileEntry.join(workspace, directoryName)
+        if try await service.ensureDirectory(directory, permissions: 0o700) {
+            await writeGitIgnore(in: directory, service: service, scratch: scratch)
         }
-        throw RemoteFileError.alreadyExists(RemoteFileEntry.join(sharedRoot, base))
+        let remoteName = try await RemoteUpload.uploadUnique(
+            url, name: name, into: directory, service: service, reserved: reserved, progress: progress
+        )
+        return directoryName + "/" + remoteName
     }
 
-    /// 远端文件名清洗:去掉 `/`、控制字符、开头的点(上传后变成隐藏文件,AI 列目录时容易漏看)。
-    nonisolated static func sanitizedName(_ name: String) -> String {
-        var cleaned = String(name.unicodeScalars.map { scalar -> Character in
-            if scalar == "/" || CharacterSet.controlCharacters.contains(scalar) { return "_" }
-            return Character(scalar)
-        })
-        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
-        cleaned = cleaned.trimmingCharacters(in: .whitespaces)
-        return cleaned.isEmpty ? "附件" : cleaned
+    /// 目录里放一个内容为 `*` 的 `.gitignore`:连它自己在内整个目录对 git 隐身。
+    /// 写不进去不算失败——附件本身照样能传。
+    private nonisolated static func writeGitIgnore(
+        in directory: String, service: RemoteFileService, scratch: URL
+    ) async {
+        let local = scratch.appendingPathComponent("gitignore-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: local) }
+        do {
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+            try Data("*\n".utf8).write(to: local)
+            try await service.upload(
+                from: local, to: RemoteFileEntry.join(directory, ".gitignore"), overwrite: false
+            ) { _ in }
+        } catch {}
     }
 
     /// 照片没有文件名(相册给的是资源 id),按时间起一个,同一批用序号区分。
@@ -301,17 +296,6 @@ final class ChatAttachmentModel: ObservableObject {
         guard !references.isEmpty else { return trimmed }
         let list = references.map { "- \($0)" }.joined(separator: "\n")
         let body = trimmed.isEmpty ? "请先看一下我上传的附件。" : trimmed
-        return body + "\n\n附件(已放在公共文件夹,文件工具可直接用这些 @shared 路径):\n" + list
-    }
-}
-
-extension RemoteFileService {
-    /// `mkdir -p`。SFTP 的 mkdir 只建一层,逐级检查。新建的每一层都用 `permissions`。
-    func ensureDirectory(_ path: String, permissions: UInt32?) async throws {
-        for directory in RemotePath.cumulativePrefixes(path) {
-            if try await !exists(directory) {
-                try await createDirectory(directory, permissions: permissions)
-            }
-        }
+        return body + "\n\n附件(已上传到工作区,文件工具可直接用这些路径):\n" + list
     }
 }

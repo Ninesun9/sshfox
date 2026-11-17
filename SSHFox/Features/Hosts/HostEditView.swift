@@ -135,7 +135,7 @@ struct HostEditView: View {
                 Text("开启后,完整对话会写到这台服务器的 ~/.sshfox/tasks/,换设备连过来就能接着干。\n\n对话里有源码和命令输出——共用的机器上 root 与备份都能读到。")
             }
 
-            SharedFolderSettingsSection(stored: $sharedFolderPath)
+            CacheFolderSettingsSection(stored: $sharedFolderPath)
 
             Section {
                 Button {
@@ -258,7 +258,7 @@ struct HostEditView: View {
 
     private func save() {
         saveError = nil
-        if let problem = SharedFolderSettingsSection.problem(in: sharedFolderPath) {
+        if let problem = CacheFolderSettingsSection.problem(in: sharedFolderPath) {
             saveError = problem
             return
         }

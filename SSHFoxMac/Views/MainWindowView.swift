@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 一个窗口:左侧主机与任务,中间标签栏 + 当前标签页的分屏,右侧目录树 / 公共文件夹 / 剪贴板等三段面板。
+/// 一个窗口:左侧主机与任务,中间标签栏 + 当前标签页的分屏,右侧目录树 / 缓存文件夹 / 剪贴板等三段面板。
 struct MainWindowView: View {
     @EnvironmentObject private var hosts: HostStore
     @EnvironmentObject private var appState: AppState

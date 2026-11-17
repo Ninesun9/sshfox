@@ -27,7 +27,7 @@ struct ChatAttachmentButton: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 30, height: 30)
         } primaryAction: {
-            // 公共文件夹没开时直接解释,不让人在选完文件之后才知道传不了。
+            // 传不了(比如工作区不可用)时直接解释,不让人在选完文件之后才知道。
             if let reason = model.unavailableReason {
                 model.notice = reason
             } else {

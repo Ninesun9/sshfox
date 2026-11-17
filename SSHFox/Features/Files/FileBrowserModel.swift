@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 final class FileBrowserModel: ObservableObject {
     enum Start: Equatable {
         case home
-        case shared
+        case cache
         case path(String)
     }
 
@@ -63,8 +63,8 @@ final class FileBrowserModel: ObservableObject {
     @Published private(set) var entries: [RemoteFileEntry] = []
     @Published private(set) var isLoading = false
     @Published private(set) var transfers: [Transfer] = []
-    /// 公共文件夹 realpath 之后的绝对路径,用来判断「当前在不在公共文件夹里」。
-    @Published private(set) var sharedRealRoot: String?
+    /// 缓存文件夹 realpath 之后的绝对路径,用来判断「当前在不在缓存文件夹里」。
+    @Published private(set) var cacheRealRoot: String?
     @Published var errorMessage: String?
     /// 成功类的一次性提示(比如「已发送到 B」)。传输行成功后就消失了,不留一句话用户不知道去哪找。
     @Published var statusMessage: String?
@@ -95,24 +95,12 @@ final class FileBrowserModel: ObservableObject {
         RemoteFileEntry.sorted(showHidden ? entries : entries.filter { !$0.isHidden })
     }
 
-    var isInSharedFolder: Bool {
-        guard let path else { return false }
-        return RemotePath.sharedReference(for: path, sharedRealRoot: sharedRealRoot) != nil
+    var isInCacheFolder: Bool {
+        guard let path, let cacheRealRoot else { return false }
+        return RemotePath.isInside(path, root: cacheRealRoot)
     }
 
     var hasActiveTransfers: Bool { !transfers.isEmpty }
-
-    /// 当前目录在公共文件夹里,且这台设备设成了「只取不放」。UI 据此藏起上传 / 新建 / 改名 / 删除;
-    /// 真正的拦截在各操作入口(`blockedBySharedReadOnly`),不依赖 UI 藏得全不全。
-    var sharedWritesBlocked: Bool { SharedFolder.isReadOnlyOnThisDevice && isInSharedFolder }
-
-    private func blockedBySharedReadOnly(_ target: String) -> Bool {
-        guard RemotePath.blocksSharedWrite(
-            to: target, sharedRealRoot: sharedRealRoot, readOnly: SharedFolder.isReadOnlyOnThisDevice
-        ) else { return false }
-        errorMessage = SharedFolder.readOnlyNotice
-        return true
-    }
 
     /// 列某个目录但不切换当前目录——给目录树展开子节点用。失败时记下错误并返回 nil。
     func children(of directory: String) async -> [RemoteFileEntry]? {
@@ -152,10 +140,10 @@ final class FileBrowserModel: ObservableObject {
         guard path == nil else { return }
         switch start {
         case .home: await open(".")
-        case .shared: await openSharedFolder()
+        case .cache: await openCacheFolder()
         case .path(let p): await open(p)
         }
-        await resolveSharedRoot()
+        await resolveCacheRoot()
     }
 
     func open(_ target: String) async {
@@ -219,30 +207,26 @@ final class FileBrowserModel: ObservableObject {
         }
     }
 
-    /// 打开公共文件夹,不存在就建出来(相当于 `mkdir -p`)。
-    func openSharedFolder() async {
-        let live = appState.database.host(id: host.id) ?? host
-        guard let shared = live.sharedFolder else {
-            errorMessage = "这台服务器的公共文件夹已关闭,可以在连接设置里开启。"
-            return
-        }
+    /// 打开缓存文件夹,不存在就建出来(0700,相当于 `mkdir -p`)。
+    func openCacheFolder() async {
+        let cache = (appState.database.host(id: host.id) ?? host).cacheFolder
         do {
             let service = try await fileService()
-            try await service.ensureDirectory(shared, permissions: SharedFolder.directoryPermissions)
-            await open(shared)
-            await resolveSharedRoot()
+            try await service.ensureDirectory(cache, permissions: CacheFolder.directoryPermissions)
+            await open(cache)
+            await resolveCacheRoot()
         } catch {
             handle(error)
         }
     }
 
-    private func resolveSharedRoot() async {
-        let live = appState.database.host(id: host.id) ?? host
-        guard let shared = live.sharedFolder, let service = try? await fileService() else {
-            sharedRealRoot = nil
+    private func resolveCacheRoot() async {
+        let cache = (appState.database.host(id: host.id) ?? host).cacheFolder
+        guard let service = try? await fileService() else {
+            cacheRealRoot = nil
             return
         }
-        sharedRealRoot = try? await service.realPath(shared)
+        cacheRealRoot = try? await service.realPath(cache)
     }
 
     // MARK: - 下载
@@ -325,7 +309,6 @@ final class FileBrowserModel: ObservableObject {
             errorMessage = "还没连上这个目录,等列表出来后再拖进来。"
             return
         }
-        if blockedBySharedReadOnly(destination) { return }
         let folders = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
         if !folders.isEmpty {
             errorMessage = "暂不支持上传文件夹(\(folders.map(\.lastPathComponent).joined(separator: "、")))。"
@@ -424,7 +407,6 @@ final class FileBrowserModel: ObservableObject {
 
     func createFolder(named name: String) async {
         guard let path else { return }
-        if blockedBySharedReadOnly(path) { return }
         if let problem = RemotePath.nameProblem(name) {
             errorMessage = problem
             return
@@ -446,7 +428,6 @@ final class FileBrowserModel: ObservableObject {
         }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed != entry.name else { return }
-        if blockedBySharedReadOnly(entry.path) { return }
         do {
             try await fileService().rename(entry.path, to: RemoteFileEntry.join(path, trimmed))
             await refresh()
@@ -456,7 +437,6 @@ final class FileBrowserModel: ObservableObject {
     }
 
     func delete(_ entry: RemoteFileEntry) async {
-        if blockedBySharedReadOnly(entry.path) { return }
         do {
             try await fileService().remove(entry.path, isDirectory: entry.isDirectory)
             await refresh()
@@ -467,82 +447,89 @@ final class FileBrowserModel: ObservableObject {
             handle(error)
         }
     }
-
-    /// 给 AI 用的引用:公共文件夹里的文件给 `@shared/…`,其余给绝对路径。
-    func reference(for entry: RemoteFileEntry) -> String {
-        RemotePath.sharedReference(for: entry.path, sharedRealRoot: sharedRealRoot) ?? entry.path
-    }
 }
 
 // MARK: - 发送到另一台服务器
 
+/// 发到对方的哪里。
+enum SendDestination: Equatable {
+    /// 对方的缓存文件夹(不存在就建,0700)。
+    case cacheFolder
+    /// 对方的家目录。
+    case home
+    /// 用户在目录选择器里挑的目录(必须已存在,不替用户在别人机器上造目录)。
+    case directory(String)
+}
+
 extension FileBrowserModel {
-    /// 能发往的服务器:除自己以外、开启了公共文件夹的。
+    /// 能发往的服务器:除自己以外的全部。
     var sendTargets: [SSHHost] {
-        SharedFolder.sendTargets(from: appState.database.hosts, excluding: host.id)
+        CacheFolder.sendTargets(from: appState.database.hosts, excluding: host.id)
     }
 
-    /// 把一个文件发到另一台服务器的公共文件夹根目录。
+    /// 把一个文件发到另一台服务器。
     ///
     /// 由 App 中转(先下到本机临时目录,再传上去),两台服务器之间不建任何连接、不交换凭据。
-    /// 落点同对话附件:同名自动改名,**永不覆盖**——对方公共文件夹里可能是别的任务的产出。
-    /// 「只取不放」时不允许:这等于往别人的公共文件夹里放东西。
-    func send(_ entry: RemoteFileEntry, to target: SSHHost) {
+    /// 同名自动改名,**永不覆盖**——对方目录里的东西不是这边能做主的。
+    func send(_ entry: RemoteFileEntry, to target: SSHHost, destination: SendDestination) {
         guard entry.kind == .file || entry.kind == .symlink else {
             errorMessage = "只能发送文件。目录可以先在终端里压缩成一个文件再发。"
             return
         }
-        guard !SharedFolder.isReadOnlyOnThisDevice else {
-            errorMessage = SharedFolder.readOnlyNotice
-            return
-        }
         let live = appState.database.host(id: target.id) ?? target
-        guard let root = live.sharedFolder else {
-            errorMessage = "「\(live.name)」没有开启公共文件夹,可以在它的连接设置里打开。"
-            return
-        }
         guard let secret = appState.hostSecret(for: live) else {
             errorMessage = "「\(live.name)」缺少凭据,请先在连接设置里保存密码或私钥。"
             return
         }
+        let (directory, permissions, label): (String, UInt32?, String) = {
+            switch destination {
+            case .cacheFolder: return (live.cacheFolder, CacheFolder.directoryPermissions, "缓存文件夹")
+            case .home: return ("~", nil, "家目录")
+            case .directory(let path): return (path, nil, path)
+            }
+        }()
         let sessions = appState.sshSessions
         let scratch = downloadDirectory
         let size = entry.size
         let transfer = Transfer(
             name: "\(entry.name) → \(live.name)", direction: .upload, total: size.map { $0 * 2 }
         )
-        run(transfer, retry: { [weak self] in self?.send(entry, to: live) }) { [weak self] source, progress in
-            let destination = await sessions.fileService(for: live, secret: secret)
-            let reference = try await Self.relay(
-                entry, from: source, to: destination, sharedRoot: root, scratch: scratch
+        run(transfer, retry: { [weak self] in
+            self?.send(entry, to: live, destination: destination)
+        }) { [weak self] source, progress in
+            let service = await sessions.fileService(for: live, secret: secret)
+            let name = try await Self.relay(
+                entry, from: source, to: service, directory: directory,
+                createWith: permissions, scratch: scratch
             ) { uploading, bytes in
                 // 进度条一半是下载、一半是上传。
                 progress(uploading ? (size ?? 0) + bytes : bytes)
             }
             await MainActor.run {
-                self?.statusMessage = "已发送到「\(live.name)」的公共文件夹:\(reference)"
+                self?.statusMessage = "已发送到「\(live.name)」的\(label):\(name)"
             }
         } onEnd: { _ in }
     }
 
     /// 中转的纯流程,只依赖两个 `RemoteFileService`,集成测试直接拿真服务器跑。
-    /// 返回对方那边的 `@shared/…` 引用。本机临时副本无论成败都删掉。
+    /// 返回对方那边实际用的文件名。本机临时副本无论成败都删掉。
     nonisolated static func relay(
         _ entry: RemoteFileEntry,
         from source: RemoteFileService,
         to destination: RemoteFileService,
-        sharedRoot: String,
+        directory: String,
+        createWith permissions: UInt32?,
         scratch: URL,
         progress: @escaping @Sendable (_ uploading: Bool, _ bytes: UInt64) -> Void
     ) async throws -> String {
         let folder = scratch.appendingPathComponent("relay-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let local = folder.appendingPathComponent(ChatAttachmentModel.sanitizedName(entry.name))
+        let local = folder.appendingPathComponent(RemoteUpload.sanitizedName(entry.name))
         try await source.download(entry.path, to: local) { progress(false, $0) }
         try Task.checkCancellation()
-        return try await ChatAttachmentModel.upload(
-            local, name: entry.name, sharedRoot: sharedRoot, service: destination
+        return try await RemoteUpload.uploadUnique(
+            local, name: entry.name, into: directory, service: destination, createWith: permissions
         ) { progress(true, $0) }
     }
 }

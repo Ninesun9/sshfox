@@ -36,17 +36,9 @@ enum RemotePath {
         return result
     }
 
-    /// 「只取不放」时这次写入要不要拦:目标落在公共文件夹(含根本身)里才拦,别处照常。
-    static func blocksSharedWrite(to target: String, sharedRealRoot: String?, readOnly: Bool) -> Bool {
-        readOnly && sharedReference(for: target, sharedRealRoot: sharedRealRoot) != nil
-    }
-
-    /// 绝对路径若落在公共文件夹(已 realpath 的根)里,换成 AI 能直接用的 `@shared/…` 引用。
-    static func sharedReference(for path: String, sharedRealRoot: String?) -> String? {
-        guard let root = sharedRealRoot else { return nil }
-        if path == root { return SharedFolder.pathPrefix }
-        guard path.hasPrefix(root + "/") else { return nil }
-        return SharedFolder.pathPrefix + "/" + path.dropFirst(root.count + 1)
+    /// `path` 是不是 `root` 本身或在它下面(都是 realpath 之后的绝对路径)。
+    static func isInside(_ path: String, root: String) -> Bool {
+        path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 
     /// 同名冲突时「保留两者」用的新名字:`a.txt` → `a (1).txt`,`a (1).txt` 也被占了就 `a (2).txt`。

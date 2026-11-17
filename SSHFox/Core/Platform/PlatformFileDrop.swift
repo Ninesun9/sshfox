@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 「把本机文件拖进来」的统一入口:文件页、Mac 右侧公共文件夹、对话输入栏都走它。
+/// 「把本机文件拖进来」的统一入口:文件页、Mac 右侧缓存文件夹、对话输入栏都走它。
 ///
 /// macOS 上不用 `dropDestination(for: URL.self)`:从访达拖进来时它经常认不出拖的是文件,
 /// 表现为没有高亮、松手文件飞回去。这里改用 `onDrop(of: [.fileURL])`,
