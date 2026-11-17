@@ -85,6 +85,10 @@ struct HostEditorView: View {
                     }
                 }
 
+                // 草稿在 onAppear 才从数据库读进来;按 id 重建这一节,让它的本地状态跟着刷新。
+                SharedFolderSettingsSection(stored: $draft.sharedFolderPath)
+                    .id(draft.id)
+
                 if !isNew {
                     Section("服务器指纹") {
                         if draft.displayFingerprints.isEmpty {
@@ -175,6 +179,11 @@ struct HostEditorView: View {
         host.hostname = host.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
         host.username = host.username.trimmingCharacters(in: .whitespacesAndNewlines)
         if host.name.trimmingCharacters(in: .whitespaces).isEmpty { host.name = host.hostname }
+
+        if let problem = SharedFolderSettingsSection.problem(in: host.sharedFolderPath) {
+            errorMessage = problem
+            return
+        }
 
         if isNew && secret.isEmpty {
             errorMessage = "请填写\(host.authMethod.displayName)。"

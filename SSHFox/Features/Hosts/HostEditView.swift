@@ -12,6 +12,7 @@ struct HostEditView: View {
     @State private var authMethod: AuthMethodKind
     @State private var secret: String = ""
     @State private var syncTasks: Bool
+    @State private var sharedFolderPath: String?
     @State private var testState: TestState = .idle
     @State private var saveError: String?
     /// 新主机「测试连接」时采到的公钥,连同当时的地址一起暂存。
@@ -44,6 +45,7 @@ struct HostEditView: View {
         _username = State(initialValue: host?.username ?? "")
         _authMethod = State(initialValue: host?.authMethod ?? .password)
         _syncTasks = State(initialValue: host?.syncsTasksToServer ?? false)
+        _sharedFolderPath = State(initialValue: host?.sharedFolderPath)
     }
 
     var body: some View {
@@ -132,6 +134,8 @@ struct HostEditView: View {
             } footer: {
                 Text("开启后,完整对话会写到这台服务器的 ~/.sshfox/tasks/,换设备连过来就能接着干。\n\n对话里有源码和命令输出——共用的机器上 root 与备份都能读到。")
             }
+
+            SharedFolderSettingsSection(stored: $sharedFolderPath)
 
             Section {
                 Button {
@@ -223,6 +227,7 @@ struct HostEditView: View {
         host.username = username
         host.authMethod = authMethod
         host.syncTasksToServer = syncTasks
+        host.sharedFolderPath = sharedFolderPath
 
         // 换了地址或端口,就不能假定还是同一台机器。沿用旧指纹的话,下次连接必然校验失败,
         // 提示又是「主机身份可能已变化,可重置指纹」——那是在教用户见到警告就点重置。
@@ -253,6 +258,10 @@ struct HostEditView: View {
 
     private func save() {
         saveError = nil
+        if let problem = SharedFolderSettingsSection.problem(in: sharedFolderPath) {
+            saveError = problem
+            return
+        }
         let host = buildHost()
         // 只比较影响连接的字段(不含指纹/时间戳),避免「仅更新展示信息」也误杀会话。
         let connectionChanged = existingHost.map {

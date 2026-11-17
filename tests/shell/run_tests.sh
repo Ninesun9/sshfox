@@ -417,6 +417,24 @@ check "kill script stops the job" 1 "$?"
 ps -eo args | grep -q '^sleep 31$'
 check "kill script stops the grandchild worker" 1 "$?"
 
+# 16. 公共文件夹:PathGuard.canonicalizeCommand(includeHome: true) + shellPathArgument。
+# `~/…` 必须写成 "$HOME"/'…' 让远端 shell 展开,第一行带回 $HOME 的真实路径(用隔离的 HOME)。
+SHOME="$ROOT/sharedhome"; mkdir -p "$SHOME/sshfox-shared"
+printf x > "$SHOME/sshfox-shared/a b'c.txt"
+ln -sfn "$SHOME" "$SHOME/tohome"
+shared_canon() { # rel-root rel-target(均为 ~/ 之后的部分,已按 shellQuoted 转义好)
+  HOME="$SHOME" sh -c "{ realpath \"\$HOME\" 2>/dev/null || echo __SSHFOX_UNRESOLVED__; { realpath \"\$HOME\"/$1 2>/dev/null || echo __SSHFOX_UNRESOLVED__; realpath \"\$HOME\"/$2 2>/dev/null || echo __SSHFOX_UNRESOLVED__; }; }"
+}
+REAL_SHOME=$(realpath "$SHOME")
+out=$(shared_canon "'sshfox-shared'" "'sshfox-shared/a b'\\''c.txt'")
+check "shared canonicalize returns three lines" 3 "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+check "shared canonicalize first line is HOME" "$REAL_SHOME" "$(printf '%s\n' "$out" | head -1)"
+check "shared canonicalize expands tilde root" "$REAL_SHOME/sshfox-shared" "$(printf '%s\n' "$out" | sed -n 2p)"
+check "shared canonicalize keeps quotes and spaces" "$REAL_SHOME/sshfox-shared/a b'c.txt" "$(printf '%s\n' "$out" | sed -n 3p)"
+# 根是指向家目录的链接:真实路径等于第一行,App 端据此拒绝(SharedFolder.isAcceptableCanonicalRoot)
+out=$(shared_canon "'tohome'" "'tohome/x'")
+check "shared root symlink to home resolves to HOME" "$REAL_SHOME" "$(printf '%s\n' "$out" | sed -n 2p)"
+
 echo ""
 echo "=== $PASS passed, $FAIL failed ==="
 rm -rf "$ROOT"

@@ -3,6 +3,9 @@ import SwiftUI
 /// 一个窗口:左侧主机与任务,中间标签栏 + 当前标签页的分屏,右侧备忘录 / 剪贴板 / 片段面板。
 struct MainWindowView: View {
     @EnvironmentObject private var hosts: HostStore
+    @EnvironmentObject private var appState: AppState
+    /// 文件管理窗口(SFTP)。和 iPhone 共用 `FileBrowserView`,这里只是开个 sheet。
+    @State private var browsingFiles: FileBrowseTarget?
     @EnvironmentObject private var db: AppDatabase
     @EnvironmentObject private var memos: MemoStore
     @StateObject private var workspace: TerminalWorkspace
@@ -44,6 +47,9 @@ struct MainWindowView: View {
                             memoHostOverride = hostID
                             toolPanelTab = .memos
                             showsToolPanel = true
+                        },
+                        onBrowseFiles: { host, start in
+                            browsingFiles = FileBrowseTarget(host: host, start: start)
                         },
                         onNewTask: { showsNewTask = true },
                         onDeleteTask: { pendingTaskDeletion = $0 }
@@ -100,6 +106,12 @@ struct MainWindowView: View {
         .onDisappear { workspace.closeAll() }
         .sheet(item: $editingHost) { target in
             HostEditorView(target: target)
+        }
+        .sheet(item: $browsingFiles) { target in
+            NavigationStack {
+                FileBrowserView(host: target.host, appState: appState, start: target.start)
+            }
+            .frame(minWidth: 640, idealWidth: 720, minHeight: 520, idealHeight: 640)
         }
         .sheet(isPresented: $showsImport) {
             SSHConfigImportView()
@@ -306,4 +318,11 @@ private struct EmptyActionCard: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
     }
+}
+
+/// 文件管理 sheet 的目标。
+private struct FileBrowseTarget: Identifiable {
+    let id = UUID()
+    let host: SSHHost
+    let start: FileBrowserModel.Start
 }

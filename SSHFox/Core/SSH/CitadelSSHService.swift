@@ -25,7 +25,7 @@ import Crypto
 ///
 /// 断线策略:命令执行抛出连接类错误时,自动丢弃失效的 client,
 /// 下一次调用会重新建立连接(不自动重试当前命令,避免非幂等命令重复执行)。
-final class CitadelSSHService: SSHService, @unchecked Sendable {
+final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendable {
     let host: SSHHost
     private let secret: String
     private let onHostKeyCaptured: ((UUID, [HostKeyUtil.ParsedKey]) -> Void)?
@@ -39,6 +39,18 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     /// 正在建立中的连接。并发调用共享同一个 Task,避免建出两条连接、泄漏其中一条。
     private var execConnectTask: Task<SSHClient, Error>?
     private var terminalConnectTask: Task<SSHClient, Error>?
+    /// 文件管理(SFTP)用的连接,第三条,同样独立。
+    ///
+    /// 不复用 exec:命令超时要 `close()` exec 连接才能解除 NIO 阻塞(见类型注释),
+    /// 跑在上面的上传/下载会被一起掐断。传一个 200MB 的日志可能要几分钟,
+    /// 不能因为 AI 那边某条命令超时就前功尽弃。
+    private var filesClient: SSHClient?
+    private var filesConnectTask: Task<SSHClient, Error>?
+    private var sftp: SFTPClient?
+    private var sftpOpenTask: Task<SFTPClient, Error>?
+    /// 当前 SFTP 会话上列过几次目录、有几个传输在进行。见 `recycleSFTPIfNeeded`。
+    private var sftpListingCount = 0
+    private var activeTransfers = 0
     /// 本 service 自己在 TOFU 时采到的公钥。
     ///
     /// `host` 是构造时的快照,采到指纹后不会跟着变。不记在这里的话,同一个 service
@@ -66,6 +78,7 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     private enum ChannelKind {
         case exec
         case terminal
+        case files
     }
 
     /// 取得(必要时建立)指定用途的连接。
@@ -105,24 +118,34 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     // MARK: 连接状态存取(全部要求已持有 lock)
 
     private func clientLocked(_ kind: ChannelKind) -> SSHClient? {
-        kind == .exec ? execClient : terminalClient
+        switch kind {
+        case .exec: return execClient
+        case .terminal: return terminalClient
+        case .files: return filesClient
+        }
     }
 
     private func setClientLocked(_ client: SSHClient?, for kind: ChannelKind) {
         switch kind {
         case .exec: execClient = client
         case .terminal: terminalClient = client
+        case .files: filesClient = client
         }
     }
 
     private func connectTaskLocked(_ kind: ChannelKind) -> Task<SSHClient, Error>? {
-        kind == .exec ? execConnectTask : terminalConnectTask
+        switch kind {
+        case .exec: return execConnectTask
+        case .terminal: return terminalConnectTask
+        case .files: return filesConnectTask
+        }
     }
 
     private func setConnectTaskLocked(_ task: Task<SSHClient, Error>?, for kind: ChannelKind) {
         switch kind {
         case .exec: execConnectTask = task
         case .terminal: terminalConnectTask = task
+        case .files: filesConnectTask = task
         }
     }
 
@@ -306,7 +329,7 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
     /// 而那一页的原则是一个网络请求都不发。网络中断后这里可能仍返回 true,
     /// 直到下一次命令失败触发 `dropClient`。文案因此用「已连接」而不是「在线」。
     var hasLiveConnection: Bool {
-        lock.withLock { execClient != nil || terminalClient != nil }
+        lock.withLock { execClient != nil || terminalClient != nil || filesClient != nil }
     }
 
     private func dropClient(_ kind: ChannelKind, ifIdentityMatches client: SSHClient?) {
@@ -523,10 +546,311 @@ final class CitadelSSHService: SSHService, @unchecked Sendable {
             terminalConnectTask = nil
             return snapshot
         }
+        let (files, filesTask, sftpSession, sftpTask) = lock.withLock {
+            let snapshot = (filesClient, filesConnectTask, sftp, sftpOpenTask)
+            filesClient = nil
+            filesConnectTask = nil
+            sftp = nil
+            sftpOpenTask = nil
+            sftpListingCount = 0
+            return snapshot
+        }
         execTask?.cancel()
         terminalTask?.cancel()
+        filesTask?.cancel()
+        sftpTask?.cancel()
         try? await exec?.close()
         try? await terminal?.close()
+        try? await sftpSession?.close()
+        try? await files?.close()
+    }
+
+    // MARK: - 文件管理(SFTP)
+
+    /// 每个 SFTP 会话最多列多少次目录就换一个新会话。
+    ///
+    /// Citadel 0.12 的 `listDirectory` 打开目录句柄后**从不关闭**,服务器上的
+    /// sftp-server 进程每列一次就多占一个文件描述符;文件页每几秒刷新一次的话,
+    /// 一小时就能撞上 `ulimit -n`(常见 1024),之后整个 SFTP 会话报错。
+    /// 关掉 SFTP 通道会让 sftp-server 进程退出、句柄全部释放,而重开一个通道
+    /// 只是在现有 SSH 连接上多一次往返。Citadel 修好之后可以删掉这套计数。
+    private static let listingsPerSFTPSession = 64
+
+    private func sftpClient() async throws -> SFTPClient {
+        enum Acquisition {
+            case ready(SFTPClient)
+            case pending(Task<SFTPClient, Error>)
+        }
+        let acquisition: Acquisition = lock.withLock {
+            if let existing = sftp, existing.isActive { return .ready(existing) }
+            sftp = nil
+            if let inflight = sftpOpenTask { return .pending(inflight) }
+            let task = Task { try await self.openSFTPSession() }
+            sftpOpenTask = task
+            return .pending(task)
+        }
+        switch acquisition {
+        case .ready(let client): return client
+        case .pending(let task): return try await task.value
+        }
+    }
+
+    private func openSFTPSession() async throws -> SFTPClient {
+        defer { lock.withLock { sftpOpenTask = nil } }
+        let client = try await connectedClient(for: .files)
+        do {
+            let session = try await client.openSFTP()
+            if Task.isCancelled {
+                try? await session.close()
+                throw CancellationError()
+            }
+            lock.withLock {
+                sftp = session
+                sftpListingCount = 0
+            }
+            return session
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // SSH 连接是好的,只是开不出 SFTP 通道——最常见的原因是服务器没配 sftp 子系统。
+            throw RemoteFileError.operationFailed(
+                "无法打开 SFTP 会话。服务器可能没有启用 SFTP"
+                + "(sshd_config 里的 Subsystem sftp)。原始错误:\(String(describing: error))"
+            )
+        }
+    }
+
+    /// 列目录次数到上限、且没有传输在进行时,关掉当前 SFTP 会话,下次用时重开。
+    private func recycleSFTPIfNeeded() {
+        let stale: SFTPClient? = lock.withLock {
+            guard sftpListingCount >= Self.listingsPerSFTPSession, activeTransfers == 0 else {
+                return nil
+            }
+            let old = sftp
+            sftp = nil
+            sftpListingCount = 0
+            return old
+        }
+        if let stale { Task { try? await stale.close() } }
+    }
+
+    /// 传输层故障:丢掉 SFTP 会话与它底下的连接。
+    private func dropFiles(_ session: SFTPClient) {
+        let client: SSHClient? = lock.withLock {
+            guard sftp === session else { return nil }
+            sftp = nil
+            let old = filesClient
+            filesClient = nil
+            return old
+        }
+        Task {
+            try? await session.close()
+            try? await client?.close()
+        }
+    }
+
+    /// 服务器明确拒绝的操作 → `RemoteFileError`;其余返回 nil,当传输故障处理。
+    private static func fileError(_ error: Error, path: String) -> RemoteFileError? {
+        let status: SFTPMessage.Status
+        if let direct = error as? SFTPMessage.Status {
+            status = direct
+        } else if case SFTPError.errorStatus(let wrapped) = error {
+            status = wrapped
+        } else {
+            return nil
+        }
+        switch status.errorCode {
+        case .noSuchFile: return .notFound(path)
+        case .permissionDenied: return .permissionDenied(path)
+        case .noConnection, .connectionLost: return nil
+        default:
+            let message = status.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .operationFailed(message.isEmpty ? status.errorCode.debugDescription : message)
+        }
+    }
+
+    private func withSFTP<T>(
+        _ path: String, _ body: (SFTPClient) async throws -> T
+    ) async throws -> T {
+        let session = try await sftpClient()
+        do {
+            return try await body(session)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as RemoteFileError {
+            throw error
+        } catch {
+            if let mapped = Self.fileError(error, path: path) { throw mapped }
+            dropFiles(session)
+            throw RemoteFileError.connectionLost(String(describing: error))
+        }
+    }
+
+    private static func sftpPath(_ path: String) -> String {
+        let converted = SharedFolder.sftpPath(path)
+        return converted.isEmpty ? "." : converted
+    }
+
+    func realPath(_ path: String) async throws -> String {
+        try await withSFTP(path) { try await $0.getRealPath(atPath: Self.sftpPath(path)) }
+    }
+
+    func listDirectory(_ path: String) async throws -> [RemoteFileEntry] {
+        recycleSFTPIfNeeded()
+        let entries = try await withSFTP(path) { session -> [RemoteFileEntry] in
+            let directory = try await session.getRealPath(atPath: Self.sftpPath(path))
+            let names = try await session.listDirectory(atPath: directory)
+            return names.flatMap(\.components)
+                .filter { $0.filename != "." && $0.filename != ".." }
+                .map { component in
+                    let attributes = component.attributes
+                    return RemoteFileEntry(
+                        name: component.filename,
+                        path: RemoteFileEntry.join(directory, component.filename),
+                        kind: RemoteFileEntry.kind(fromPermissions: attributes.permissions),
+                        size: attributes.size,
+                        modifiedAt: attributes.accessModificationTime?.modificationTime,
+                        permissions: attributes.permissions
+                    )
+                }
+        }
+        lock.withLock { sftpListingCount += 1 }
+        return entries
+    }
+
+    func itemKind(_ path: String) async throws -> RemoteFileEntry.Kind {
+        try await withSFTP(path) { session in
+            // stat 跟随符号链接,正好是「点进一个链接」时想知道的。
+            let attributes = try await session.getAttributes(at: Self.sftpPath(path))
+            return RemoteFileEntry.kind(fromPermissions: attributes.permissions)
+        }
+    }
+
+    func exists(_ path: String) async throws -> Bool {
+        do {
+            _ = try await itemKind(path)
+            return true
+        } catch RemoteFileError.notFound {
+            return false
+        }
+    }
+
+    /// 单次读写的块大小。OpenSSH 新版 sftp-server 一次最多回 256KB,老版本 64KB;
+    /// 回得少也没关系,按实际收到的字节数推进偏移。
+    private static let transferChunk = 256 * 1024
+
+    private func beginTransfer() { lock.withLock { activeTransfers += 1 } }
+    private func endTransfer() { lock.withLock { activeTransfers -= 1 } }
+
+    func download(
+        _ remotePath: String, to localURL: URL,
+        progress: @escaping @Sendable (UInt64) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        try? fm.removeItem(at: localURL)
+        guard fm.createFile(atPath: localURL.path, contents: nil) else {
+            throw RemoteFileError.operationFailed("无法在本机创建临时文件。")
+        }
+        beginTransfer()
+        defer { endTransfer() }
+        do {
+            let output = try FileHandle(forWritingTo: localURL)
+            defer { try? output.close() }
+            try await withSFTP(remotePath) { session in
+                try await session.withFile(filePath: Self.sftpPath(remotePath), flags: .read) { file in
+                    var offset: UInt64 = 0
+                    while true {
+                        try Task.checkCancellation()
+                        var chunk = try await file.read(from: offset, length: UInt32(Self.transferChunk))
+                        guard chunk.readableBytes > 0,
+                              let bytes = chunk.readBytes(length: chunk.readableBytes)
+                        else { break }
+                        try output.write(contentsOf: bytes)
+                        offset += UInt64(bytes.count)
+                        progress(offset)
+                    }
+                }
+            }
+        } catch {
+            // 半截的文件比没有更糟——用户可能当它是完整的去打开。
+            try? fm.removeItem(at: localURL)
+            throw error
+        }
+    }
+
+    func upload(
+        from localURL: URL, to remotePath: String, overwrite: Bool,
+        progress: @escaping @Sendable (UInt64) -> Void
+    ) async throws {
+        let target = Self.sftpPath(remotePath)
+        let targetExists = try await exists(remotePath)
+        if targetExists, !overwrite { throw RemoteFileError.alreadyExists(remotePath) }
+
+        // 新文件先写到同目录下的临时名、传完再改名:公共文件夹里的东西随时可能被
+        // AI 读,不能让它读到一个传了一半的文件。
+        // 覆盖已有文件则直接截断写入——改名会丢掉原文件的权限与属主(同硬约束 8 的理由)。
+        let parent = (target as NSString).deletingLastPathComponent
+        let name = (target as NSString).lastPathComponent
+        let staging = targetExists
+            ? target
+            : (parent.isEmpty ? "" : parent + "/") + ".\(name).sshfox-part-\(Self.makeNonce())"
+        let flags: SFTPOpenFileFlags = targetExists ? [.write, .truncate] : [.write, .create, .forceCreate]
+
+        let input = try FileHandle(forReadingFrom: localURL)
+        defer { try? input.close() }
+        beginTransfer()
+        defer { endTransfer() }
+
+        do {
+            try await withSFTP(remotePath) { session in
+                try await session.withFile(filePath: staging, flags: flags) { file in
+                    var offset: UInt64 = 0
+                    while true {
+                        try Task.checkCancellation()
+                        guard let data = try input.read(upToCount: Self.transferChunk), !data.isEmpty else {
+                            break
+                        }
+                        try await file.write(ByteBuffer(bytes: data), at: offset)
+                        offset += UInt64(data.count)
+                        progress(offset)
+                    }
+                }
+                if staging != target {
+                    try await session.rename(at: staging, to: target)
+                }
+            }
+        } catch {
+            if staging != target {
+                // 尽力清理临时文件;连接断了就清不掉,它以 `.` 开头、名字里带 sshfox-part,不会被误认。
+                try? await withSFTP(staging) { try await $0.remove(at: staging) }
+            }
+            throw error
+        }
+    }
+
+    func createDirectory(_ path: String, permissions: UInt32?) async throws {
+        var attributes = SFTPFileAttributes.none
+        attributes.permissions = permissions
+        try await withSFTP(path) {
+            try await $0.createDirectory(atPath: Self.sftpPath(path), attributes: attributes)
+        }
+    }
+
+    func remove(_ path: String, isDirectory: Bool) async throws {
+        try await withSFTP(path) { session in
+            if isDirectory {
+                try await session.rmdir(at: Self.sftpPath(path))
+            } else {
+                try await session.remove(at: Self.sftpPath(path))
+            }
+        }
+    }
+
+    func rename(_ path: String, to newPath: String) async throws {
+        if try await exists(newPath) { throw RemoteFileError.alreadyExists(newPath) }
+        try await withSFTP(path) {
+            try await $0.rename(at: Self.sftpPath(path), to: Self.sftpPath(newPath))
+        }
     }
 }
 
@@ -592,6 +916,13 @@ actor SSHSessionManager {
             result.insert(id)
         }
         return result
+    }
+
+    /// 文件管理用的服务。与 AI / 终端共用同一个按主机缓存的 service(同样的凭据比对与失效规则),
+    /// 但内部走自己的第三条连接。
+    func fileService(for host: SSHHost, secret: String) -> RemoteFileService {
+        // `service(for:)` 只会造出 CitadelSSHService,这里的强转不会失败。
+        service(for: host, secret: secret) as! CitadelSSHService
     }
 
     func dropSession(hostID: UUID) async {

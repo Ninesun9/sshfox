@@ -49,6 +49,10 @@ struct SSHHost: Codable, Identifiable, Hashable {
 
     var syncsTasksToServer: Bool { syncTasksToServer ?? false }
 
+    /// 公共文件夹位置。nil 或空串 = 关闭(默认),否则是 `~/…` 或绝对路径。见 `SharedFolder`。
+    /// Optional 同样是为了老数据能解码。
+    var sharedFolderPath: String?
+
     /// 连接时应当强校验的公钥集合(自动兼容旧的单 key 数据)。
     var trustedPublicKeys: [String] {
         if let hostPublicKeys, !hostPublicKeys.isEmpty { return hostPublicKeys }
