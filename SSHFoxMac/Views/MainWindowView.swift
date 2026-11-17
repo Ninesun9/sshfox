@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 一个窗口:左侧主机与任务,中间标签栏 + 当前标签页的分屏,右侧备忘录 / 剪贴板 / 片段面板。
+/// 一个窗口:左侧主机与任务,中间标签栏 + 当前标签页的分屏,右侧目录树 / 公共文件夹 / 剪贴板等三段面板。
 struct MainWindowView: View {
     @EnvironmentObject private var hosts: HostStore
     @EnvironmentObject private var appState: AppState
@@ -18,7 +18,7 @@ struct MainWindowView: View {
 
     @State private var showsToolPanel = false
     @State private var showsSidebar = true
-    @State private var toolPanelTab: ToolPanelTab = .memos
+    @State private var toolPanelTab: ToolPanelTab = .clipboard
     @State private var memoHostOverride: UUID?
 
     init(hosts: HostStore) {
@@ -82,7 +82,10 @@ struct MainWindowView: View {
                         workspace: workspace,
                         tab: $toolPanelTab,
                         memoHostOverride: $memoHostOverride,
-                        headerHeight: barHeight
+                        headerHeight: barHeight,
+                        onBrowseFiles: { host, start in
+                            browsingFiles = FileBrowseTarget(host: host, start: start)
+                        }
                     )
                     .frame(width: MacStyle.toolPanelWidth)
                     .transition(.move(edge: .trailing))

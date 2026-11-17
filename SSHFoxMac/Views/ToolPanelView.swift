@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 右侧工具面板:备忘录 / 剪贴板历史 / 常用片段。
+/// 右侧面板:目录树 / 公共文件夹 / (剪贴板 · 备忘录 · 片段)三段。
 enum ToolPanelTab: String, CaseIterable, Identifiable {
     case memos, clipboard, snippets
     var id: String { rawValue }
@@ -21,8 +21,58 @@ struct ToolPanelView: View {
     @Binding var memoHostOverride: UUID?
     /// 与顶栏同高,三栏的上沿对齐成一条线。
     var headerHeight: CGFloat = MacStyle.minimumBarHeight
+    /// 「在文件管理中打开」:弹出完整的文件管理窗口。
+    var onBrowseFiles: (SSHHost, FileBrowserModel.Start) -> Void = { _, _ in }
 
+    @EnvironmentObject private var hosts: HostStore
+    @EnvironmentObject private var appState: AppState
+    @StateObject private var files = FilePanelState()
+    /// 目录树 / 公共文件夹显示哪台服务器。手动选、按设备记住;空串 = 不显示(不建文件连接)。
+    @AppStorage("filePanel.hostID") private var fileHostID = ""
+
+    /// 三段:目录树 | 公共文件夹 | 剪贴板·备忘录·片段。段间可拖动调整高度。
     var body: some View {
+        VStack(spacing: 0) {
+            FilePanelHostBar(hostID: $fileHostID, height: headerHeight)
+            Hairline()
+            VSplitView {
+                if let host = selectedHost {
+                    let models = files.models(for: host, appState: appState)
+                    RemoteTreeSection(model: models.tree) { onBrowseFiles(host, $0) }
+                        .id(host.id)
+                        .frame(minHeight: 96, idealHeight: 280, maxHeight: .infinity)
+                    SharedFolderPanelSection(model: models.shared) { onBrowseFiles(host, $0) }
+                        .id(host.id)
+                        .frame(minHeight: 80, idealHeight: 180, maxHeight: .infinity)
+                } else {
+                    Text(hosts.hosts.isEmpty
+                         ? "添加服务器后,可以在这里看它的目录和公共文件夹。"
+                         : "在上方选择一台服务器,这里显示它的目录树和公共文件夹。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, minHeight: 60, idealHeight: 80, maxHeight: .infinity)
+                }
+                toolSection
+                    .frame(minHeight: 140, idealHeight: 300, maxHeight: .infinity)
+            }
+        }
+        .frame(minWidth: 260)
+        .background(Palette.chrome)
+        .onChange(of: hosts.hosts.map(\.id)) { _, ids in
+            files.prune(keeping: Set(ids))
+            if !fileHostID.isEmpty, !ids.contains(where: { $0.uuidString == fileHostID }) {
+                fileHostID = ""
+            }
+        }
+    }
+
+    private var selectedHost: SSHHost? {
+        hosts.hosts.first { $0.id.uuidString == fileHostID }
+    }
+
+    private var toolSection: some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
                 ForEach(ToolPanelTab.allCases) { item in
@@ -31,8 +81,7 @@ struct ToolPanelView: View {
                 Spacer()
             }
             .padding(.horizontal, 8)
-            .frame(height: headerHeight)
-            .background(Color.clear.windowDragArea())
+            .frame(height: 30)
             Hairline()
 
             switch tab {
@@ -44,8 +93,6 @@ struct ToolPanelView: View {
                 SnippetPanel(workspace: workspace)
             }
         }
-        .frame(minWidth: 260)
-        .background(Palette.chrome)
     }
 }
 

@@ -85,6 +85,9 @@ final class ChatAttachmentModel: ObservableObject {
             return "附件会放进这台服务器的公共文件夹,再让 AI 用 @shared/文件名 去读。"
                 + "「\(host.name)」还没有开启公共文件夹,可以在服务器的连接设置里打开。"
         }
+        if SharedFolder.isReadOnlyOnThisDevice {
+            return "附件要上传到公共文件夹。" + SharedFolder.readOnlyNotice
+        }
         return nil
     }
 

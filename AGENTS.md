@@ -104,6 +104,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    - 写入公共文件夹的审批卡片最前面带 `AgentRuntime.sharedWriteNotice`：别的任务能读到、读取不需审批。
    - 公共文件夹设置固化在 runtime 的 `ToolContext` 里，`TaskChatViewModel` 在 send 前比较 `runtimeBuiltWithShared`，变了就重建——否则用户关掉之后 AI 照样能读。
    - **对话附件**（`Features/Files/ChatAttachments.swift`，输入栏的回形针 / 拖到输入栏）把文件传进公共文件夹根，发送时在消息末尾附 `@shared/…` 清单，AI 用现有文件工具去读。三条约束：公共文件夹没开时**只解释、不替用户打开**（那等于替用户扩大 AI 的可读范围）；同名一律改名、**永不覆盖**（里面可能是别的任务的产出）；还有附件在传时禁用发送（否则消息里少一个引用，用户却以为带上了）。AI 读不了图片内容，照片附件只能被它拿去用（复制、处理），文案不要暗示它「看得到」。
+   - **「只取不放」**（`SharedFolder.isReadOnlyOnThisDevice`，按设备存在 UserDefaults，不进备份）：开启后这台设备只能从公共文件夹下载 / 拖出，上传、拖入、建目录、改名、删除、对话附件全部不可用。拦截在 `FileBrowserModel` 各写入入口（`RemotePath.blocksSharedWrite`），UI 只是把按钮藏起来——不要只靠藏按钮。它**只约束人在 UI 上的操作**，AI 写入公共文件夹照旧逐次审批。
 
 
 6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。
@@ -160,6 +161,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    - 终端视图归 `TerminalPane` 所有,`NSViewRepresentable` 只负责挂载。本地 shell 关闭发 `SIGHUP`(交互式 shell 忽略 SIGTERM)。SSH 窗格的 OSC 52 默认关,本地窗格不拦。
    - 往终端送文本统一走 `TerminalPane.paste`:括号粘贴模式下包 `ESC[200~…ESC[201~`,只有「片段 → 运行」才补回车。
    - 剪贴板历史**只记文本**,跳过 `org.nspasteboard.ConcealedType` 等敏感标记;**未置顶的只在内存**,置顶的才写盘。不要改成默认落盘——终端里复制的常是 token 和连接串。删主机时它的备忘转为全局,不跟着删。
+   - **右侧面板三段**(`ToolPanelView`,`VSplitView` 可拖高度):目录树 | 公共文件夹 | 剪贴板·备忘录·片段。前两段的主机由面板顶部下拉**手动选**(`@AppStorage("filePanel.hostID")`,默认不选),不跟随标签页;不选就不建 SFTP 连接。模型按主机缓存在 `FilePanelState`,切走再切回保留传输与展开状态。目录树只在展开时列子目录、刷新只重列展开着的节点,**不轮询、不顺手扫整棵树**(硬约束 6c)。公共文件夹段不往根以上走。
    - **整窗深色、隐藏标题栏**:配色集中在 `SSHFoxMac/Views/MacStyle.swift` 的 `Palette`(从 `TerminalTheme.background` 推出),Mac 的 `Color(.secondarySystemBackground)` 等也映射到同一色系。三栏自己排,不用 `NavigationSplitView` 与窗口 `.toolbar`——加任何窗口工具栏项都会把标题栏撑回来、和顶栏的标签打架;隐藏标题栏后空白处要拖窗口,用 `.windowDragArea()`。
    - 数据目录是 `Application Support/<bundle id>/sshfox-db`(`JSONStore` 的 `#if os(macOS)` 分支,不碰 `~/Documents`,否则会触发系统授权弹窗)。
 

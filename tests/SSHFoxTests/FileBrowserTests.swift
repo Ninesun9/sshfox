@@ -33,6 +33,19 @@ final class FileBrowserTests: XCTestCase {
         XCTAssertNil(RemotePath.sharedReference(for: root + "/x", sharedRealRoot: nil))
     }
 
+    func testReadOnlyBlocksOnlyWritesIntoSharedFolder() {
+        let root = "/home/dev/sshfox-shared"
+        // 只取不放:根本身(新建文件夹、上传到根)和里面任何位置都拦。
+        XCTAssertTrue(RemotePath.blocksSharedWrite(to: root, sharedRealRoot: root, readOnly: true))
+        XCTAssertTrue(RemotePath.blocksSharedWrite(to: root + "/a/b.txt", sharedRealRoot: root, readOnly: true))
+        // 公共文件夹以外照常可写,包括名字前缀相同的兄弟目录。
+        XCTAssertFalse(RemotePath.blocksSharedWrite(to: "/home/dev/project/x", sharedRealRoot: root, readOnly: true))
+        XCTAssertFalse(RemotePath.blocksSharedWrite(to: root + "-old/x", sharedRealRoot: root, readOnly: true))
+        // 没开只取不放、或公共文件夹关着(根未知)时不拦。
+        XCTAssertFalse(RemotePath.blocksSharedWrite(to: root + "/a", sharedRealRoot: root, readOnly: false))
+        XCTAssertFalse(RemotePath.blocksSharedWrite(to: root + "/a", sharedRealRoot: nil, readOnly: true))
+    }
+
     func testUniqueName() {
         XCTAssertEqual(RemotePath.uniqueName("a.txt", existing: []), "a.txt")
         XCTAssertEqual(RemotePath.uniqueName("a.txt", existing: ["a.txt"]), "a (1).txt")

@@ -100,6 +100,29 @@ final class FileBrowserModel: ObservableObject {
 
     var hasActiveTransfers: Bool { !transfers.isEmpty }
 
+    /// 当前目录在公共文件夹里,且这台设备设成了「只取不放」。UI 据此藏起上传 / 新建 / 改名 / 删除;
+    /// 真正的拦截在各操作入口(`blockedBySharedReadOnly`),不依赖 UI 藏得全不全。
+    var sharedWritesBlocked: Bool { SharedFolder.isReadOnlyOnThisDevice && isInSharedFolder }
+
+    private func blockedBySharedReadOnly(_ target: String) -> Bool {
+        guard RemotePath.blocksSharedWrite(
+            to: target, sharedRealRoot: sharedRealRoot, readOnly: SharedFolder.isReadOnlyOnThisDevice
+        ) else { return false }
+        errorMessage = SharedFolder.readOnlyNotice
+        return true
+    }
+
+    /// 列某个目录但不切换当前目录——给目录树展开子节点用。失败时记下错误并返回 nil。
+    func children(of directory: String) async -> [RemoteFileEntry]? {
+        do {
+            let list = try await fileService().listDirectory(directory)
+            return RemoteFileEntry.sorted(showHidden ? list : list.filter { !$0.isHidden })
+        } catch {
+            handle(error)
+            return nil
+        }
+    }
+
     // MARK: - 连接
 
     private func fileService() async throws -> RemoteFileService {
@@ -295,6 +318,7 @@ final class FileBrowserModel: ObservableObject {
     /// 从「文件」选回来的 URL。先查同名,有冲突就交给用户决定。
     func upload(_ urls: [URL]) {
         guard let destination = path, !urls.isEmpty else { return }
+        if blockedBySharedReadOnly(destination) { return }
         let folders = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
         if !folders.isEmpty {
             errorMessage = "暂不支持上传文件夹(\(folders.map(\.lastPathComponent).joined(separator: "、")))。"
@@ -393,6 +417,7 @@ final class FileBrowserModel: ObservableObject {
 
     func createFolder(named name: String) async {
         guard let path else { return }
+        if blockedBySharedReadOnly(path) { return }
         if let problem = RemotePath.nameProblem(name) {
             errorMessage = problem
             return
@@ -414,6 +439,7 @@ final class FileBrowserModel: ObservableObject {
         }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed != entry.name else { return }
+        if blockedBySharedReadOnly(entry.path) { return }
         do {
             try await fileService().rename(entry.path, to: RemoteFileEntry.join(path, trimmed))
             await refresh()
@@ -423,6 +449,7 @@ final class FileBrowserModel: ObservableObject {
     }
 
     func delete(_ entry: RemoteFileEntry) async {
+        if blockedBySharedReadOnly(entry.path) { return }
         do {
             try await fileService().remove(entry.path, isDirectory: entry.isDirectory)
             await refresh()

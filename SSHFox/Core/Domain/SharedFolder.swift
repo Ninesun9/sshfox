@@ -25,6 +25,16 @@ enum SharedFolder {
     /// 默认 umask 建出来的 0755 会让别人读到你传给 AI 的日志和截图。
     static let directoryPermissions: UInt32 = 0o700
 
+    /// 「这台设备只取不放」:开启后在本机上只能从公共文件夹下载 / 拖出,
+    /// 不能上传、拖入、建目录、改名、删除,对话附件也不可用。按设备存(UserDefaults),
+    /// 不进备份、不随主机走——同一台服务器,手机上可以往里放,这台 Mac 只取。
+    /// 只约束人在 UI 上的操作;AI 写入公共文件夹仍然逐次走审批(硬约束 4)。
+    static let readOnlyDefaultsKey = "sharedFolder.readOnlyOnThisDevice"
+    static var isReadOnlyOnThisDevice: Bool {
+        UserDefaults.standard.bool(forKey: readOnlyDefaultsKey)
+    }
+    static let readOnlyNotice = "这台设备设置为公共文件夹「只取不放」,不能往里上传或修改。可以在右侧公共文件夹面板的菜单里关掉。"
+
     /// 不能直接当公共文件夹的系统目录。它们的**子目录**可以(比如 `/srv/team`),
     /// 本身不行:整个 `/etc`、`/home` 被 AI 自动读取,和拆掉沙盒没有区别。
     static let systemDirectories: Set<String> = [
