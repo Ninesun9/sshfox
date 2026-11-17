@@ -253,6 +253,42 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(left, [], "取消后不能留下目标文件或临时文件")
     }
 
+    // MARK: - 对话附件
+
+    /// 公共文件夹不存在时先建(0700),同名不覆盖、自动改名,预留名字也要避开。
+    func testAttachmentUploadCreatesFolderAndNeverOverwrites() async throws {
+        let shared = base + "/drop/inner"
+        let first = try await ChatAttachmentModel.upload(
+            try localFile(Data("one".utf8)), name: "log.txt", sharedRoot: shared, service: service
+        ) { _ in }
+        XCTAssertEqual(first, "@shared/log.txt")
+        let created = try await service.listDirectory(base).first { $0.name == "drop" }
+        XCTAssertEqual(created.flatMap(\.permissions).map { $0 & 0o777 }, 0o700)
+
+        let second = try await ChatAttachmentModel.upload(
+            try localFile(Data("two".utf8)), name: "log.txt", sharedRoot: shared, service: service
+        ) { _ in }
+        XCTAssertEqual(second, "@shared/log (1).txt")
+
+        let third = try await ChatAttachmentModel.upload(
+            try localFile(Data("three".utf8)), name: "log.txt", sharedRoot: shared, service: service,
+            reserved: ["log (2).txt"]
+        ) { _ in }
+        XCTAssertEqual(third, "@shared/log (3).txt")
+
+        // 第一份内容没被覆盖。
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-att-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: target) }
+        try await service.download(shared + "/log.txt", to: target) { _ in }
+        XCTAssertEqual(String(decoding: try Data(contentsOf: target), as: UTF8.self), "one")
+
+        // 引用能被 PathGuard 解析回刚传的文件。
+        let guardWithShared = PathGuard(workspaceRoot: "/nonexistent-workspace", sharedRoot: shared)
+        let resolved = try await guardWithShared.resolveCanonical(second, ssh: service)
+        XCTAssertTrue(resolved.hasSuffix("/drop/inner/log (1).txt"))
+    }
+
     // MARK: - 公共文件夹解析(exec 连接,真实 shell)
 
     func testSharedFolderCanonicalizationOnRealShell() async throws {
