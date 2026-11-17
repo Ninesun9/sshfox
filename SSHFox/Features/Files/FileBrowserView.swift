@@ -51,6 +51,20 @@ struct FileBrowserView: View {
                 }
             }
 
+            if let status = model.statusMessage {
+                Section {
+                    HStack(alignment: .top) {
+                        Label(status, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button("关闭") { model.statusMessage = nil }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                    }
+                }
+            }
+
             if !model.transfers.isEmpty {
                 Section("传输") {
                     ForEach(model.transfers) { transfer in
@@ -332,6 +346,19 @@ struct FileBrowserView: View {
                 model.download(entry, intent: .export)
             } label: {
                 Label("保存到…", systemImage: "square.and.arrow.down")
+            }
+            if !SharedFolder.isReadOnlyOnThisDevice {
+                let targets = model.sendTargets
+                Menu {
+                    if targets.isEmpty {
+                        Text("其他服务器都没有开启公共文件夹")
+                    }
+                    ForEach(targets) { target in
+                        Button(target.name) { model.send(entry, to: target) }
+                    }
+                } label: {
+                    Label("发送到另一台服务器", systemImage: "paperplane")
+                }
             }
         }
         Button {

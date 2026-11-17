@@ -247,4 +247,18 @@ final class SharedFolderTests: XCTestCase {
         host.sharedFolderPath = ""
         XCTAssertFalse(SystemPrompt.build(workspace: ws, host: host).contains("@shared"))
     }
+
+    func testSendTargetsExcludeSelfAndDisabledSortedByName() {
+        var me = SSHHost(name: "me", hostname: "h", username: "u")
+        me.sharedFolderPath = "~/sshfox-shared"
+        var beta = SSHHost(name: "beta", hostname: "h2", username: "u")
+        beta.sharedFolderPath = "~/sshfox-shared"
+        var alpha = SSHHost(name: "Alpha", hostname: "h3", username: "u")
+        alpha.sharedFolderPath = "/srv/drop"
+        var off = SSHHost(name: "off", hostname: "h4", username: "u")
+        off.sharedFolderPath = ""
+        let none = SSHHost(name: "none", hostname: "h5", username: "u")
+        let targets = SharedFolder.sendTargets(from: [me, beta, off, alpha, none], excluding: me.id)
+        XCTAssertEqual(targets.map(\.name), ["Alpha", "beta"])
+    }
 }
