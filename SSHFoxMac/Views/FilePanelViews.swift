@@ -63,7 +63,7 @@ struct FilePanelHostBar: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("默认跟随左侧当前的服务器;在这里换的,左侧切换服务器时会再跟过去")
+            .help("默认跟随左侧当前的服务器(本机终端时不显示);在这里换的,左侧切换时会再跟过去")
             Spacer()
         }
         .padding(.horizontal, 12)
