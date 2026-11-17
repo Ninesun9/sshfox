@@ -1,0 +1,285 @@
+import XCTest
+// 同一份测试也编进 macOS 测试 target(SSHFoxMacTests),在本机直接跑,不依赖模拟器。
+#if os(macOS)
+@testable import SSHFoxMac
+#else
+@testable import SSHFox
+#endif
+
+/// 对**真实** SSH 服务器跑文件管理(SFTP)与公共文件夹解析。
+///
+/// 单元测试喂的是手工构造的输入,验不出 Citadel 的 SFTP 在真服务器上跑不跑得通——
+/// 分块读写、临时文件改名、`~` 展开、句柄回收这些只有连上去才知道。
+///
+/// 默认跳过。要跑的话起一个只监听本机的 sshd(见 `tests/run_sftp_integration.sh`),
+/// 再通过环境变量把连接信息交给测试进程(xcodebuild 会把 `TEST_RUNNER_` 前缀去掉后传进来):
+///
+/// - `SSHFOX_IT_HOST` / `SSHFOX_IT_PORT` / `SSHFOX_IT_USER`
+/// - `SSHFOX_IT_KEY`:私钥文件路径
+/// - `SSHFOX_IT_HOSTKEY`:服务器公钥行(`ssh-ed25519 AAAA…`)。直接按已信任处理,
+///   不走 TOFU——TOFU 读的是 `/etc/ssh` 下的系统 host key,和临时 sshd 的对不上。
+///
+/// 所有写操作都在家目录下一个随机命名的目录里进行,结束时删掉。
+final class SFTPIntegrationTests: XCTestCase {
+    private var service: CitadelSSHService!
+    /// 本次测试专用目录,`~/` 形式。
+    private var base: String!
+
+    override func setUp() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let hostname = env["SSHFOX_IT_HOST"],
+              let user = env["SSHFOX_IT_USER"],
+              let keyPath = env["SSHFOX_IT_KEY"],
+              let hostKey = env["SSHFOX_IT_HOSTKEY"]
+        else {
+            throw XCTSkip("未配置 SSHFOX_IT_*,跳过真实服务器集成测试。")
+        }
+        let key = try String(contentsOfFile: keyPath, encoding: .utf8)
+        var host = SSHHost(name: "it", hostname: hostname, username: user)
+        host.port = Int(env["SSHFOX_IT_PORT"] ?? "22") ?? 22
+        host.authMethod = .privateKey
+        host.hostPublicKeys = [hostKey.trimmingCharacters(in: .whitespacesAndNewlines)]
+        service = CitadelSSHService(host: host, secret: key)
+
+        base = "~/sshfox-it-" + UUID().uuidString.prefix(8).lowercased()
+        try await service.createDirectory(base)
+    }
+
+    override func tearDown() async throws {
+        if let service, let base {
+            // SFTP 没有递归删除,用 exec 收尾。路径是自己生成的随机名,不会误删。
+            _ = try? await service.run("rm -rf \(PathGuard.shellPathArgument(base))", cwd: nil, timeout: 30)
+            await service.disconnect()
+        }
+    }
+
+    // MARK: - 工具
+
+    private func localFile(_ bytes: Data) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-\(UUID().uuidString)")
+        try bytes.write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func randomBytes(_ count: Int) -> Data {
+        var generator = SystemRandomNumberGenerator()
+        return Data((0..<count).map { _ in UInt8.random(in: 0...255, using: &generator) })
+    }
+
+    private func names(in path: String) async throws -> [String] {
+        try await service.listDirectory(path).map(\.name).sorted()
+    }
+
+    /// 线程安全地记录进度回调。
+    private final class ProgressLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [UInt64] = []
+        func append(_ value: UInt64) { lock.withLock { values.append(value) } }
+        var all: [UInt64] { lock.withLock { values } }
+    }
+
+    // MARK: - 用例
+
+    func testRoundTripLargeFileWithProgress() async throws {
+        // 跨越多个 256KB 块,且不是块大小的整数倍。
+        let original = randomBytes(3 * 1024 * 1024 + 12_345)
+        let source = try localFile(original)
+        let remote = base + "/blob.bin"
+
+        let up = ProgressLog()
+        try await service.upload(from: source, to: remote, overwrite: false) { up.append($0) }
+        XCTAssertEqual(up.all.last, UInt64(original.count))
+        XCTAssertEqual(up.all, up.all.sorted(), "上传进度必须单调递增")
+
+        // 改名式上传不能留下临时文件。
+        let v1 = try await names(in: base)
+        XCTAssertEqual(v1, ["blob.bin"])
+        let entry = try await service.listDirectory(base).first
+        XCTAssertEqual(entry?.size, UInt64(original.count))
+        XCTAssertEqual(entry?.kind, .file)
+
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-down-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: target) }
+        let down = ProgressLog()
+        try await service.download(remote, to: target) { down.append($0) }
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(down.all.last, UInt64(original.count))
+    }
+
+    func testEmptyFileRoundTrip() async throws {
+        let source = try localFile(Data())
+        try await service.upload(from: source, to: base + "/empty", overwrite: false) { _ in }
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-empty-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: target) }
+        try await service.download(base + "/empty", to: target) { _ in }
+        XCTAssertEqual(try Data(contentsOf: target), Data())
+    }
+
+    func testUploadConflictAndOverwrite() async throws {
+        let remote = base + "/a.txt"
+        try await service.upload(from: try localFile(Data("first".utf8)), to: remote, overwrite: false) { _ in }
+
+        do {
+            try await service.upload(from: try localFile(Data("second".utf8)), to: remote, overwrite: false) { _ in }
+            XCTFail("目标已存在且未要求覆盖时必须拒绝")
+        } catch RemoteFileError.alreadyExists {
+        }
+
+        // 覆盖成更短的内容:必须截断,不能留下旧内容的尾巴。
+        try await service.upload(from: try localFile(Data("2".utf8)), to: remote, overwrite: true) { _ in }
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-ow-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: target) }
+        try await service.download(remote, to: target) { _ in }
+        XCTAssertEqual(String(decoding: try Data(contentsOf: target), as: UTF8.self), "2")
+        let v2 = try await names(in: base)
+        XCTAssertEqual(v2, ["a.txt"])
+    }
+
+    func testDirectoryOperations() async throws {
+        let dir = base + "/sub"
+        try await service.createDirectory(dir, permissions: SharedFolder.directoryPermissions)
+        let listed = try await service.listDirectory(base).first { $0.name == "sub" }
+        XCTAssertEqual(listed?.kind, .directory)
+        XCTAssertEqual(listed.flatMap(\.permissions).map { $0 & 0o777 }, 0o700, "公共文件夹必须只有自己可读写")
+
+        try await service.upload(from: try localFile(Data("x".utf8)), to: dir + "/f", overwrite: false) { _ in }
+
+        // 非空目录删不掉,且不能被当成连接故障。
+        do {
+            try await service.remove(dir, isDirectory: true)
+            XCTFail("非空目录不应被删除")
+        } catch RemoteFileError.connectionLost {
+            XCTFail("服务器拒绝操作不能报成连接断开")
+        } catch {}
+
+        // 重命名到已存在的名字要拒绝;正常重命名成功。
+        try await service.upload(from: try localFile(Data("y".utf8)), to: dir + "/g", overwrite: false) { _ in }
+        do {
+            try await service.rename(dir + "/f", to: dir + "/g")
+            XCTFail("重命名不能覆盖已有文件")
+        } catch RemoteFileError.alreadyExists {}
+        try await service.rename(dir + "/f", to: dir + "/h")
+        let v3 = try await names(in: dir)
+        XCTAssertEqual(v3, ["g", "h"])
+
+        try await service.remove(dir + "/g", isDirectory: false)
+        try await service.remove(dir + "/h", isDirectory: false)
+        try await service.remove(dir, isDirectory: true)
+        let v4 = try await service.exists(dir)
+        XCTAssertFalse(v4)
+    }
+
+    func testMissingPathIsNotFound() async throws {
+        do {
+            _ = try await service.listDirectory(base + "/nope")
+            XCTFail("应报不存在")
+        } catch RemoteFileError.notFound {
+        } catch RemoteFileError.connectionLost {
+            XCTFail("不存在不能报成连接断开")
+        } catch {}
+        let v5 = try await service.exists(base + "/nope")
+        XCTAssertFalse(v5)
+        // 连接依然可用。
+        let v6 = try await names(in: base)
+        XCTAssertEqual(v6, [])
+    }
+
+    func testTildeAndRealPath() async throws {
+        let home = try await service.realPath("~")
+        XCTAssertTrue(home.hasPrefix("/"))
+        let resolved = try await service.realPath(base)
+        XCTAssertEqual(resolved, home + "/" + String(base.dropFirst(2)))
+    }
+
+    /// 超过每会话 64 次列目录,触发 SFTP 会话回收,之后还要能正常工作。
+    func testListingSurvivesSessionRecycling() async throws {
+        for _ in 0..<70 {
+            _ = try await service.listDirectory(base)
+        }
+        try await service.upload(from: try localFile(Data("z".utf8)), to: base + "/after", overwrite: false) { _ in }
+        let v7 = try await names(in: base)
+        XCTAssertEqual(v7, ["after"])
+    }
+
+    func testCancelledDownloadLeavesNoLocalFileAndKeepsConnection() async throws {
+        let original = randomBytes(8 * 1024 * 1024)
+        try await service.upload(from: try localFile(original), to: base + "/big", overwrite: false) { _ in }
+
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-cancel-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: target) }
+        let service = self.service!
+        let task = Task {
+            try await service.download(self.base + "/big", to: target) { bytes in
+                if bytes > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        // 进度回调不一定在同一个 Task 上,保险起见外面也取消一次。
+        try await Task.sleep(nanoseconds: 50_000_000)
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("第一块进度回调里就取消了,下载不应完成")
+        } catch is CancellationError {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path), "取消后不能留下半截文件")
+        }
+        // 取消不是连接故障,连接要还能用。
+        let v8 = try await names(in: base)
+        XCTAssertEqual(v8, ["big"])
+    }
+
+    /// 上传中途取消:目标不能出现,临时的 `.名字.sshfox-part-*` 也要清掉。
+    func testCancelledUploadLeavesNothingRemote() async throws {
+        let source = try localFile(randomBytes(8 * 1024 * 1024))
+        let service = self.service!
+        let remote = base + "/partial.bin"
+        let task = Task {
+            try await service.upload(from: source, to: remote, overwrite: false) { bytes in
+                if bytes > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do {
+            try await task.value
+            XCTFail("第一块进度回调里就取消了,上传不应完成")
+        } catch is CancellationError {}
+        // 清理是在 catch 里尽力做的;给它一点时间落地再看。
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let left = try await service.listDirectory(base).map(\.name)
+        XCTAssertEqual(left, [], "取消后不能留下目标文件或临时文件")
+    }
+
+    // MARK: - 公共文件夹解析(exec 连接,真实 shell)
+
+    func testSharedFolderCanonicalizationOnRealShell() async throws {
+        let shared = base + "/shared"
+        try await service.createDirectory(shared, permissions: SharedFolder.directoryPermissions)
+        try await service.upload(
+            from: try localFile(Data("hi".utf8)), to: shared + "/a b'c.txt", overwrite: false
+        ) { _ in }
+
+        let guardWithShared = PathGuard(workspaceRoot: "/nonexistent-workspace", sharedRoot: shared)
+        let resolved = try await guardWithShared.resolveCanonical("@shared/a b'c.txt", ssh: service)
+        let realShared = try await service.realPath(shared)
+        XCTAssertEqual(resolved, realShared + "/a b'c.txt")
+
+        // 新文件:父目录在公共文件夹里。
+        let newFile = try await guardWithShared.resolveCanonicalForNewFile("@shared/out.md", ssh: service)
+        XCTAssertEqual(newFile, realShared + "/out.md")
+
+        // 指向家目录的符号链接当根:真实路径是家目录,必须拒绝。
+        _ = try await service.run(
+            "ln -s \"$HOME\" \(PathGuard.shellPathArgument(base + "/tohome"))", cwd: nil, timeout: 15
+        )
+        let linked = PathGuard(workspaceRoot: "/nonexistent-workspace", sharedRoot: base + "/tohome")
+        do {
+            _ = try await linked.resolveCanonical("@shared/.zshrc", ssh: service)
+            XCTFail("解析到家目录的公共文件夹必须拒绝")
+        } catch PathGuardError.sharedFolderRejected {
+        }
+    }
+}

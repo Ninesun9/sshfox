@@ -20,6 +20,8 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 只跑纯逻辑测试用 `build test`；测试在 `tests/SSHFoxTests/`（PathGuard / PolicyEngine / SSE 解码 / 退出码解析 / 上下文裁剪），不需要真机、不发网络请求。
 另有 shell 层验证脚本 `tests/shell/run_tests.sh`（44 项），在任意 Linux/macOS 上 `sh` 直接跑，也可以 `./testlab/run_remote_tests.sh` 送到测试机上跑。**两个平台都要跑**——BSD 与 GNU 的 `wc`／`realpath` 行为不同，只跑一边会漏。单元测试喂的是手工构造的字符串，验不出命令在真 shell 上跑不跑得通；已经这样逮到过两个真 bug。
 
+文件管理（SFTP）另有真服务器集成测试 `tests/SSHFoxTests/SFTPIntegrationTests.swift`，默认跳过；`./tests/run_sftp_integration.sh` 会在本机起一个只监听 127.0.0.1 的临时 sshd（临时密钥、跑完即停、不改系统设置）再跑它。改 `CitadelSSHService` 的 SFTP 部分或 `PathGuard` 的公共文件夹解析之后要跑一次。
+
 ---
 
 ## 当前状态（最重要）
@@ -36,7 +38,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 | `tests/SSHFoxTests/` | `@testable import SSHFox` | 确认 Debug 配置下 `ENABLE_TESTABILITY = YES` |
 
 真机 SSH 链路（连接、TOFU、PTY、后台 Job）**尚未在真实设备上端到端验证过**。
-2026-11-17 新增的文件管理（SFTP）通过了两端构建与单元测试，SFTP 传输同样**还没对真服务器跑过**；拖出到访达的延迟下载也只编译过、没实际拖过。
+2026-11-17 新增的文件管理（SFTP）通过了两端构建与单元测试，SFTP 已用 `tests/run_sftp_integration.sh` 对本机临时 sshd（macOS 自带 sftp-server）跑通了传输、取消、冲突、回收与公共文件夹解析，**Linux 服务器和 iPhone 真机上还没跑过**；拖出到访达的延迟下载也只编译过、没实际拖过。
 
 ---
 
