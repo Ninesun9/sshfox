@@ -29,9 +29,10 @@ struct ToolPanelView: View {
     @EnvironmentObject private var db: AppDatabase
     @StateObject private var files = FilePanelState()
     /// 目录树 / 缓存文件夹显示哪台服务器;空串 = 不显示(不建文件连接)。
-    /// 跟随左侧当前聚焦的服务器(见 `followFocusedHost`),也可以在面板顶部手动换;
-    /// 手动换过之后,左侧切到别的服务器时还是跟过去。按设备记住。
-    @AppStorage("filePanel.hostID") private var fileHostID = ""
+    /// 跟随左侧当前聚焦的窗格(见 `focusedHostID`):服务器终端 / 任务 → 那台服务器,本机终端 → 不显示。
+    /// 面板顶部可以手动换,保留到左侧下次切换为止。不跨启动记住——刚打开时左侧是本机终端,
+    /// 右侧若还连着上次的服务器,就是凭空多建一条 SFTP 连接(用户报过这个 bug)。
+    @State private var fileHostID = ""
 
     /// 三段:目录树 | 缓存文件夹 | 剪贴板·备忘录·片段。段间可拖动调整高度。
     var body: some View {
@@ -63,10 +64,10 @@ struct ToolPanelView: View {
         }
         .frame(minWidth: 260)
         .background(Palette.chrome)
-        // 左侧切到另一台服务器(终端或任务)时右侧跟过去;切到本机终端时保持原样,
-        // 免得一切本机文件面板就空了。只在「左侧的服务器变了」时改,所以手动选的会一直保留到下次切换。
+        // 左侧切换时右侧跟过去(本机终端 → 不显示)。只在「左侧的服务器变了」时改,
+        // 所以手动选的会一直保留到下次切换。
         .onChange(of: focusedHostID, initial: true) { _, hostID in
-            if let hostID { fileHostID = hostID.uuidString }
+            fileHostID = hostID?.uuidString ?? ""
         }
         .onChange(of: hosts.hosts.map(\.id)) { _, ids in
             files.prune(keeping: Set(ids))
