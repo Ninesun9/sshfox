@@ -157,7 +157,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    - 终端视图归 `TerminalPane` 所有,`NSViewRepresentable` 只负责挂载。本地 shell 关闭发 `SIGHUP`(交互式 shell 忽略 SIGTERM)。SSH 窗格的 OSC 52 默认关,本地窗格不拦。
    - 往终端送文本统一走 `TerminalPane.paste`:括号粘贴模式下包 `ESC[200~…ESC[201~`,只有「片段 → 运行」才补回车。
    - 剪贴板历史**只记文本**,跳过 `org.nspasteboard.ConcealedType` 等敏感标记;**未置顶的只在内存**,置顶的才写盘。不要改成默认落盘——终端里复制的常是 token 和连接串。删主机时它的备忘转为全局,不跟着删。
-   - **右侧面板三段**(`ToolPanelView`,`VSplitView` 可拖高度):目录树 | 缓存文件夹 | 剪贴板·备忘录·片段。前两段的主机**跟随左侧当前聚焦窗格的服务器**(SSH 终端的主机 / AI 任务工作区的主机;切到本机终端时不变),面板顶部下拉可手动换,手动换的保留到左侧下次切换服务器为止(`@AppStorage("filePanel.hostID")`,用户 2026-11-17 定的);没选中服务器就不建 SFTP 连接。模型按主机缓存在 `FilePanelState`,切走再切回保留传输与展开状态。目录树只在展开时列子目录、刷新只重列展开着的节点,**不轮询、不顺手扫整棵树**(硬约束 6c)。缓存文件夹段不往根以上走。
+   - **右侧面板三段**(`ToolPanelView`,`VSplitView` 可拖高度,新窗口默认展开):目录树 | 缓存文件夹 | 剪贴板·备忘录·片段。前两段的主机**跟随左侧当前聚焦窗格的服务器**(SSH 终端的主机 / AI 任务工作区的主机;切到本机终端时不变),面板顶部下拉可手动换,手动换的保留到左侧下次切换服务器为止(`@AppStorage("filePanel.hostID")`,用户 2026-11-17 定的);没选中服务器就不建 SFTP 连接。模型按主机缓存在 `FilePanelState`,切走再切回保留传输与展开状态。目录树只在展开时列子目录、刷新只重列展开着的节点,**不轮询、不顺手扫整棵树**(硬约束 6c)。缓存文件夹段不往根以上走。
    - **钥匙串读取有进程内缓存**(`KeychainStore` 内的 `SecretCache`)。macOS 的文件式钥匙串按代码签名授权,开发版与公证版签名不同,不缓存的话每次建连 / 文件操作都会弹 Mac 登录密码框;写入与删除同步更新缓存,只缓存读成功的值。**拖入本机文件统一走 `localFileDrop`**(`Core/Platform/PlatformFileDrop.swift`):macOS 上 `dropDestination(for: URL.self)` 接不住访达拖来的文件,改用 `onDrop(of: [.fileURL])`。
    - **整窗深色、隐藏标题栏**:配色集中在 `SSHFoxMac/Views/MacStyle.swift` 的 `Palette`(从 `TerminalTheme.background` 推出),Mac 的 `Color(.secondarySystemBackground)` 等也映射到同一色系。三栏自己排,不用 `NavigationSplitView` 与窗口 `.toolbar`——加任何窗口工具栏项都会把标题栏撑回来、和顶栏的标签打架;隐藏标题栏后空白处要拖窗口,用 `.windowDragArea()`。
    - 数据目录是 `Application Support/<bundle id>/sshfox-db`(`JSONStore` 的 `#if os(macOS)` 分支,不碰 `~/Documents`,否则会触发系统授权弹窗)。

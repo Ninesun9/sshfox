@@ -16,7 +16,8 @@ struct MainWindowView: View {
     @State private var pendingHostDeletion: SSHHost?
     @State private var pendingTaskDeletion: TaskRecord?
 
-    @State private var showsToolPanel = false
+    /// 右侧面板默认展开(用户 2026-11-17 要求);顶栏按钮仍可收起。
+    @State private var showsToolPanel = true
     @State private var showsSidebar = true
     @State private var toolPanelTab: ToolPanelTab = .clipboard
     @State private var memoHostOverride: UUID?
