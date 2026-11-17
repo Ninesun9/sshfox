@@ -181,9 +181,7 @@ struct SidebarView: View {
         }
         Divider()
         Button("浏览文件…") { onBrowseFiles(host, .home) }
-        if host.sharedFolder != nil {
-            Button("公共文件夹…") { onBrowseFiles(host, .shared) }
-        }
+        Button("缓存文件夹…") { onBrowseFiles(host, .cache) }
         Button("备忘录") { onShowMemos(host.id) }
         Button("编辑…") { onEditHost(host) }
         Divider()

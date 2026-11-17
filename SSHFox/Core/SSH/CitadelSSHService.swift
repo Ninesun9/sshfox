@@ -687,7 +687,7 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
     }
 
     private static func sftpPath(_ path: String) -> String {
-        let converted = SharedFolder.sftpPath(path)
+        let converted = CacheFolder.sftpPath(path)
         return converted.isEmpty ? "." : converted
     }
 
@@ -786,7 +786,7 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
         let targetExists = try await exists(remotePath)
         if targetExists, !overwrite { throw RemoteFileError.alreadyExists(remotePath) }
 
-        // 新文件先写到同目录下的临时名、传完再改名:公共文件夹里的东西随时可能被
+        // 新文件先写到同目录下的临时名、传完再改名:工作区里的附件随时可能被
         // AI 读,不能让它读到一个传了一半的文件。
         // 覆盖已有文件则直接截断写入——改名会丢掉原文件的权限与属主(同硬约束 8 的理由)。
         let parent = (target as NSString).deletingLastPathComponent

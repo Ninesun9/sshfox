@@ -60,7 +60,7 @@ private struct TaskChatContentView: View {
     @State private var showingTerminal = false
     @State private var didSendInitialGoal = false
     @FocusState private var inputFocused: Bool
-    /// 对话附件(传进公共文件夹,发送时附上 @shared 引用)。见 `ChatAttachmentModel`。
+    /// 对话附件(传进工作区 sshfox-attachments/,发送时附上相对路径)。见 `ChatAttachmentModel`。
     @StateObject private var attachments = ChatAttachmentModel()
 
     var body: some View {
@@ -273,7 +273,7 @@ private struct TaskChatContentView: View {
         // 这一页**不挂** `.keyboardDismissBar()`:收起键盘的按钮已经做进输入栏左侧。
         // 两个都留会出现两个「收起键盘」入口,而且键盘上方那条会把输入框再顶高一截。
         .onAppear {
-            attachments.bind(appState: appState, hostID: vm.host.id)
+            attachments.bind(appState: appState, hostID: vm.host.id, workspacePath: vm.workspace.remotePath)
             sendInitialGoalIfNeeded()
         }
     }

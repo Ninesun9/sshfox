@@ -55,10 +55,6 @@ final class TaskChatViewModel: ObservableObject {
     /// 用户在设置里换了默认模型、改了地址或 Key 之后,不重建的话任务会一直打旧模型——
     /// 旧模型不可用时表现为「切了模型也推进不了」。
     private var runtimeBuiltWithModel: ModelSignature?
-    /// 构建 runtime 时的公共文件夹。它固化在 ToolContext 的 PathGuard 里,
-    /// 用户在主机设置里关掉或改了位置,下一次 send 前必须重建——关掉之后 AI 还能读到,
-    /// 就等于设置没生效。
-    private var runtimeBuiltWithShared: String??
 
     private struct ModelSignature: Equatable {
         let config: ModelConfiguration
@@ -192,12 +188,10 @@ final class TaskChatViewModel: ObservableObject {
                         )
                     }
                 },
-                backgroundJobsEnabled: isPro,
-                sharedRoot: host.sharedFolder
+                backgroundJobsEnabled: isPro
             )
         )
         runtimeBuiltWithPro = isPro
-        runtimeBuiltWithShared = .some(host.sharedFolder)
         runtimeBuiltWithModel = ModelSignature(config: modelConfig, apiKey: apiKey)
         let newRuntime = AgentRuntime(
             provider: provider,
@@ -334,8 +328,7 @@ final class TaskChatViewModel: ObservableObject {
         let transcriptBeforeSend = transcript
         if runtime != nil,
            runtimeBuiltWithPro != appState.store.isPro
-            || runtimeBuiltWithModel != currentModelSignature
-            || runtimeBuiltWithShared != .some(currentHost.sharedFolder) {
+            || runtimeBuiltWithModel != currentModelSignature {
             discardRuntime(cancel: false)
         }
         setTranscript(transcript + [.user(trimmed)])
@@ -351,8 +344,7 @@ final class TaskChatViewModel: ObservableObject {
             updateTask { $0.status = .running }
             let snippets = await resolveSkillSnippets()
             let prompt = SystemPrompt.build(
-                // 用现查的主机:公共文件夹的开关要和刚重建的 runtime 一致。
-                workspace: workspace, host: currentHost, skills: snippets,
+                workspace: workspace, host: host, skills: snippets,
                 backgroundJobs: runtimeBuiltWithPro ?? appState.store.isPro
             )
             await runtime.send(userMessage: trimmed, systemPrompt: prompt)
@@ -379,8 +371,7 @@ final class TaskChatViewModel: ObservableObject {
                 ssh: ssh,
                 workspaceRoot: workspace.remotePath,
                 localSkills: localSkills,
-                activeSkillKeys: keys,
-                sharedRoot: host.sharedFolder
+                activeSkillKeys: keys
             )
             for key in keys {
                 guard key.hasPrefix("ws:"),

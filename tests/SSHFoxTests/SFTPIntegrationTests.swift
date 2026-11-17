@@ -51,7 +51,7 @@ final class SFTPIntegrationTests: XCTestCase {
     override func tearDown() async throws {
         if let service, let base {
             // SFTP 没有递归删除,用 exec 收尾。路径是自己生成的随机名,不会误删。
-            _ = try? await service.run("rm -rf \(PathGuard.shellPathArgument(base))", cwd: nil, timeout: 30)
+            _ = try? await service.run("rm -rf \(Self.homeRelative(base))", cwd: nil, timeout: 30)
             await service.disconnect()
         }
     }
@@ -145,7 +145,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testDirectoryOperations() async throws {
         let dir = base + "/sub"
-        try await service.createDirectory(dir, permissions: SharedFolder.directoryPermissions)
+        try await service.createDirectory(dir, permissions: CacheFolder.directoryPermissions)
         let listed = try await service.listDirectory(base).first { $0.name == "sub" }
         XCTAssertEqual(listed?.kind, .directory)
         XCTAssertEqual(listed.flatMap(\.permissions).map { $0 & 0o777 }, 0o700, "公共文件夹必须只有自己可读写")
@@ -256,48 +256,59 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(left, [], "取消后不能留下目标文件或临时文件")
     }
 
-    // MARK: - 对话附件
+    // MARK: - 对话附件(传进工作区)
 
-    /// 公共文件夹不存在时先建(0700),同名不覆盖、自动改名,预留名字也要避开。
-    func testAttachmentUploadCreatesFolderAndNeverOverwrites() async throws {
-        let shared = base + "/drop/inner"
+    /// 附件目录不存在时先建(0700)并放 `*` 的 .gitignore;同名不覆盖、自动改名,预留名字也要避开;
+    /// 返回的相对路径能被 PathGuard 在工作区里解析回刚传的文件。
+    func testAttachmentUploadGoesIntoWorkspaceAndNeverOverwrites() async throws {
+        try await service.createDirectory(base + "/ws")
+        let workspace = try await service.realPath(base + "/ws")
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-att-scratch-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: scratch) }
+
         let first = try await ChatAttachmentModel.upload(
-            try localFile(Data("one".utf8)), name: "log.txt", sharedRoot: shared, service: service
+            try localFile(Data("one".utf8)), name: "log.txt", workspace: workspace, service: service, scratch: scratch
         ) { _ in }
-        XCTAssertEqual(first, "@shared/log.txt")
-        let created = try await service.listDirectory(base).first { $0.name == "drop" }
-        XCTAssertEqual(created.flatMap(\.permissions).map { $0 & 0o777 }, 0o700)
+        XCTAssertEqual(first, "sshfox-attachments/log.txt")
+        let folder = try await service.listDirectory(workspace).first { $0.name == "sshfox-attachments" }
+        XCTAssertEqual(folder.flatMap(\.permissions).map { $0 & 0o777 }, 0o700)
+
+        let ignore = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-gitignore-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: ignore) }
+        try await service.download(workspace + "/sshfox-attachments/.gitignore", to: ignore) { _ in }
+        XCTAssertEqual(String(decoding: try Data(contentsOf: ignore), as: UTF8.self), "*\n")
 
         let second = try await ChatAttachmentModel.upload(
-            try localFile(Data("two".utf8)), name: "log.txt", sharedRoot: shared, service: service
+            try localFile(Data("two".utf8)), name: "log.txt", workspace: workspace, service: service, scratch: scratch
         ) { _ in }
-        XCTAssertEqual(second, "@shared/log (1).txt")
+        XCTAssertEqual(second, "sshfox-attachments/log (1).txt")
 
         let third = try await ChatAttachmentModel.upload(
-            try localFile(Data("three".utf8)), name: "log.txt", sharedRoot: shared, service: service,
-            reserved: ["log (2).txt"]
+            try localFile(Data("three".utf8)), name: "log.txt", workspace: workspace, service: service,
+            scratch: scratch, reserved: ["log (2).txt"]
         ) { _ in }
-        XCTAssertEqual(third, "@shared/log (3).txt")
+        XCTAssertEqual(third, "sshfox-attachments/log (3).txt")
 
         // 第一份内容没被覆盖。
         let target = FileManager.default.temporaryDirectory
             .appendingPathComponent("sshfox-it-att-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: target) }
-        try await service.download(shared + "/log.txt", to: target) { _ in }
+        try await service.download(workspace + "/sshfox-attachments/log.txt", to: target) { _ in }
         XCTAssertEqual(String(decoding: try Data(contentsOf: target), as: UTF8.self), "one")
 
-        // 引用能被 PathGuard 解析回刚传的文件。
-        let guardWithShared = PathGuard(workspaceRoot: "/nonexistent-workspace", sharedRoot: shared)
-        let resolved = try await guardWithShared.resolveCanonical(second, ssh: service)
-        XCTAssertTrue(resolved.hasSuffix("/drop/inner/log (1).txt"))
+        // AI 拿到的相对路径,PathGuard 在工作区里能解析回去。
+        let resolved = try await PathGuard(workspaceRoot: workspace).resolveCanonical(second, ssh: service)
+        XCTAssertEqual(resolved, workspace + "/sshfox-attachments/log (1).txt")
     }
 
     // MARK: - 发送到另一台服务器(App 中转)
 
     func testRelayToAnotherServerNeverOverwrites() async throws {
-        // 「另一台服务器」用一条独立连接模拟;它的公共文件夹还不存在,中转时会建出来。
+        // 「另一台服务器」用一条独立连接模拟;它的缓存文件夹还不存在,中转时会建出来。
         let other = makeService()
-        let otherShared = base + "/other-shared"
+        let otherCache = base + "/other-cache"
         try await service.createDirectory(base + "/src")
         let payload = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
         try await service.upload(
@@ -310,22 +321,34 @@ final class SFTPIntegrationTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: scratch) }
         let sawUpload = ProgressFlag()
         let first = try await FileBrowserModel.relay(
-            entry, from: service, to: other, sharedRoot: otherShared, scratch: scratch
+            entry, from: service, to: other, directory: otherCache,
+            createWith: CacheFolder.directoryPermissions, scratch: scratch
         ) { uploading, _ in if uploading { sawUpload.set() } }
-        XCTAssertEqual(first, "@shared/build.log")
+        XCTAssertEqual(first, "build.log")
         XCTAssertTrue(sawUpload.value)
+        let made = try await other.listDirectory(base).first { $0.name == "other-cache" }
+        XCTAssertEqual(made.flatMap(\.permissions).map { $0 & 0o777 }, 0o700)
 
         // 再发一次:对方已有同名文件,必须改名,原文件不动。
         let second = try await FileBrowserModel.relay(
-            entry, from: service, to: other, sharedRoot: otherShared, scratch: scratch
+            entry, from: service, to: other, directory: otherCache, createWith: nil, scratch: scratch
         ) { _, _ in }
-        XCTAssertEqual(second, "@shared/build (1).log")
+        XCTAssertEqual(second, "build (1).log")
 
         let back = FileManager.default.temporaryDirectory
             .appendingPathComponent("sshfox-it-relay-back-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: back) }
-        try await other.download(otherShared + "/build.log", to: back) { _ in }
+        try await other.download(otherCache + "/build.log", to: back) { _ in }
         XCTAssertEqual(try Data(contentsOf: back), payload)
+
+        // 发到用户选的目录:目录必须已存在,不替用户在对方机器上造目录。
+        do {
+            _ = try await FileBrowserModel.relay(
+                entry, from: service, to: other, directory: base + "/no-such-dir", createWith: nil, scratch: scratch
+            ) { _, _ in }
+            XCTFail("目标目录不存在时应该失败")
+        } catch RemoteFileError.notFound {
+        }
 
         // 本机中转副本不留。
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: scratch.path)) ?? []
@@ -333,34 +356,9 @@ final class SFTPIntegrationTests: XCTestCase {
         await other.disconnect()
     }
 
-    // MARK: - 公共文件夹解析(exec 连接,真实 shell)
-
-    func testSharedFolderCanonicalizationOnRealShell() async throws {
-        let shared = base + "/shared"
-        try await service.createDirectory(shared, permissions: SharedFolder.directoryPermissions)
-        try await service.upload(
-            from: try localFile(Data("hi".utf8)), to: shared + "/a b'c.txt", overwrite: false
-        ) { _ in }
-
-        let guardWithShared = PathGuard(workspaceRoot: "/nonexistent-workspace", sharedRoot: shared)
-        let resolved = try await guardWithShared.resolveCanonical("@shared/a b'c.txt", ssh: service)
-        let realShared = try await service.realPath(shared)
-        XCTAssertEqual(resolved, realShared + "/a b'c.txt")
-
-        // 新文件:父目录在公共文件夹里。
-        let newFile = try await guardWithShared.resolveCanonicalForNewFile("@shared/out.md", ssh: service)
-        XCTAssertEqual(newFile, realShared + "/out.md")
-
-        // 指向家目录的符号链接当根:真实路径是家目录,必须拒绝。
-        _ = try await service.run(
-            "ln -s \"$HOME\" \(PathGuard.shellPathArgument(base + "/tohome"))", cwd: nil, timeout: 15
-        )
-        let linked = PathGuard(workspaceRoot: "/nonexistent-workspace", sharedRoot: base + "/tohome")
-        do {
-            _ = try await linked.resolveCanonical("@shared/.zshrc", ssh: service)
-            XCTFail("解析到家目录的公共文件夹必须拒绝")
-        } catch PathGuardError.sharedFolderRejected {
-        }
+    /// `~/x` 写成 `"$HOME"/'x'`,让远端 shell 展开家目录。
+    private static func homeRelative(_ path: String) -> String {
+        path.hasPrefix("~/") ? "\"$HOME\"/" + shellQuoted(String(path.dropFirst(2))) : shellQuoted(path)
     }
 }
 

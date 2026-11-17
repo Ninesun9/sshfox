@@ -1,18 +1,18 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// 右侧面板的上两段:某台服务器的目录树 + 它的公共文件夹。
+// 右侧面板的上两段:某台服务器的目录树 + 它的缓存文件夹。
 //
 // 主机由面板顶部的下拉**手动选**,不跟随当前标签页(用户定的:开着本机终端时也想看服务器上的文件)。
 // 默认不选任何主机——面板打开不等于要连 SFTP,选了才建文件连接(和文件页一样只在用到时才连)。
 // 不轮询:选中 / 展开 / 刷新按钮 / 自己的上传与增删改之后才列目录(硬约束 6c)。
 
-/// 每台主机一对 `FileBrowserModel`(树、公共文件夹各一个),切走再切回来时保留展开状态与进行中的传输。
+/// 每台主机一对 `FileBrowserModel`(树、缓存文件夹各一个),切走再切回来时保留展开状态与进行中的传输。
 @MainActor
 final class FilePanelState: ObservableObject {
     struct Models {
         let tree: FileBrowserModel
-        let shared: FileBrowserModel
+        let cache: FileBrowserModel
     }
 
     private var cache: [UUID: Models] = [:]
@@ -21,7 +21,7 @@ final class FilePanelState: ObservableObject {
         if let made = cache[host.id] { return made }
         let made = Models(
             tree: FileBrowserModel(host: host, appState: appState),
-            shared: FileBrowserModel(host: host, appState: appState)
+            cache: FileBrowserModel(host: host, appState: appState)
         )
         cache[host.id] = made
         return made
@@ -103,7 +103,7 @@ private struct SectionBar<Trailing: View>: View {
     }
 }
 
-/// 一行文件。树和公共文件夹共用,树会带缩进与展开箭头。
+/// 一行文件。树和缓存文件夹共用,树会带缩进与展开箭头。
 private struct FileRow: View {
     let entry: RemoteFileEntry
     var depth = 0
@@ -204,19 +204,31 @@ private struct PanelStatusBar: View {
     }
 }
 
-/// 「发送到…」子菜单:列出其他开了公共文件夹的服务器。
-private struct SendToMenu: View {
+/// 面板里的「发送到另一台服务器」:包一层共用的 `SendToMenu`,选目录时交给段自己弹选择器。
+private struct PanelSendMenu: View {
     @ObservedObject var model: FileBrowserModel
     let entry: RemoteFileEntry
+    @Binding var choosing: PendingSendChoice?
 
     var body: some View {
-        let targets = model.sendTargets
-        Menu("发送到…的公共文件夹") {
-            if targets.isEmpty {
-                Text("其他服务器都没有开启公共文件夹")
-            }
-            ForEach(targets) { target in
-                Button(target.name) { model.send(entry, to: target) }
+        SendToMenu(
+            targets: model.sendTargets,
+            send: { target, destination in model.send(entry, to: target, destination: destination) },
+            chooseDirectory: { target in choosing = PendingSendChoice(entry: entry, target: target) }
+        )
+    }
+}
+
+/// 选目录发送的弹窗,两段共用。
+private struct SendDirectorySheet: ViewModifier {
+    @ObservedObject var model: FileBrowserModel
+    @Binding var choosing: PendingSendChoice?
+    @EnvironmentObject private var appState: AppState
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $choosing) { choice in
+            SendDirectoryPicker(host: choice.target, appState: appState, fileName: choice.entry.name) { path in
+                model.send(choice.entry, to: choice.target, destination: .directory(path))
             }
         }
     }
@@ -288,6 +300,7 @@ struct RemoteTreeSection: View {
     @State private var expanded: Set<String> = []
     @State private var children: [String: [RemoteFileEntry]] = [:]
     @State private var loading: Set<String> = []
+    @State private var choosingSendDirectory: PendingSendChoice?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -339,6 +352,7 @@ struct RemoteTreeSection: View {
             PanelTransferList(model: model)
         }
         .task { await model.start(.home) }
+        .modifier(SendDirectorySheet(model: model, choosing: $choosingSendDirectory))
         .quickLookPreview($model.previewURL)
         .fileMover(
             isPresented: .init(get: { model.exportURL != nil }, set: { if !$0 { model.exportURL = nil } }),
@@ -372,9 +386,7 @@ struct RemoteTreeSection: View {
             } else {
                 Button("预览") { model.download(entry, intent: .preview) }
                 Button("下载到…") { model.download(entry, intent: .export) }
-                if !SharedFolder.isReadOnlyOnThisDevice {
-                    SendToMenu(model: model, entry: entry)
-                }
+                PanelSendMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
             }
             Divider()
             Button("复制路径") { PlatformClipboard.copy(entry.path) }
@@ -439,13 +451,14 @@ struct RemoteTreeSection: View {
     }
 }
 
-// MARK: - 公共文件夹
+// MARK: - 缓存文件夹
 
-struct SharedFolderPanelSection: View {
+/// 这台服务器的缓存文件夹:服务器之间收发文件的落脚点。拖进来 = 上传,拖出去 = 下载,
+/// 右键可以发到别的服务器。AI 不会自动读这里(要给 AI 用,走对话附件)。
+struct CacheFolderPanelSection: View {
     @ObservedObject var model: FileBrowserModel
     let onBrowseFiles: (FileBrowserModel.Start) -> Void
     @EnvironmentObject private var appState: AppState
-    @AppStorage(SharedFolder.readOnlyDefaultsKey) private var readOnly = false
 
     @State private var importing = false
     @State private var dropTargeted = false
@@ -454,81 +467,55 @@ struct SharedFolderPanelSection: View {
     @State private var renaming: RemoteFileEntry?
     @State private var renameText = ""
     @State private var deleting: RemoteFileEntry?
+    @State private var choosingSendDirectory: PendingSendChoice?
 
     private var host: SSHHost { appState.database.host(id: model.host.id) ?? model.host }
 
     var body: some View {
         VStack(spacing: 0) {
-            SectionBar(title: "公共文件夹", subtitle: readOnly ? "只取不放" : nil) {
-                if host.sharedFolder != nil {
-                    if canGoUp {
-                        Button { Task { await model.goUp() } } label: { Image(systemName: "arrow.turn.left.up") }
-                            .buttonStyle(.hoverIcon)
-                            .help("上一级")
-                    }
-                    if !readOnly {
-                        Button { importing = true } label: { Image(systemName: "square.and.arrow.up") }
-                            .buttonStyle(.hoverIcon)
-                            .disabled(model.path == nil)
-                            .help("上传文件(也可以直接拖进来)")
-                    }
-                    Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+            SectionBar(title: "缓存文件夹", subtitle: nil) {
+                if canGoUp {
+                    Button { Task { await model.goUp() } } label: { Image(systemName: "arrow.turn.left.up") }
                         .buttonStyle(.hoverIcon)
-                        .help("刷新")
+                        .help("上一级")
                 }
+                Button { importing = true } label: { Image(systemName: "square.and.arrow.up") }
+                    .buttonStyle(.hoverIcon)
+                    .disabled(model.path == nil)
+                    .help("上传文件(也可以直接拖进来)")
+                Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.hoverIcon)
+                    .help("刷新")
                 Menu {
-                    Toggle("这台 Mac 只取不放", isOn: $readOnly)
-                    if host.sharedFolder != nil {
-                        Divider()
-                        Button("新建文件夹") {
-                            newFolderName = ""
-                            showingNewFolder = true
-                        }
-                        .disabled(readOnly || model.path == nil)
-                        Button("在文件管理中打开") { onBrowseFiles(.shared) }
+                    Button("新建文件夹") {
+                        newFolderName = ""
+                        showingNewFolder = true
                     }
-                } label: { Image(systemName: readOnly ? "lock.fill" : "ellipsis") }
+                    .disabled(model.path == nil)
+                    Button("复制位置(\(host.cacheFolder))") { PlatformClipboard.copy(host.cacheFolder) }
+                    Button("在文件管理中打开") { onBrowseFiles(.cache) }
+                } label: { Image(systemName: "ellipsis") }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help(readOnly
-                      ? "这台 Mac 只能从公共文件夹取文件,不能往里放。点开可以关掉"
-                      : "公共文件夹选项")
             }
             Hairline()
             PanelErrorBar(message: $model.errorMessage)
             PanelStatusBar(message: $model.statusMessage)
-
-            if host.sharedFolder == nil {
-                PanelHint(
-                    symbol: "tray",
-                    text: "「\(host.name)」没有开启公共文件夹。在主机的连接设置里开启后,这里显示它的内容。"
-                )
-            } else {
-                content
-                transfers
-            }
+            content
+            PanelTransferList(model: model)
         }
         .overlay {
-            if dropTargeted && !readOnly && host.sharedFolder != nil {
+            if dropTargeted {
                 RoundedRectangle(cornerRadius: 6)
                     .strokeBorder(Color.accentColor, lineWidth: 2)
                     .padding(2)
                     .allowsHitTesting(false)
             }
         }
-        .localFileDrop(isTargeted: $dropTargeted) { files in
-            guard host.sharedFolder != nil else { return }
-            guard !readOnly else {
-                model.errorMessage = SharedFolder.readOnlyNotice
-                return
-            }
-            model.upload(files)
-        }
-        .task(id: host.sharedFolder) {
-            guard host.sharedFolder != nil else { return }
-            await model.openSharedFolder()
-        }
+        .localFileDrop(isTargeted: $dropTargeted) { files in model.upload(files) }
+        .task(id: host.cacheFolder) { await model.openCacheFolder() }
+        .modifier(SendDirectorySheet(model: model, choosing: $choosingSendDirectory))
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls): model.upload(urls)
@@ -581,9 +568,7 @@ struct SharedFolderPanelSection: View {
             Button("删除", role: .destructive) { Task { await model.delete(entry) } }
             Button("取消", role: .cancel) {}
         } message: { entry in
-            Text(entry.isDirectory
-                 ? "只能删除空目录。别的任务可能还在用这里的文件,删除无法撤销。"
-                 : "别的任务可能还在用这个文件,删除无法撤销。")
+            Text(entry.isDirectory ? "只能删除空目录。服务器上的删除无法撤销。" : "文件会从服务器上直接删除,无法撤销。")
         }
     }
 
@@ -593,20 +578,18 @@ struct SharedFolderPanelSection: View {
             if model.isLoading {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                PanelHint(symbol: "tray", text: "打不开公共文件夹。")
+                PanelHint(symbol: "tray", text: "打不开缓存文件夹。")
             }
         } else if model.visibleEntries.isEmpty {
             PanelHint(
                 symbol: "tray",
-                text: readOnly
-                    ? "还是空的。这台 Mac 设为只取不放,文件要从别的设备或 AI 任务放进来。"
-                    : "把文件拖到这里,这台服务器上的所有任务都能用 @shared/文件名 读到。"
+                text: "把文件拖到这里就上传到这台服务器;右键文件可以发送到另一台服务器。"
             )
         } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(model.visibleEntries) { entry in
-                        sharedRow(entry)
+                        cacheRow(entry)
                     }
                 }
                 .padding(.vertical, 4)
@@ -614,7 +597,7 @@ struct SharedFolderPanelSection: View {
         }
     }
 
-    private func sharedRow(_ entry: RemoteFileEntry) -> some View {
+    private func cacheRow(_ entry: RemoteFileEntry) -> some View {
         FileRow(entry: entry)
             .onTapGesture(count: 2) { Task { await model.activate(entry) } }
             .onDrag { model.dragItem(for: entry) }
@@ -624,30 +607,22 @@ struct SharedFolderPanelSection: View {
                 } else {
                     Button("预览") { model.download(entry, intent: .preview) }
                     Button("下载到…") { model.download(entry, intent: .export) }
-                    if !readOnly {
-                        SendToMenu(model: model, entry: entry)
-                    }
+                    PanelSendMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
                 }
-                Button("复制 AI 引用(\(model.reference(for: entry)))") {
-                    PlatformClipboard.copy(model.reference(for: entry))
+                Button("复制路径") { PlatformClipboard.copy(entry.path) }
+                Divider()
+                Button("重命名…") {
+                    renameText = entry.name
+                    renaming = entry
                 }
-                if !readOnly {
-                    Divider()
-                    Button("重命名…") {
-                        renameText = entry.name
-                        renaming = entry
-                    }
-                    Button("删除…", role: .destructive) { deleting = entry }
-                }
+                Button("删除…", role: .destructive) { deleting = entry }
             }
-            .help(model.reference(for: entry))
+            .help(entry.path)
     }
 
-    private var transfers: some View { PanelTransferList(model: model) }
-
-    /// 公共文件夹段不往根以上走:那就出了「公共」的范围,要看别处用目录树。
+    /// 这一段不往缓存文件夹以上走:要看别处用上面的目录树。
     private var canGoUp: Bool {
-        guard let path = model.path, let root = model.sharedRealRoot else { return false }
+        guard let path = model.path, let root = model.cacheRealRoot else { return false }
         return path != root
     }
 

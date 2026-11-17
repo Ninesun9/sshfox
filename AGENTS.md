@@ -20,7 +20,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 只跑纯逻辑测试用 `build test`；测试在 `tests/SSHFoxTests/`（PathGuard / PolicyEngine / SSE 解码 / 退出码解析 / 上下文裁剪），不需要真机、不发网络请求。
 另有 shell 层验证脚本 `tests/shell/run_tests.sh`（44 项），在任意 Linux/macOS 上 `sh` 直接跑，也可以 `./testlab/run_remote_tests.sh` 送到测试机上跑。**两个平台都要跑**——BSD 与 GNU 的 `wc`／`realpath` 行为不同，只跑一边会漏。单元测试喂的是手工构造的字符串，验不出命令在真 shell 上跑不跑得通；已经这样逮到过两个真 bug。
 
-文件管理（SFTP）另有真服务器集成测试 `tests/SSHFoxTests/SFTPIntegrationTests.swift`，默认跳过；`./tests/run_sftp_integration.sh` 会在本机起一个只监听 127.0.0.1 的临时 sshd（临时密钥、跑完即停、不改系统设置）再跑它。改 `CitadelSSHService` 的 SFTP 部分或 `PathGuard` 的公共文件夹解析之后要跑一次。
+文件管理（SFTP）另有真服务器集成测试 `tests/SSHFoxTests/SFTPIntegrationTests.swift`，默认跳过；`./tests/run_sftp_integration.sh` 会在本机起一个只监听 127.0.0.1 的临时 sshd（临时密钥、跑完即停、不改系统设置）再跑它。改 `CitadelSSHService` 的 SFTP 部分、对话附件或「发送到另一台服务器」之后要跑一次。
 
 ---
 
@@ -38,7 +38,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
 | `tests/SSHFoxTests/` | `@testable import SSHFox` | 确认 Debug 配置下 `ENABLE_TESTABILITY = YES` |
 
 真机 SSH 链路（连接、TOFU、PTY、后台 Job）**尚未在真实设备上端到端验证过**。
-2026-11-17 新增的文件管理（SFTP）通过了两端构建与单元测试，SFTP 已用 `tests/run_sftp_integration.sh` 对本机临时 sshd（macOS 自带 sftp-server）跑通了传输、取消、冲突、回收与公共文件夹解析，**Linux 服务器和 iPhone 真机上还没跑过**；拖出到访达的延迟下载也只编译过、没实际拖过。
+2026-11-17 新增的文件管理（SFTP）通过了两端构建与单元测试，SFTP 已用 `tests/run_sftp_integration.sh` 对本机临时 sshd（macOS 自带 sftp-server）跑通了传输、取消、冲突与回收，之后又在两台 Linux VPS（Ubuntu 24.04 / 26.04）上全部跑通；**iPhone 真机上还没跑过**；拖出到访达的延迟下载也只编译过、没实际拖过。
 
 ---
 
@@ -93,19 +93,14 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    - 传输失败留在列表里可重试，不能一闪就没；iOS 切后台用 `PlatformBackgroundTask`（`beginBackgroundTask`）争取收尾时间，到点取消，**不**声明后台模式（同 5b）。
    - 拖出到访达 / 「文件」走 `FileBrowserModel.dragItem`，放下时才下载；目录不支持拖出与递归下载。
    - SFTP 的接口是独立协议 `RemoteFileService`（不并进 `SSHService`，测试替身不用跟着实现），实例走 `SSHSessionManager.fileService(for:secret:)`，与 AI 共用同一套凭据比对与失效规则。
-   - 上传新文件先写同目录的 `.名字.sshfox-part-xxx` 再改名：公共文件夹里的文件随时可能被 AI 读，不能让它读到半截。覆盖已有文件则直接截断写入（改名会丢原文件权限，同硬约束 8）。
+   - 上传新文件先写同目录的 `.名字.sshfox-part-xxx` 再改名：工作区里的附件随时可能被 AI 读，不能让它读到半截。覆盖已有文件则直接截断写入（改名会丢原文件权限，同硬约束 8）。
    - 删除只删文件与**空**目录，不做递归删除。
 
-6d. **公共文件夹（`@shared/`）和工作区同等受 `PathGuard` 约束。** 每台主机一个（`SSHHost.sharedFolderPath`：nil / 空串 = 关闭，**默认关闭**，开启时预填 `~/sshfox-shared`），这台服务器上所有任务都能访问，用来在对话之间、在用户与 AI 之间传文件。默认关闭是用户定的：它把 AI 无需审批就能读的范围扩到工作区之外，这个决定只能由用户逐台做。
-   - 模型只能通过 `@shared/…` 前缀访问它，`PathGuard.resolveScoped` 换根后走与工作区完全相同的词法、realpath、敏感文件、写保护校验。**不要**为了方便改成接受落在里面的绝对路径——那要在本地知道 `$HOME` 展开后的值，而它只有远端知道。
-   - `~/` 开头的根在远端命令里由 `PathGuard.shellPathArgument` 展开成 `"$HOME"/'…'`，不能整体 `shellQuoted`（那样 `~` 不展开）。
-   - 根的校验分两层：`SharedFolder.validate`（保存设置时，词法）拒绝 `/`、`~`、含 `..`、系统目录本身（`/etc`、`/home`…）、敏感目录、以及任何一段是 `.sshfox` / `.git` 的路径（写保护只看根**以下**，根设在 `~/.sshfox` 里模型就能改 Job 与同步记录）；`SharedFolder.isAcceptableCanonicalRoot`（每次工具调用，realpath 之后）再拒绝真实路径是家目录或其上层的根——`/home/dev`、指向 `~` 的符号链接在词法上看不出来。为此公共文件夹范围的 `canonicalizeCommand(includeHome: true)` 在同一趟往返里多带一行 `$HOME`，工作区范围的命令形状不变。
-   - 第一次打开时用 SFTP 以 0700 建目录（`SharedFolder.directoryPermissions`）。模型不会自己建（硬约束 3 的思路），找不到时 `sharedFolderMissing` 告诉它请用户打开或经批准 `mkdir`。
-   - 写入公共文件夹的审批卡片最前面带 `AgentRuntime.sharedWriteNotice`：别的任务能读到、读取不需审批。
-   - 公共文件夹设置固化在 runtime 的 `ToolContext` 里，`TaskChatViewModel` 在 send 前比较 `runtimeBuiltWithShared`，变了就重建——否则用户关掉之后 AI 照样能读。
-   - **对话附件**（`Features/Files/ChatAttachments.swift`，输入栏的回形针 / 拖到输入栏）把文件传进公共文件夹根，发送时在消息末尾附 `@shared/…` 清单，AI 用现有文件工具去读。三条约束：公共文件夹没开时**只解释、不替用户打开**（那等于替用户扩大 AI 的可读范围）；同名一律改名、**永不覆盖**（里面可能是别的任务的产出）；还有附件在传时禁用发送（否则消息里少一个引用，用户却以为带上了）。AI 读不了图片内容，照片附件只能被它拿去用（复制、处理），文案不要暗示它「看得到」。
-   - **「只取不放」**（`SharedFolder.isReadOnlyOnThisDevice`，按设备存在 UserDefaults，不进备份）：开启后这台设备只能从公共文件夹下载 / 拖出，上传、拖入、建目录、改名、删除、对话附件全部不可用。拦截在 `FileBrowserModel` 各写入入口（`RemotePath.blocksSharedWrite`），UI 只是把按钮藏起来——不要只靠藏按钮。它**只约束人在 UI 上的操作**，AI 写入公共文件夹照旧逐次审批。
-   - **发送到另一台服务器**（`FileBrowserModel.send` / `relay`）：文件页与 Mac 右侧面板的右键「发送到…」，把文件放进对方公共文件夹根目录。**由 App 中转**（下到本机临时目录再传上去，临时副本成败都删），两台服务器之间不建连接、不交换凭据——不要改成让 A 直接 scp 到 B，那要把 B 的凭据放到 A 上。落点规则同对话附件：同名改名、**永不覆盖**；只发文件不发目录；「只取不放」时不可用（等于往别人的公共文件夹里放东西）。
+6d. **缓存文件夹（`SSHHost.cacheFolder`）只给人用，AI 碰不到。** 每台服务器一个，服务器之间收发文件的落脚点：默认 `~/sshfox-cache`，设置里可改（存储字段沿用 `sharedFolderPath`，JSON 键不能改，见硬约束 2；早先开过「公共文件夹」的用户，原来的目录就是现在的缓存文件夹）。用到时才以 0700 建出来。
+   - **它的前身是「公共文件夹」（`@shared/…`，AI 可自动读）**，2026-11-17 由用户拍板整个撤掉：AI 的可读范围重新只有工作区，`PathGuard` / `SystemPrompt` / `AgentRuntime` / `ToolRouter` / `TaskChatViewModel` 全部回到引入它之前的样子。**不要再给 AI 开工作区以外的读取范围**——要让 AI 用某个文件，走对话附件或把文件挪进工作区。
+   - 位置只做词法校验（`CacheFolder.validate`：拒绝 `/`、`~`、含 `..`、系统目录本身、敏感目录、`.sshfox` / `.git`），因为面板里能删文件，根设到 `/etc` 一次手滑就是事故。
+   - **对话附件**（`Features/Files/ChatAttachments.swift`，输入栏回形针 / 拖到输入栏）传进**当前任务工作区**的 `sshfox-attachments/`，消息末尾附工作区相对路径，AI 用现有文件工具去读，不需要任何额外的读取范围。目录第一次建出来（0700）时放一个内容为 `*` 的 `.gitignore`，让附件对 git 隐身。同名一律改名、**永不覆盖**；有附件在传时禁用发送（否则消息里少一个引用，用户却以为带上了）。AI 读不了图片内容，文案不要暗示它「看得到」。
+   - **发送到另一台服务器**（`FileBrowserModel.send` / `relay`，菜单 `SendToMenu`，选目录 `SendDirectoryPicker`）：落点可选对方的缓存文件夹（不存在就建）、家目录、或自选目录（必须已存在，不替用户在对方机器上造目录）。**由 App 中转**（下到本机临时目录再传上去，临时副本成败都删），两台服务器之间不建连接、不交换凭据——不要改成让 A 直接 scp 到 B，那要把 B 的凭据放到 A 上。同名改名、**永不覆盖**（`RemoteUpload.uploadUnique`，与附件共用）；只发文件不发目录。
 
 
 6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。
@@ -162,7 +157,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    - 终端视图归 `TerminalPane` 所有,`NSViewRepresentable` 只负责挂载。本地 shell 关闭发 `SIGHUP`(交互式 shell 忽略 SIGTERM)。SSH 窗格的 OSC 52 默认关,本地窗格不拦。
    - 往终端送文本统一走 `TerminalPane.paste`:括号粘贴模式下包 `ESC[200~…ESC[201~`,只有「片段 → 运行」才补回车。
    - 剪贴板历史**只记文本**,跳过 `org.nspasteboard.ConcealedType` 等敏感标记;**未置顶的只在内存**,置顶的才写盘。不要改成默认落盘——终端里复制的常是 token 和连接串。删主机时它的备忘转为全局,不跟着删。
-   - **右侧面板三段**(`ToolPanelView`,`VSplitView` 可拖高度):目录树 | 公共文件夹 | 剪贴板·备忘录·片段。前两段的主机由面板顶部下拉**手动选**(`@AppStorage("filePanel.hostID")`,默认不选),不跟随标签页;不选就不建 SFTP 连接。模型按主机缓存在 `FilePanelState`,切走再切回保留传输与展开状态。目录树只在展开时列子目录、刷新只重列展开着的节点,**不轮询、不顺手扫整棵树**(硬约束 6c)。公共文件夹段不往根以上走。
+   - **右侧面板三段**(`ToolPanelView`,`VSplitView` 可拖高度):目录树 | 缓存文件夹 | 剪贴板·备忘录·片段。前两段的主机由面板顶部下拉**手动选**(`@AppStorage("filePanel.hostID")`,默认不选),不跟随标签页;不选就不建 SFTP 连接。模型按主机缓存在 `FilePanelState`,切走再切回保留传输与展开状态。目录树只在展开时列子目录、刷新只重列展开着的节点,**不轮询、不顺手扫整棵树**(硬约束 6c)。缓存文件夹段不往根以上走。
    - **钥匙串读取有进程内缓存**(`KeychainStore` 内的 `SecretCache`)。macOS 的文件式钥匙串按代码签名授权,开发版与公证版签名不同,不缓存的话每次建连 / 文件操作都会弹 Mac 登录密码框;写入与删除同步更新缓存,只缓存读成功的值。**拖入本机文件统一走 `localFileDrop`**(`Core/Platform/PlatformFileDrop.swift`):macOS 上 `dropDestination(for: URL.self)` 接不住访达拖来的文件,改用 `onDrop(of: [.fileURL])`。
    - **整窗深色、隐藏标题栏**:配色集中在 `SSHFoxMac/Views/MacStyle.swift` 的 `Palette`(从 `TerminalTheme.background` 推出),Mac 的 `Color(.secondarySystemBackground)` 等也映射到同一色系。三栏自己排,不用 `NavigationSplitView` 与窗口 `.toolbar`——加任何窗口工具栏项都会把标题栏撑回来、和顶栏的标签打架;隐藏标题栏后空白处要拖窗口,用 `.windowDragArea()`。
    - 数据目录是 `Application Support/<bundle id>/sshfox-db`(`JSONStore` 的 `#if os(macOS)` 分支,不碰 `~/Documents`,否则会触发系统授权弹窗)。
@@ -185,7 +180,7 @@ SSHFox/
     Tools/        ToolRouter + PathGuard + RemoteFile（远端读写共用层）
                   + File/Exec/Patch/CreateFile/Job 各工具
   Features/
-    Files/        FileBrowserView（SFTP 文件管理，两端共用）+ 公共文件夹设置
+    Files/        FileBrowserView（SFTP 文件管理，两端共用）+ 缓存文件夹设置 + 对话附件 + 发送到另一台服务器
     Hosts/        ServerListView（第一页）+ ServerDetailView + ServerMetricsSection + HostEditView
     Workspaces/   RemoteDirectoryPickerView（选工作区目录）
     Tasks/        TaskTabView（第二页，跨服务器列表）+ TaskRowViews（共用行）
@@ -218,7 +213,7 @@ tests/SSHFoxMacTests/ macOS 端纯逻辑测试;SSHFoxTests 也一并编进来,�
 2. 真机端到端验证五件事：连接 Mac mini 跑 `git status` → DeepSeek 流式 tool call → Agent 读文件回传 → `apply_patch` + Diff → `create_file` 建一个新文件。
 3. TOFU 实测：已有主机先「重置指纹」再连一次，确认多把公钥都被记录；改错主机地址确认拒绝连接的文案正确。新建主机时先点「测试连接」再保存，确认指纹这时就已记录（`draftID` 保证测试与保存是同一个 host id）。
 3b. 顺带验证本轮改动在真机上的表现：`.sshfox/backups` 生成且 `git status` 干净；一边开监控页一边跑任务，确认只建一条 exec 连接（服务器 `ss -tnp | grep ssh` 或 `who` 看会话数）。
-3c. 文件管理实测：上传 / 下载一个上百 MB 的文件看速度与进度，中途取消确认远端没有留下 `.名字.sshfox-part-*`；传输中切后台确认到点取消并可重试；Mac 上从 Finder 拖入、拖出到 Finder 各一次；开启公共文件夹后在任务里让 AI `list_directory @shared`，再把公共文件夹改成家目录的符号链接确认被拒。
+3c. 文件管理实测：上传 / 下载一个上百 MB 的文件看速度与进度，中途取消确认远端没有留下 `.名字.sshfox-part-*`；传输中切后台确认到点取消并可重试；Mac 上从 Finder 拖入、拖出到 Finder 各一次；对话里传一张截图确认它进了工作区的 `sshfox-attachments/` 且 `git status` 干净；把一个文件「发送到」另一台服务器的缓存文件夹与自选目录各一次。
 
 **P1 — 已知欠账**
 

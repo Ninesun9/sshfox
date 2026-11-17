@@ -49,7 +49,8 @@ struct SSHHost: Codable, Identifiable, Hashable {
 
     var syncsTasksToServer: Bool { syncTasksToServer ?? false }
 
-    /// 公共文件夹位置。nil 或空串 = 关闭(默认),否则是 `~/…` 或绝对路径。见 `SharedFolder`。
+    /// 缓存文件夹位置(`~/…` 或绝对路径),nil 或空串 = 默认位置。见 `CacheFolder`。
+    /// 字段名沿用早先「公共文件夹」时的名字:JSON 键改了老数据就读不回来(硬约束 2)。
     /// Optional 同样是为了老数据能解码。
     var sharedFolderPath: String?
 

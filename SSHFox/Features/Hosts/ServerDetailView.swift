@@ -86,17 +86,13 @@ struct ServerDetailView: View {
                     Label("文件", systemImage: "folder")
                         .font(.body.weight(.medium))
                 }
-                if live.sharedFolder != nil {
-                    Button {
-                        fileBrowserStart = .shared
-                    } label: {
-                        Label("公共文件夹", systemImage: "tray.full")
-                    }
+                Button {
+                    fileBrowserStart = .cache
+                } label: {
+                    Label("缓存文件夹", systemImage: "tray.full")
                 }
             } footer: {
-                if live.sharedFolder != nil {
-                    Text("公共文件夹里的文件,这台服务器上的所有任务都能用 @shared/文件名 访问。")
-                }
+                Text("缓存文件夹是服务器之间收发文件的落脚点(\(live.cacheFolder))。")
             }
 
             workspaceSection

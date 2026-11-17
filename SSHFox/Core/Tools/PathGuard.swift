@@ -7,9 +7,6 @@ enum PathGuardError: LocalizedError {
     case notAFilePath(String)
     case invalidWorkspaceRoot(String)
     case writeProtected(String)
-    case sharedFolderUnavailable
-    case sharedFolderMissing(String)
-    case sharedFolderRejected(String)
 
     var errorDescription: String? {
         switch self {
@@ -28,36 +25,13 @@ enum PathGuardError: LocalizedError {
             return "写入类工具不允许修改 .git 或 .sshfox 下的内容:\(path)。"
                 + "改动 git 配置或钩子可以让之后的 git 命令执行任意代码;"
                 + "确有需要请用 run_command(需要用户批准)。"
-        case .sharedFolderUnavailable:
-            return "这台服务器没有启用公共文件夹(@shared)。用户可以在服务器的连接设置里开启。"
-        case .sharedFolderMissing(let root):
-            return "公共文件夹 \(root) 还不存在。可以先用 run_command 执行 mkdir -p \(root)"
-                + "(需要用户批准),或请用户在 SSHFox 的「文件」里打开公共文件夹,会自动创建。"
-        case .sharedFolderRejected(let root):
-            return "公共文件夹实际指向 \(root),它是家目录、家目录的上层或系统目录,已拒绝访问。"
-                + "请用户在服务器的连接设置里换一个专用目录。"
         }
     }
 }
 
 /// 工作区路径沙盒:所有文件工具的路径必须经过这里。
-///
-/// 允许的范围有两个:工作区,以及(可选的)这台服务器的**公共文件夹**。
-/// 公共文件夹只能通过 `@shared/…` 前缀访问,不接受落在它里面的绝对路径——
-/// 那样就得在本地知道 `$HOME` 展开后的真实路径,而它只有远端知道。
-/// 两个范围的校验规则完全一样(词法 + realpath + 敏感文件 + 写保护),只是根不同。
 struct PathGuard {
     let workspaceRoot: String
-    /// 公共文件夹根(`~/…` 或绝对路径),nil 表示这台服务器没启用。
-    var sharedRoot: String? = nil
-
-    /// 一次解析的结果:目标路径与它所属范围的根。两者都还是**词法**形式。
-    struct Scoped: Equatable {
-        let path: String
-        let root: String
-        /// 是否落在公共文件夹里。为真时远端解析要多带回一行 `$HOME`,见 `canonicalize`。
-        var isShared = false
-    }
 
     /// 默认敏感文件规则(与产品文档一致)。
     static let sensitivePatterns: [(String) -> Bool] = [
@@ -150,50 +124,8 @@ struct PathGuard {
 
     /// 归一化并校验路径。相对路径基于 workspace root 解析;拒绝 `..` 越界与敏感文件。
     func resolve(_ rawPath: String?) throws -> String {
-        try resolveScoped(rawPath).path
-    }
-
-    /// `@shared` 或 `@shared/…`。
-    static func isSharedReference(_ raw: String) -> Bool {
-        raw == SharedFolder.pathPrefix || raw.hasPrefix(SharedFolder.pathPrefix + "/")
-    }
-
-    /// 词法解析,同时给出目标所属范围的根。
-    func resolveScoped(_ rawPath: String?) throws -> Scoped {
-        let trimmed = (rawPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if Self.isSharedReference(trimmed) {
-            guard let sharedRoot, let root = SharedFolder.validate(sharedRoot) else {
-                throw PathGuardError.sharedFolderUnavailable
-            }
-            let relative = String(trimmed.dropFirst(SharedFolder.pathPrefix.count))
-            var resolved: [String] = []
-            for component in relative.split(separator: "/") {
-                switch component {
-                case ".": continue
-                case "..":
-                    // 公共文件夹里的 `..` 不能往上爬出根,哪怕爬出去之后又落回工作区。
-                    if resolved.isEmpty { throw PathGuardError.escapesWorkspace(trimmed) }
-                    resolved.removeLast()
-                default:
-                    resolved.append(String(component))
-                }
-            }
-            let path = resolved.isEmpty ? root : root + "/" + resolved.joined(separator: "/")
-            if Self.isSensitivePath(path) {
-                throw PathGuardError.sensitiveFile(path)
-            }
-            return Scoped(path: path, root: root, isShared: true)
-        }
-        return Scoped(path: try resolveInWorkspace(trimmed), root: workspaceRootTrimmed)
-    }
-
-    private var workspaceRootTrimmed: String {
-        workspaceRoot.hasSuffix("/") ? String(workspaceRoot.dropLast()) : workspaceRoot
-    }
-
-    private func resolveInWorkspace(_ trimmed: String) throws -> String {
-        let root = workspaceRootTrimmed
-        var path = trimmed
+        let root = workspaceRoot.hasSuffix("/") ? String(workspaceRoot.dropLast()) : workspaceRoot
+        var path = (rawPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if path.isEmpty || path == "." {
             return root
         }
@@ -245,31 +177,11 @@ struct PathGuard {
     /// 蜂窝网下每次往返都是几百毫秒,而 `resolveCanonical` 是所有文件工具的必经之路。
     /// 原本这里发两条 `realpath`,`read_file` 一次就要 4 次往返。合并成一条之后是 2 次。
     /// 目标就是根时只解析一次(`list_directory` 不带 path、`run_command` 不带 cwd 都会走到)。
-    ///
-    /// `includeHome` 为真(公共文件夹)时第一行先带回 `realpath "$HOME"`,同一趟往返里
-    /// 判断根是不是家目录或它的上层(`SharedFolder.isAcceptableCanonicalRoot`)。
-    static func canonicalizeCommand(root: String, target: String, includeHome: Bool = false) -> String {
-        let resolveRoot = "realpath \(shellPathArgument(root)) 2>/dev/null || echo \(unresolvedMarker)"
-        let body: String
-        if target == root {
-            body = resolveRoot
-        } else {
-            body = "{ \(resolveRoot); "
-                + "realpath \(shellPathArgument(target)) 2>/dev/null || echo \(unresolvedMarker); }"
-        }
-        guard includeHome else { return body }
-        return "{ realpath \"$HOME\" 2>/dev/null || echo \(unresolvedMarker); \(body); }"
-    }
-
-    /// 路径转成 shell 参数。`~/…` 要让远端 shell 展开成家目录,所以 `$HOME` 留在引号外、
-    /// 其余部分照常单引号转义;其它路径原样 `shellQuoted`。
-    /// 目前只有公共文件夹会以 `~/` 开头——工作区路径来自目录选择器,总是绝对路径。
-    static func shellPathArgument(_ path: String) -> String {
-        if path == "~" { return "\"$HOME\"" }
-        if path.hasPrefix("~/") {
-            return "\"$HOME\"/" + shellQuoted(String(path.dropFirst(2)))
-        }
-        return shellQuoted(path)
+    static func canonicalizeCommand(root: String, target: String) -> String {
+        let resolveRoot = "realpath \(shellQuoted(root)) 2>/dev/null || echo \(unresolvedMarker)"
+        guard target != root else { return resolveRoot }
+        return "{ \(resolveRoot); "
+            + "realpath \(shellQuoted(target)) 2>/dev/null || echo \(unresolvedMarker); }"
     }
 
     /// 在远端解析符号链接后的真实路径并再次校验边界。
@@ -281,14 +193,8 @@ struct PathGuard {
     func resolveCanonical(
         _ rawPath: String?, ssh: SSHService, forWriting: Bool = false
     ) async throws -> String {
-        try await canonicalize(resolveScoped(rawPath), ssh: ssh, forWriting: forWriting)
-    }
-
-    private func canonicalize(
-        _ scoped: Scoped, ssh: SSHService, forWriting: Bool
-    ) async throws -> String {
-        let lexical = scoped.path
-        let lexicalRoot = scoped.root
+        let lexical = try resolve(rawPath)
+        let lexicalRoot = try resolve(nil)
         if forWriting, Self.isWriteProtected(lexical, root: lexicalRoot) {
             throw PathGuardError.writeProtected(lexical)
         }
@@ -299,21 +205,12 @@ struct PathGuard {
         }
 
         let result = try await ssh.run(
-            Self.canonicalizeCommand(root: lexicalRoot, target: lexical, includeHome: scoped.isShared),
-            cwd: nil, timeout: 15
+            Self.canonicalizeCommand(root: lexicalRoot, target: lexical), cwd: nil, timeout: 15
         )
-        var lines = result.output
+        let lines = result.output
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        var home: String?
-        if scoped.isShared {
-            guard let first = lines.first, first != Self.unresolvedMarker else {
-                throw PathGuardError.cannotResolve("~")
-            }
-            home = first
-            lines.removeFirst()
-        }
 
         let canonicalRoot: String
         let canonicalTarget: String
@@ -328,13 +225,7 @@ struct PathGuard {
         }
 
         guard canonicalRoot != Self.unresolvedMarker, !canonicalRoot.isEmpty else {
-            if lexicalRoot != workspaceRootTrimmed {
-                throw PathGuardError.sharedFolderMissing(lexicalRoot)
-            }
             throw PathGuardError.cannotResolve(lexicalRoot)
-        }
-        if let home, !SharedFolder.isAcceptableCanonicalRoot(canonicalRoot, home: home) {
-            throw PathGuardError.sharedFolderRejected(canonicalRoot)
         }
         guard canonicalTarget != Self.unresolvedMarker, !canonicalTarget.isEmpty else {
             throw PathGuardError.cannotResolve(lexical)
@@ -364,9 +255,8 @@ struct PathGuard {
     /// 它只服务于写入(`create_file`),所以总是带写保护:父目录走 `forWriting`,
     /// 文件名本身也不能是 `.git`(根目录下的 `.git` 文件能把 git 指向别处的配置)。
     func resolveCanonicalForNewFile(_ rawPath: String?, ssh: SSHService) async throws -> String {
-        let scoped = try resolveScoped(rawPath)
-        let lexical = scoped.path
-        let lexicalRoot = scoped.root
+        let lexical = try resolve(rawPath)
+        let lexicalRoot = try resolve(nil)
         guard lexical != lexicalRoot else {
             throw PathGuardError.notAFilePath(lexical)
         }
@@ -381,10 +271,7 @@ struct PathGuard {
         }
 
         // 父目录走完整的 canonical 校验(含符号链接与敏感目录)。
-        // 父目录已经是词法解析过的形式(可能以 `~/` 开头),不能再当原始输入走一遍 resolve。
-        let canonicalParent = try await canonicalize(
-            Scoped(path: parent, root: lexicalRoot, isShared: scoped.isShared), ssh: ssh, forWriting: true
-        )
+        let canonicalParent = try await resolveCanonical(parent, ssh: ssh, forWriting: true)
         let target = canonicalParent.hasSuffix("/")
             ? canonicalParent + filename
             : canonicalParent + "/" + filename

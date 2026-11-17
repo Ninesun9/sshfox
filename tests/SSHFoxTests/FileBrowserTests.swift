@@ -25,25 +25,12 @@ final class FileBrowserTests: XCTestCase {
         XCTAssertEqual(RemotePath.cumulativePrefixes("/srv/x"), ["/srv", "/srv/x"])
     }
 
-    func testSharedReference() {
-        let root = "/home/dev/sshfox-shared"
-        XCTAssertEqual(RemotePath.sharedReference(for: root, sharedRealRoot: root), "@shared")
-        XCTAssertEqual(RemotePath.sharedReference(for: root + "/a/b.png", sharedRealRoot: root), "@shared/a/b.png")
-        XCTAssertNil(RemotePath.sharedReference(for: root + "-other/x", sharedRealRoot: root))
-        XCTAssertNil(RemotePath.sharedReference(for: root + "/x", sharedRealRoot: nil))
-    }
-
-    func testReadOnlyBlocksOnlyWritesIntoSharedFolder() {
-        let root = "/home/dev/sshfox-shared"
-        // 只取不放:根本身(新建文件夹、上传到根)和里面任何位置都拦。
-        XCTAssertTrue(RemotePath.blocksSharedWrite(to: root, sharedRealRoot: root, readOnly: true))
-        XCTAssertTrue(RemotePath.blocksSharedWrite(to: root + "/a/b.txt", sharedRealRoot: root, readOnly: true))
-        // 公共文件夹以外照常可写,包括名字前缀相同的兄弟目录。
-        XCTAssertFalse(RemotePath.blocksSharedWrite(to: "/home/dev/project/x", sharedRealRoot: root, readOnly: true))
-        XCTAssertFalse(RemotePath.blocksSharedWrite(to: root + "-old/x", sharedRealRoot: root, readOnly: true))
-        // 没开只取不放、或公共文件夹关着(根未知)时不拦。
-        XCTAssertFalse(RemotePath.blocksSharedWrite(to: root + "/a", sharedRealRoot: root, readOnly: false))
-        XCTAssertFalse(RemotePath.blocksSharedWrite(to: root + "/a", sharedRealRoot: nil, readOnly: true))
+    func testIsInside() {
+        let root = "/home/dev/sshfox-cache"
+        XCTAssertTrue(RemotePath.isInside(root, root: root))
+        XCTAssertTrue(RemotePath.isInside(root + "/a/b.png", root: root))
+        XCTAssertFalse(RemotePath.isInside(root + "-old/x", root: root), "名字前缀相同的兄弟目录不算")
+        XCTAssertFalse(RemotePath.isInside("/home/dev", root: root))
     }
 
     func testUniqueName() {

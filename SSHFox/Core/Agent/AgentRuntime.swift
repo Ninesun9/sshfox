@@ -387,16 +387,8 @@ actor AgentRuntime {
             text = String(text.prefix(approvalDetailLimit))
                 + "\n…[以下省略 \(omitted) 字符,未在此展示。没看全就不要批准]"
         }
-        // 写进公共文件夹的东西,这台服务器上的其他任务都会读到、而且读取不需要审批。
-        // 放在最前面,超长截断也截不掉它。
-        if let path = args["path"] as? String,
-           PathGuard.isSharedReference(path.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            text = sharedWriteNotice + "\n\n" + text
-        }
         return text
     }
-
-    static let sharedWriteNotice = "⚠️ 写入公共文件夹:这台服务器上的其他任务都能读到这个文件,且读取不需要你批准。"
 
     private static func preview(toolName: String, args: [String: Any]) -> String {
         switch toolName {

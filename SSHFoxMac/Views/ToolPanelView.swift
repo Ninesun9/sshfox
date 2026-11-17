@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 右侧面板:目录树 / 公共文件夹 / (剪贴板 · 备忘录 · 片段)三段。
+/// 右侧面板:目录树 / 缓存文件夹 / (剪贴板 · 备忘录 · 片段)三段。
 enum ToolPanelTab: String, CaseIterable, Identifiable {
     case memos, clipboard, snippets
     var id: String { rawValue }
@@ -27,10 +27,10 @@ struct ToolPanelView: View {
     @EnvironmentObject private var hosts: HostStore
     @EnvironmentObject private var appState: AppState
     @StateObject private var files = FilePanelState()
-    /// 目录树 / 公共文件夹显示哪台服务器。手动选、按设备记住;空串 = 不显示(不建文件连接)。
+    /// 目录树 / 缓存文件夹显示哪台服务器。手动选、按设备记住;空串 = 不显示(不建文件连接)。
     @AppStorage("filePanel.hostID") private var fileHostID = ""
 
-    /// 三段:目录树 | 公共文件夹 | 剪贴板·备忘录·片段。段间可拖动调整高度。
+    /// 三段:目录树 | 缓存文件夹 | 剪贴板·备忘录·片段。段间可拖动调整高度。
     var body: some View {
         VStack(spacing: 0) {
             FilePanelHostBar(hostID: $fileHostID, height: headerHeight)
@@ -41,13 +41,13 @@ struct ToolPanelView: View {
                     RemoteTreeSection(model: models.tree) { onBrowseFiles(host, $0) }
                         .id(host.id)
                         .frame(minHeight: 96, idealHeight: 280, maxHeight: .infinity)
-                    SharedFolderPanelSection(model: models.shared) { onBrowseFiles(host, $0) }
+                    CacheFolderPanelSection(model: models.cache) { onBrowseFiles(host, $0) }
                         .id(host.id)
                         .frame(minHeight: 80, idealHeight: 180, maxHeight: .infinity)
                 } else {
                     Text(hosts.hosts.isEmpty
-                         ? "添加服务器后,可以在这里看它的目录和公共文件夹。"
-                         : "在上方选择一台服务器,这里显示它的目录树和公共文件夹。")
+                         ? "添加服务器后,可以在这里看它的目录和缓存文件夹。"
+                         : "在上方选择一台服务器,这里显示它的目录树和缓存文件夹。")
                         .font(.system(size: 11))
                         .foregroundStyle(Palette.textTertiary)
                         .multilineTextAlignment(.center)

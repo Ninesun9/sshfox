@@ -25,9 +25,12 @@ struct FileBrowserView: View {
     @State private var renaming: RemoteFileEntry?
     @State private var renameText = ""
     @State private var deleting: RemoteFileEntry?
+    @State private var choosingSendDirectory: PendingSendChoice?
+    private let appState: AppState
 
     init(host: SSHHost, appState: AppState, start: FileBrowserModel.Start = .home) {
         _model = StateObject(wrappedValue: FileBrowserModel(host: host, appState: appState))
+        self.appState = appState
         self.start = start
     }
 
@@ -96,8 +99,8 @@ struct FileBrowserView: View {
                 } header: {
                     breadcrumbs(path)
                 } footer: {
-                    if model.isInSharedFolder {
-                        Text("这是公共文件夹:这台服务器上的所有任务都能用 @shared/文件名 读写这里的文件。长按文件可以复制给 AI 用的引用。")
+                    if model.isInCacheFolder {
+                        Text("这是缓存文件夹:服务器之间收发文件的落脚点。长按文件可以把它发送到另一台服务器。")
                     }
                 }
             }
@@ -147,6 +150,11 @@ struct FileBrowserView: View {
             model.exportURL = nil
         }
         .quickLookPreview($model.previewURL)
+        .sheet(item: $choosingSendDirectory) { choice in
+            SendDirectoryPicker(host: choice.target, appState: appState, fileName: choice.entry.name) { path in
+                model.send(choice.entry, to: choice.target, destination: .directory(path))
+            }
+        }
         .localFileDrop { files in model.upload(files) }
         .confirmationDialog(
             uploadConflictTitle,
@@ -219,23 +227,21 @@ struct FileBrowserView: View {
             } label: {
                 Label("上传文件", systemImage: "square.and.arrow.up")
             }
-            .disabled(model.path == nil || model.sharedWritesBlocked)
+            .disabled(model.path == nil)
             Button {
                 newFolderName = ""
                 showingNewFolder = true
             } label: {
                 Label("新建文件夹", systemImage: "folder.badge.plus")
             }
-            .disabled(model.path == nil || model.sharedWritesBlocked)
+            .disabled(model.path == nil)
 
             Divider()
 
-            if (db.host(id: model.host.id) ?? model.host).sharedFolder != nil {
-                Button {
-                    Task { await model.openSharedFolder() }
-                } label: {
-                    Label("公共文件夹", systemImage: "tray.full")
-                }
+            Button {
+                Task { await model.openCacheFolder() }
+            } label: {
+                Label("缓存文件夹", systemImage: "tray.full")
             }
             Button {
                 Task { await model.open(".") }
@@ -342,28 +348,16 @@ struct FileBrowserView: View {
             } label: {
                 Label("保存到…", systemImage: "square.and.arrow.down")
             }
-            if !SharedFolder.isReadOnlyOnThisDevice {
-                let targets = model.sendTargets
-                Menu {
-                    if targets.isEmpty {
-                        Text("其他服务器都没有开启公共文件夹")
-                    }
-                    ForEach(targets) { target in
-                        Button(target.name) { model.send(entry, to: target) }
-                    }
-                } label: {
-                    Label("发送到另一台服务器", systemImage: "paperplane")
-                }
-            }
+            SendToMenu(
+                targets: model.sendTargets,
+                send: { target, destination in model.send(entry, to: target, destination: destination) },
+                chooseDirectory: { target in choosingSendDirectory = PendingSendChoice(entry: entry, target: target) }
+            )
         }
         Button {
-            PlatformClipboard.copy(model.reference(for: entry))
+            PlatformClipboard.copy(entry.path)
         } label: {
-            if model.isInSharedFolder {
-                Label("复制 AI 引用(@shared)", systemImage: "at")
-            } else {
-                Label("复制路径", systemImage: "doc.on.doc")
-            }
+            Label("复制路径", systemImage: "doc.on.doc")
         }
         Button {
             renameText = entry.name
