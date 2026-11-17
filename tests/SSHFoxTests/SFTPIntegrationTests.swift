@@ -22,6 +22,8 @@ import XCTest
 /// 所有写操作都在家目录下一个随机命名的目录里进行,结束时删掉。
 final class SFTPIntegrationTests: XCTestCase {
     private var service: CitadelSSHService!
+    /// 再开一条独立连接用:模拟「另一台服务器」。
+    private var makeService: (() -> CitadelSSHService)!
     /// 本次测试专用目录,`~/` 形式。
     private var base: String!
 
@@ -40,6 +42,7 @@ final class SFTPIntegrationTests: XCTestCase {
         host.authMethod = .privateKey
         host.hostPublicKeys = [hostKey.trimmingCharacters(in: .whitespacesAndNewlines)]
         service = CitadelSSHService(host: host, secret: key)
+        makeService = { CitadelSSHService(host: host, secret: key) }
 
         base = "~/sshfox-it-" + UUID().uuidString.prefix(8).lowercased()
         try await service.createDirectory(base)
@@ -289,6 +292,47 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertTrue(resolved.hasSuffix("/drop/inner/log (1).txt"))
     }
 
+    // MARK: - 发送到另一台服务器(App 中转)
+
+    func testRelayToAnotherServerNeverOverwrites() async throws {
+        // 「另一台服务器」用一条独立连接模拟;它的公共文件夹还不存在,中转时会建出来。
+        let other = makeService()
+        let otherShared = base + "/other-shared"
+        try await service.createDirectory(base + "/src")
+        let payload = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        try await service.upload(
+            from: try localFile(payload), to: base + "/src/build.log", overwrite: false
+        ) { _ in }
+        let entry = try await service.listDirectory(base + "/src").first { $0.name == "build.log" }!
+
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-relay-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: scratch) }
+        let sawUpload = ProgressFlag()
+        let first = try await FileBrowserModel.relay(
+            entry, from: service, to: other, sharedRoot: otherShared, scratch: scratch
+        ) { uploading, _ in if uploading { sawUpload.set() } }
+        XCTAssertEqual(first, "@shared/build.log")
+        XCTAssertTrue(sawUpload.value)
+
+        // 再发一次:对方已有同名文件,必须改名,原文件不动。
+        let second = try await FileBrowserModel.relay(
+            entry, from: service, to: other, sharedRoot: otherShared, scratch: scratch
+        ) { _, _ in }
+        XCTAssertEqual(second, "@shared/build (1).log")
+
+        let back = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfox-it-relay-back-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: back) }
+        try await other.download(otherShared + "/build.log", to: back) { _ in }
+        XCTAssertEqual(try Data(contentsOf: back), payload)
+
+        // 本机中转副本不留。
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: scratch.path)) ?? []
+        XCTAssertTrue(leftovers.isEmpty, "中转临时文件没清掉:\(leftovers)")
+        await other.disconnect()
+    }
+
     // MARK: - 公共文件夹解析(exec 连接,真实 shell)
 
     func testSharedFolderCanonicalizationOnRealShell() async throws {
@@ -318,4 +362,12 @@ final class SFTPIntegrationTests: XCTestCase {
         } catch PathGuardError.sharedFolderRejected {
         }
     }
+}
+
+/// 进度回调是 @Sendable 的,测试里用它记一下「上传阶段有没有回调过」。
+private final class ProgressFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var value: Bool { lock.withLock { flag } }
+    func set() { lock.withLock { flag = true } }
 }

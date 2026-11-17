@@ -105,6 +105,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    - 公共文件夹设置固化在 runtime 的 `ToolContext` 里，`TaskChatViewModel` 在 send 前比较 `runtimeBuiltWithShared`，变了就重建——否则用户关掉之后 AI 照样能读。
    - **对话附件**（`Features/Files/ChatAttachments.swift`，输入栏的回形针 / 拖到输入栏）把文件传进公共文件夹根，发送时在消息末尾附 `@shared/…` 清单，AI 用现有文件工具去读。三条约束：公共文件夹没开时**只解释、不替用户打开**（那等于替用户扩大 AI 的可读范围）；同名一律改名、**永不覆盖**（里面可能是别的任务的产出）；还有附件在传时禁用发送（否则消息里少一个引用，用户却以为带上了）。AI 读不了图片内容，照片附件只能被它拿去用（复制、处理），文案不要暗示它「看得到」。
    - **「只取不放」**（`SharedFolder.isReadOnlyOnThisDevice`，按设备存在 UserDefaults，不进备份）：开启后这台设备只能从公共文件夹下载 / 拖出，上传、拖入、建目录、改名、删除、对话附件全部不可用。拦截在 `FileBrowserModel` 各写入入口（`RemotePath.blocksSharedWrite`），UI 只是把按钮藏起来——不要只靠藏按钮。它**只约束人在 UI 上的操作**，AI 写入公共文件夹照旧逐次审批。
+   - **发送到另一台服务器**（`FileBrowserModel.send` / `relay`）：文件页与 Mac 右侧面板的右键「发送到…」，把文件放进对方公共文件夹根目录。**由 App 中转**（下到本机临时目录再传上去，临时副本成败都删），两台服务器之间不建连接、不交换凭据——不要改成让 A 直接 scp 到 B，那要把 B 的凭据放到 A 上。落点规则同对话附件：同名改名、**永不覆盖**；只发文件不发目录；「只取不放」时不可用（等于往别人的公共文件夹里放东西）。
 
 
 6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。

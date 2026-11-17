@@ -33,6 +33,13 @@ enum SharedFolder {
     static var isReadOnlyOnThisDevice: Bool {
         UserDefaults.standard.bool(forKey: readOnlyDefaultsKey)
     }
+    /// 「发送到另一台服务器」的候选:排除自己,只要开了公共文件夹的,按名字排。
+    static func sendTargets(from hosts: [SSHHost], excluding hostID: UUID) -> [SSHHost] {
+        hosts
+            .filter { $0.id != hostID && $0.sharedFolder != nil }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
     static let readOnlyNotice = "这台设备设置为公共文件夹「只取不放」,不能往里上传或修改。可以在右侧公共文件夹面板的菜单里关掉。"
 
     /// 不能直接当公共文件夹的系统目录。它们的**子目录**可以(比如 `/srv/team`),

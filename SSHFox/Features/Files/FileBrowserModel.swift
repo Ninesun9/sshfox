@@ -66,6 +66,8 @@ final class FileBrowserModel: ObservableObject {
     /// 公共文件夹 realpath 之后的绝对路径,用来判断「当前在不在公共文件夹里」。
     @Published private(set) var sharedRealRoot: String?
     @Published var errorMessage: String?
+    /// 成功类的一次性提示(比如「已发送到 B」)。传输行成功后就消失了,不留一句话用户不知道去哪找。
+    @Published var statusMessage: String?
     @Published var showHidden = false
     @Published var previewURL: URL?
     @Published var exportURL: URL?
@@ -464,6 +466,79 @@ final class FileBrowserModel: ObservableObject {
     /// 给 AI 用的引用:公共文件夹里的文件给 `@shared/…`,其余给绝对路径。
     func reference(for entry: RemoteFileEntry) -> String {
         RemotePath.sharedReference(for: entry.path, sharedRealRoot: sharedRealRoot) ?? entry.path
+    }
+}
+
+// MARK: - 发送到另一台服务器
+
+extension FileBrowserModel {
+    /// 能发往的服务器:除自己以外、开启了公共文件夹的。
+    var sendTargets: [SSHHost] {
+        SharedFolder.sendTargets(from: appState.database.hosts, excluding: host.id)
+    }
+
+    /// 把一个文件发到另一台服务器的公共文件夹根目录。
+    ///
+    /// 由 App 中转(先下到本机临时目录,再传上去),两台服务器之间不建任何连接、不交换凭据。
+    /// 落点同对话附件:同名自动改名,**永不覆盖**——对方公共文件夹里可能是别的任务的产出。
+    /// 「只取不放」时不允许:这等于往别人的公共文件夹里放东西。
+    func send(_ entry: RemoteFileEntry, to target: SSHHost) {
+        guard entry.kind == .file || entry.kind == .symlink else {
+            errorMessage = "只能发送文件。目录可以先在终端里压缩成一个文件再发。"
+            return
+        }
+        guard !SharedFolder.isReadOnlyOnThisDevice else {
+            errorMessage = SharedFolder.readOnlyNotice
+            return
+        }
+        let live = appState.database.host(id: target.id) ?? target
+        guard let root = live.sharedFolder else {
+            errorMessage = "「\(live.name)」没有开启公共文件夹,可以在它的连接设置里打开。"
+            return
+        }
+        guard let secret = appState.hostSecret(for: live) else {
+            errorMessage = "「\(live.name)」缺少凭据,请先在连接设置里保存密码或私钥。"
+            return
+        }
+        let sessions = appState.sshSessions
+        let scratch = downloadDirectory
+        let size = entry.size
+        let transfer = Transfer(
+            name: "\(entry.name) → \(live.name)", direction: .upload, total: size.map { $0 * 2 }
+        )
+        run(transfer, retry: { [weak self] in self?.send(entry, to: live) }) { [weak self] source, progress in
+            let destination = await sessions.fileService(for: live, secret: secret)
+            let reference = try await Self.relay(
+                entry, from: source, to: destination, sharedRoot: root, scratch: scratch
+            ) { uploading, bytes in
+                // 进度条一半是下载、一半是上传。
+                progress(uploading ? (size ?? 0) + bytes : bytes)
+            }
+            await MainActor.run {
+                self?.statusMessage = "已发送到「\(live.name)」的公共文件夹:\(reference)"
+            }
+        } onEnd: { _ in }
+    }
+
+    /// 中转的纯流程,只依赖两个 `RemoteFileService`,集成测试直接拿真服务器跑。
+    /// 返回对方那边的 `@shared/…` 引用。本机临时副本无论成败都删掉。
+    nonisolated static func relay(
+        _ entry: RemoteFileEntry,
+        from source: RemoteFileService,
+        to destination: RemoteFileService,
+        sharedRoot: String,
+        scratch: URL,
+        progress: @escaping @Sendable (_ uploading: Bool, _ bytes: UInt64) -> Void
+    ) async throws -> String {
+        let folder = scratch.appendingPathComponent("relay-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let local = folder.appendingPathComponent(ChatAttachmentModel.sanitizedName(entry.name))
+        try await source.download(entry.path, to: local) { progress(false, $0) }
+        try Task.checkCancellation()
+        return try await ChatAttachmentModel.upload(
+            local, name: entry.name, sharedRoot: sharedRoot, service: destination
+        ) { progress(true, $0) }
     }
 }
 

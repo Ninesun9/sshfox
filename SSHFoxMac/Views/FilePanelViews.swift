@@ -180,6 +180,85 @@ private struct PanelErrorBar: View {
     }
 }
 
+/// 成功类提示(「已发送到 B」),可关掉。
+private struct PanelStatusBar: View {
+    @Binding var message: String?
+
+    var body: some View {
+        if let text = message {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text(text)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button { message = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Palette.textTertiary)
+            }
+            .font(.system(size: 11))
+            .padding(8)
+            .background(Palette.raised)
+        }
+    }
+}
+
+/// 「发送到…」子菜单:列出其他开了公共文件夹的服务器。
+private struct SendToMenu: View {
+    @ObservedObject var model: FileBrowserModel
+    let entry: RemoteFileEntry
+
+    var body: some View {
+        let targets = model.sendTargets
+        Menu("发送到…的公共文件夹") {
+            if targets.isEmpty {
+                Text("其他服务器都没有开启公共文件夹")
+            }
+            ForEach(targets) { target in
+                Button(target.name) { model.send(entry, to: target) }
+            }
+        }
+    }
+}
+
+/// 段底部的传输列表:进度、失败原因、重试、取消。
+private struct PanelTransferList: View {
+    @ObservedObject var model: FileBrowserModel
+
+    var body: some View {
+        if !model.transfers.isEmpty {
+            Hairline()
+            VStack(spacing: 4) {
+                ForEach(model.transfers) { transfer in
+                    HStack(spacing: 6) {
+                        Image(systemName: transfer.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
+                            .foregroundStyle(transfer.failure == nil ? Palette.textSecondary : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(transfer.name).lineLimit(1).truncationMode(.middle)
+                            if let failure = transfer.failure {
+                                Text(failure).foregroundStyle(.orange).lineLimit(2)
+                            } else {
+                                ProgressView(value: transfer.fraction ?? 0).controlSize(.mini)
+                            }
+                        }
+                        if transfer.failure != nil, transfer.retry != nil {
+                            Button { model.retry(transfer.id) } label: { Image(systemName: "arrow.clockwise") }
+                                .buttonStyle(.hoverIcon)
+                                .help("重试")
+                        }
+                        Button { model.cancel(transfer.id) } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.hoverIcon)
+                            .help(transfer.failure == nil ? "取消" : "移除")
+                    }
+                    .font(.system(size: 11))
+                }
+            }
+            .padding(8)
+        }
+    }
+}
+
 private struct PanelHint: View {
     let symbol: String
     let text: String
@@ -237,6 +316,7 @@ struct RemoteTreeSection: View {
             }
             Hairline()
             PanelErrorBar(message: $model.errorMessage)
+            PanelStatusBar(message: $model.statusMessage)
 
             if model.path == nil {
                 if model.isLoading {
@@ -256,6 +336,7 @@ struct RemoteTreeSection: View {
                     .padding(.vertical, 4)
                 }
             }
+            PanelTransferList(model: model)
         }
         .task { await model.start(.home) }
         .quickLookPreview($model.previewURL)
@@ -291,6 +372,9 @@ struct RemoteTreeSection: View {
             } else {
                 Button("预览") { model.download(entry, intent: .preview) }
                 Button("下载到…") { model.download(entry, intent: .export) }
+                if !SharedFolder.isReadOnlyOnThisDevice {
+                    SendToMenu(model: model, entry: entry)
+                }
             }
             Divider()
             Button("复制路径") { PlatformClipboard.copy(entry.path) }
@@ -413,6 +497,7 @@ struct SharedFolderPanelSection: View {
             }
             Hairline()
             PanelErrorBar(message: $model.errorMessage)
+            PanelStatusBar(message: $model.statusMessage)
 
             if host.sharedFolder == nil {
                 PanelHint(
@@ -541,6 +626,9 @@ struct SharedFolderPanelSection: View {
                 } else {
                     Button("预览") { model.download(entry, intent: .preview) }
                     Button("下载到…") { model.download(entry, intent: .export) }
+                    if !readOnly {
+                        SendToMenu(model: model, entry: entry)
+                    }
                 }
                 Button("复制 AI 引用(\(model.reference(for: entry)))") {
                     PlatformClipboard.copy(model.reference(for: entry))
@@ -557,38 +645,7 @@ struct SharedFolderPanelSection: View {
             .help(model.reference(for: entry))
     }
 
-    @ViewBuilder
-    private var transfers: some View {
-        if !model.transfers.isEmpty {
-            Hairline()
-            VStack(spacing: 4) {
-                ForEach(model.transfers) { transfer in
-                    HStack(spacing: 6) {
-                        Image(systemName: transfer.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
-                            .foregroundStyle(transfer.failure == nil ? Palette.textSecondary : .orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(transfer.name).lineLimit(1).truncationMode(.middle)
-                            if let failure = transfer.failure {
-                                Text(failure).foregroundStyle(.orange).lineLimit(2)
-                            } else {
-                                ProgressView(value: transfer.fraction ?? 0).controlSize(.mini)
-                            }
-                        }
-                        if transfer.failure != nil, transfer.retry != nil {
-                            Button { model.retry(transfer.id) } label: { Image(systemName: "arrow.clockwise") }
-                                .buttonStyle(.hoverIcon)
-                                .help("重试")
-                        }
-                        Button { model.cancel(transfer.id) } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.hoverIcon)
-                            .help(transfer.failure == nil ? "取消" : "移除")
-                    }
-                    .font(.system(size: 11))
-                }
-            }
-            .padding(8)
-        }
-    }
+    private var transfers: some View { PanelTransferList(model: model) }
 
     /// 公共文件夹段不往根以上走:那就出了「公共」的范围,要看别处用目录树。
     private var canGoUp: Bool {
