@@ -103,6 +103,7 @@ xcodebuild -project SSHFox.xcodeproj -scheme SSHFox \
    - 第一次打开时用 SFTP 以 0700 建目录（`SharedFolder.directoryPermissions`）。模型不会自己建（硬约束 3 的思路），找不到时 `sharedFolderMissing` 告诉它请用户打开或经批准 `mkdir`。
    - 写入公共文件夹的审批卡片最前面带 `AgentRuntime.sharedWriteNotice`：别的任务能读到、读取不需审批。
    - 公共文件夹设置固化在 runtime 的 `ToolContext` 里，`TaskChatViewModel` 在 send 前比较 `runtimeBuiltWithShared`，变了就重建——否则用户关掉之后 AI 照样能读。
+   - **对话附件**（`Features/Files/ChatAttachments.swift`，输入栏的回形针 / 拖到输入栏）把文件传进公共文件夹根，发送时在消息末尾附 `@shared/…` 清单，AI 用现有文件工具去读。三条约束：公共文件夹没开时**只解释、不替用户打开**（那等于替用户扩大 AI 的可读范围）；同名一律改名、**永不覆盖**（里面可能是别的任务的产出）；还有附件在传时禁用发送（否则消息里少一个引用，用户却以为带上了）。AI 读不了图片内容，照片附件只能被它拿去用（复制、处理），文案不要暗示它「看得到」。
 
 
 6b. **建连必须共享 in-flight Task，不能写成「读锁拿 nil → await connect → 写锁存回」。** 读锁与写锁之间隔着 await，两个并发调用会各建一条连接、后者覆盖前者，先建的那条永远不会 `close()`（服务器上留悬空会话，TOFU 也跑两遍）。`disconnect()` 要取消 in-flight，`establishClient` 写回前检查 `Task.isCancelled`。

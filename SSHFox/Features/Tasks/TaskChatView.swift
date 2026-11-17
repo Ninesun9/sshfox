@@ -60,6 +60,8 @@ private struct TaskChatContentView: View {
     @State private var showingTerminal = false
     @State private var didSendInitialGoal = false
     @FocusState private var inputFocused: Bool
+    /// 对话附件(传进公共文件夹,发送时附上 @shared 引用)。见 `ChatAttachmentModel`。
+    @StateObject private var attachments = ChatAttachmentModel()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -270,7 +272,10 @@ private struct TaskChatContentView: View {
         }
         // 这一页**不挂** `.keyboardDismissBar()`:收起键盘的按钮已经做进输入栏左侧。
         // 两个都留会出现两个「收起键盘」入口,而且键盘上方那条会把输入框再顶高一截。
-        .onAppear { sendInitialGoalIfNeeded() }
+        .onAppear {
+            attachments.bind(appState: appState, hostID: vm.host.id)
+            sendInitialGoalIfNeeded()
+        }
     }
 
     private var skillBanner: some View {
@@ -331,6 +336,7 @@ private struct TaskChatContentView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.top, 4)
         }
+        ChatAttachmentStrip(model: attachments)
         HStack(alignment: .bottom, spacing: 10) {
             // 收起键盘。放在输入框**左侧**而不是键盘上方的工具条里,有两个理由:
             // 一是右侧已经被发送/停止占着,收起和发送挨在一起很容易误点——
@@ -352,6 +358,8 @@ private struct TaskChatContentView: View {
                 .transition(.scale.combined(with: .opacity))
             }
 
+            ChatAttachmentButton(model: attachments)
+
             TextField("描述你的开发任务…", text: $input, axis: .vertical)
                 .lineLimit(1...5)
                 .focused($inputFocused)
@@ -369,7 +377,9 @@ private struct TaskChatContentView: View {
                 }
             } else {
                 Button {
-                    vm.send(input)
+                    vm.send(ChatAttachmentModel.compose(
+                        text: input, references: attachments.takeReadyReferences()
+                    ))
                     input = ""
                     // 发出去之后收起键盘:此时输入框已被禁用(isRunning 期间不能再发),
                     // 键盘留着只会挡住正在流式输出的回复。
@@ -378,11 +388,22 @@ private struct TaskChatContentView: View {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 30))
                 }
-                .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
+                // 附件还在传时不让发:发出去的消息里会少一个引用,用户却以为带上了。
+                .disabled(
+                    (input.trimmingCharacters(in: .whitespaces).isEmpty && attachments.readyReferences.isEmpty)
+                        || attachments.hasUploading
+                )
             }
         }
         .animation(.snappy(duration: 0.18), value: inputFocused)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        // Mac 与 iPad 上可以直接把文件拖到输入栏。
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL)
+            guard !files.isEmpty else { return false }
+            attachments.add(urls: files)
+            return true
+        }
     }
 }

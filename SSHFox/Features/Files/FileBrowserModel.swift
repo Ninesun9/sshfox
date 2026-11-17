@@ -203,13 +203,7 @@ final class FileBrowserModel: ObservableObject {
         }
         do {
             let service = try await fileService()
-            for directory in RemotePath.cumulativePrefixes(shared) {
-                if try await !service.exists(directory) {
-                    try await service.createDirectory(
-                        directory, permissions: SharedFolder.directoryPermissions
-                    )
-                }
-            }
+            try await service.ensureDirectory(shared, permissions: SharedFolder.directoryPermissions)
             await open(shared)
             await resolveSharedRoot()
         } catch {
