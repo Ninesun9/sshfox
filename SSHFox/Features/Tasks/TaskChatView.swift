@@ -399,11 +399,6 @@ private struct TaskChatContentView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         // Mac 与 iPad 上可以直接把文件拖到输入栏。
-        .dropDestination(for: URL.self) { urls, _ in
-            let files = urls.filter(\.isFileURL)
-            guard !files.isEmpty else { return false }
-            attachments.add(urls: files)
-            return true
-        }
+        .localFileDrop { files in attachments.add(urls: files) }
     }
 }

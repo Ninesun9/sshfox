@@ -147,12 +147,7 @@ struct FileBrowserView: View {
             model.exportURL = nil
         }
         .quickLookPreview($model.previewURL)
-        .dropDestination(for: URL.self) { urls, _ in
-            let files = urls.filter(\.isFileURL)
-            guard !files.isEmpty else { return false }
-            model.upload(files)
-            return true
-        }
+        .localFileDrop { files in model.upload(files) }
         .confirmationDialog(
             uploadConflictTitle,
             isPresented: .init(

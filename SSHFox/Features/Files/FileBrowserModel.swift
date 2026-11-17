@@ -319,7 +319,12 @@ final class FileBrowserModel: ObservableObject {
 
     /// 从「文件」选回来的 URL。先查同名,有冲突就交给用户决定。
     func upload(_ urls: [URL]) {
-        guard let destination = path, !urls.isEmpty else { return }
+        guard !urls.isEmpty else { return }
+        guard let destination = path else {
+            // 不能静默丢掉:用户刚拖进来,什么都没发生只会以为拖放坏了。
+            errorMessage = "还没连上这个目录,等列表出来后再拖进来。"
+            return
+        }
         if blockedBySharedReadOnly(destination) { return }
         let folders = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
         if !folders.isEmpty {
