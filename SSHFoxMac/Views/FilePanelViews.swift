@@ -510,23 +510,21 @@ struct SharedFolderPanelSection: View {
             }
         }
         .overlay {
-            if dropTargeted {
+            if dropTargeted && !readOnly && host.sharedFolder != nil {
                 RoundedRectangle(cornerRadius: 6)
                     .strokeBorder(Color.accentColor, lineWidth: 2)
                     .padding(2)
                     .allowsHitTesting(false)
             }
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            let files = urls.filter(\.isFileURL)
-            guard !files.isEmpty, host.sharedFolder != nil else { return false }
+        .localFileDrop(isTargeted: $dropTargeted) { files in
+            guard host.sharedFolder != nil else { return }
             guard !readOnly else {
                 model.errorMessage = SharedFolder.readOnlyNotice
-                return false
+                return
             }
             model.upload(files)
-            return true
-        } isTargeted: { dropTargeted = $0 && !readOnly }
+        }
         .task(id: host.sharedFolder) {
             guard host.sharedFolder != nil else { return }
             await model.openSharedFolder()
