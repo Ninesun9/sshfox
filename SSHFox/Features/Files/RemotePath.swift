@@ -36,6 +36,11 @@ enum RemotePath {
         return result
     }
 
+    /// 「只取不放」时这次写入要不要拦:目标落在公共文件夹(含根本身)里才拦,别处照常。
+    static func blocksSharedWrite(to target: String, sharedRealRoot: String?, readOnly: Bool) -> Bool {
+        readOnly && sharedReference(for: target, sharedRealRoot: sharedRealRoot) != nil
+    }
+
     /// 绝对路径若落在公共文件夹(已 realpath 的根)里,换成 AI 能直接用的 `@shared/…` 引用。
     static func sharedReference(for path: String, sharedRealRoot: String?) -> String? {
         guard let root = sharedRealRoot else { return nil }
@@ -71,5 +76,24 @@ enum RemotePath {
 
     static func formatBytes(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+    }
+}
+
+extension RemoteFileEntry {
+    /// 列表里的图标(SF Symbols)。文件页与 Mac 右侧面板共用。
+    var symbolName: String {
+        switch kind {
+        case .directory: return "folder.fill"
+        case .symlink: return "link"
+        case .other: return "questionmark.square.dashed"
+        case .file:
+            switch (name as NSString).pathExtension.lowercased() {
+            case "png", "jpg", "jpeg", "gif", "heic", "webp", "svg": return "photo"
+            case "zip", "gz", "tgz", "xz", "bz2", "tar", "7z": return "doc.zipper"
+            case "log", "txt", "md": return "doc.text"
+            case "pdf": return "doc.richtext"
+            default: return "doc"
+            }
+        }
     }
 }

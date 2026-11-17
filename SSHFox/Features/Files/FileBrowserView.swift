@@ -210,14 +210,14 @@ struct FileBrowserView: View {
             } label: {
                 Label("上传文件", systemImage: "square.and.arrow.up")
             }
-            .disabled(model.path == nil)
+            .disabled(model.path == nil || model.sharedWritesBlocked)
             Button {
                 newFolderName = ""
                 showingNewFolder = true
             } label: {
                 Label("新建文件夹", systemImage: "folder.badge.plus")
             }
-            .disabled(model.path == nil)
+            .disabled(model.path == nil || model.sharedWritesBlocked)
 
             Divider()
 
@@ -389,21 +389,7 @@ private struct FileEntryRow: View {
         .contentShape(Rectangle())
     }
 
-    private var icon: String {
-        switch entry.kind {
-        case .directory: return "folder.fill"
-        case .symlink: return "link"
-        case .other: return "questionmark.square.dashed"
-        case .file:
-            switch (entry.name as NSString).pathExtension.lowercased() {
-            case "png", "jpg", "jpeg", "gif", "heic", "webp", "svg": return "photo"
-            case "zip", "gz", "tgz", "xz", "bz2", "tar", "7z": return "doc.zipper"
-            case "log", "txt", "md": return "doc.text"
-            case "pdf": return "doc.richtext"
-            default: return "doc"
-            }
-        }
-    }
+    private var icon: String { entry.symbolName }
 
     private var subtitle: String {
         var parts: [String] = []
