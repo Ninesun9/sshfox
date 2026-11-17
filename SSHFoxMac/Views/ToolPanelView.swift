@@ -26,8 +26,11 @@ struct ToolPanelView: View {
 
     @EnvironmentObject private var hosts: HostStore
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var db: AppDatabase
     @StateObject private var files = FilePanelState()
-    /// 目录树 / 缓存文件夹显示哪台服务器。手动选、按设备记住;空串 = 不显示(不建文件连接)。
+    /// 目录树 / 缓存文件夹显示哪台服务器;空串 = 不显示(不建文件连接)。
+    /// 跟随左侧当前聚焦的服务器(见 `followFocusedHost`),也可以在面板顶部手动换;
+    /// 手动换过之后,左侧切到别的服务器时还是跟过去。按设备记住。
     @AppStorage("filePanel.hostID") private var fileHostID = ""
 
     /// 三段:目录树 | 缓存文件夹 | 剪贴板·备忘录·片段。段间可拖动调整高度。
@@ -47,7 +50,7 @@ struct ToolPanelView: View {
                 } else {
                     Text(hosts.hosts.isEmpty
                          ? "添加服务器后,可以在这里看它的目录和缓存文件夹。"
-                         : "在上方选择一台服务器,这里显示它的目录树和缓存文件夹。")
+                         : "切到一台服务器的终端或任务,或在上方选择服务器,这里显示它的目录树和缓存文件夹。")
                         .font(.system(size: 11))
                         .foregroundStyle(Palette.textTertiary)
                         .multilineTextAlignment(.center)
@@ -60,6 +63,11 @@ struct ToolPanelView: View {
         }
         .frame(minWidth: 260)
         .background(Palette.chrome)
+        // 左侧切到另一台服务器(终端或任务)时右侧跟过去;切到本机终端时保持原样,
+        // 免得一切本机文件面板就空了。只在「左侧的服务器变了」时改,所以手动选的会一直保留到下次切换。
+        .onChange(of: focusedHostID, initial: true) { _, hostID in
+            if let hostID { fileHostID = hostID.uuidString }
+        }
         .onChange(of: hosts.hosts.map(\.id)) { _, ids in
             files.prune(keeping: Set(ids))
             if !fileHostID.isEmpty, !ids.contains(where: { $0.uuidString == fileHostID }) {
@@ -70,6 +78,16 @@ struct ToolPanelView: View {
 
     private var selectedHost: SSHHost? {
         hosts.hosts.first { $0.id.uuidString == fileHostID }
+    }
+
+    /// 左侧当前聚焦的窗格对应的服务器:SSH 终端取它的主机,AI 任务取任务工作区的主机,本机终端为 nil。
+    private var focusedHostID: UUID? {
+        guard let tab = workspace.selectedTab else { return nil }
+        if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
+            guard let task = db.tasks.first(where: { $0.id == taskID }) else { return nil }
+            return db.workspace(id: task.workspaceID)?.hostID
+        }
+        return workspace.panes[tab.focusedPaneID]?.kind.hostID
     }
 
     private var toolSection: some View {
