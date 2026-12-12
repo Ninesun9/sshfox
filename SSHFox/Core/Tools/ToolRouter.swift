@@ -16,6 +16,8 @@ struct ToolContext {
     /// 关掉时只撤 `start_background_job`:查询和终止已有 Job 永远可用,
     /// 不能让人买过又退订之后,眼看着远端还在跑的 Job 却停不掉。
     var backgroundJobsEnabled = true
+    /// 任务间邮件的收件人查询与投递(见 `MailTools`)。nil 表示不支持写信。
+    var mail: MailBridge?
     var pathGuard: PathGuard { PathGuard(workspaceRoot: workspaceRoot) }
 }
 
@@ -39,8 +41,25 @@ struct ToolRouter {
 
     /// 本次请求实际暴露给模型的工具——按权益裁掉不可用的,模型就不会去调、也不会弹无用的审批卡片。
     var schemas: [[String: Any]] {
-        guard !context.backgroundJobsEnabled else { return Self.toolSchemas }
-        return Self.toolSchemas.filter { ($0["name"] as? String) != "start_background_job" }
+        var hidden: Set<String> = []
+        if !context.backgroundJobsEnabled { hidden.insert("start_background_job") }
+        // 不支持写信时撤掉这两个工具,模型就不会去想这条路。
+        if context.mail == nil {
+            hidden.formUnion(["list_mail_recipients", "send_mail"])
+        }
+        return Self.toolSchemas.filter { !hidden.contains($0["name"] as? String ?? "") }
+    }
+
+    /// 用户给这个任务开了「自动批准写信」。只对 `send_mail` 生效,其余工具照常审批。
+    func mailAutoApproved(toolName: String) async -> Bool {
+        guard toolName == "send_mail", let mail = context.mail else { return false }
+        return await mail.autoApprove()
+    }
+
+    /// 审批卡片上的收件人写法。不是写信或 id 认不出时为 nil。
+    func mailRecipientLabel(toolName: String, args: [String: Any]) async -> String? {
+        guard toolName == "send_mail" else { return nil }
+        return await MailTools.recipientLabel(args: args, context: context)
     }
 
     /// OpenAI function-calling 格式的工具声明(全集)。
@@ -200,6 +219,30 @@ struct ToolRouter {
                     ],
                 ] as [String: Any],
             ],
+            [
+                "name": "list_mail_recipients",
+                "description": "列出可以写信的对象:用户在 SSHFox 里的其他任务(可能在别的项目、别的服务器上),以及可以新建任务的工作区。只读。",
+                "parameters": ["type": "object", "properties": [:] as [String: Any]] as [String: Any],
+            ],
+            [
+                "name": "send_mail",
+                "description": "给另一个任务写信,或写给某个工作区(在那里新建一个任务)。用于需要别的项目配合时(例如后端改了接口,前端要同步),或回复别的任务的来信。信进对方的收件箱,要等用户转交给那边的 AI 才会处理,不会立即得到回复;对方的回信也会进本任务的收件箱、由用户转交给你。files 里的文件会复制到对方工作区的 sshfox-attachments/;你无法读写对方工作区。需要用户批准。",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "to": ["type": "string", "description": "收件人 id:list_mail_recipients 返回的任务或工作区 id;回信时填来信里的发信任务 id"],
+                        "subject": ["type": "string", "description": "主题,不超过 60 字。写给工作区时它也是新任务的标题"],
+                        "body": ["type": "string", "description": "正文:背景、需要对方做什么、验收标准。对方看不到本对话,要写完整"],
+                        "in_reply_to": ["type": "string", "description": "可选,回信时填来信的邮件 id"],
+                        "files": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "可选,本工作区内要随信附上的文件路径(最多 5 个),例如变更后的接口定义",
+                        ] as [String: Any],
+                    ],
+                    "required": ["to", "subject", "body"],
+                ] as [String: Any],
+            ],
         ]
     }
 
@@ -245,6 +288,10 @@ struct ToolRouter {
             return try await SkillTools.listSkills(args: args, context: context)
         case "load_skill":
             return try await SkillTools.loadSkill(args: args, context: context)
+        case "list_mail_recipients":
+            return await MailTools.listRecipients(context: context)
+        case "send_mail":
+            return try await MailTools.send(args: args, context: context)
         default:
             throw ToolError.unknownTool(name)
         }

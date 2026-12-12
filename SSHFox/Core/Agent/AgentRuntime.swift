@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Agent 事件(UI 消费)
 
-struct ApprovalRequest: Identifiable, Sendable {
+struct ApprovalRequest: Identifiable, Sendable, Codable {
     let id: String              // tool call id
     let toolName: String
     let preview: String         // 展示给用户的命令/修改摘要
@@ -29,12 +29,29 @@ enum AgentEvent: Sendable {
     case runError(String)
 }
 
+// MARK: - 工具箱
+
+/// 运行时眼里的「一组工具」。任务用 `ToolRouter`(SSH + 文件 + 邮件),
+/// 总管用 `CoordinatorToolbox`(只读本机数据库,docs/CONTROL_PLANE.md §6b)。
+/// 审批、策略、上下文裁剪都在运行时里,两边共用同一套。
+protocol AgentToolbox {
+    /// 本次请求暴露给模型的工具声明。
+    var schemas: [[String: Any]] { get }
+    func execute(name: String, argumentsJSON: String) async throws -> String
+    /// 审批卡片上的收件人写法(只对写信有意义)。
+    func mailRecipientLabel(toolName: String, args: [String: Any]) async -> String?
+    /// 用户给这个对话开了「自动批准写信」。
+    func mailAutoApproved(toolName: String) async -> Bool
+}
+
+extension ToolRouter: AgentToolbox {}
+
 // MARK: - Agent Runtime
 
 /// 多轮工具调用循环:模型流式输出 → 工具调用 → 权限判定 → 执行 → 回填结果 → 继续。
 actor AgentRuntime {
     private let provider: ModelProvider
-    private let router: ToolRouter
+    private let router: any AgentToolbox
     private let policy = PolicyEngine()
     private let workspaceRoot: String
     private let maxSteps = 24
@@ -42,6 +59,9 @@ actor AgentRuntime {
     /// 上下文控制:只有最近 N 条工具结果按原样发给模型,更早的压缩成摘要。
     /// 工具结果(文件内容、grep、diff)是 prompt 膨胀的主要来源,而模型通常只需要最近几条。
     /// 注意:压缩只作用于**发送给模型的副本**,本地保存的完整转录不受影响。
+    /// `cancel()` 收尾时的说明。上层据此区分「被叫停」与「自己停下」(后者才值得发通知)。
+    static let stoppedNote = "已停止"
+
     static let fullToolResultWindow = 6
     static let prunedToolResultChars = 400
 
@@ -59,11 +79,12 @@ actor AgentRuntime {
         case cancelled
     }
     private var eventContinuation: AsyncStream<AgentEvent>.Continuation?
+    private var control: ControlSession?
     private var runTask: Task<Void, Never>?
 
     init(
         provider: ModelProvider,
-        router: ToolRouter,
+        router: any AgentToolbox,
         workspaceRoot: String,
         initialTranscript: [ProviderMessage]
     ) {
@@ -151,7 +172,9 @@ actor AgentRuntime {
 
     // MARK: 用户交互入口
 
-    func send(userMessage: String, systemPrompt: String) {
+    func send(userMessage: String, systemPrompt: String, control: ControlSession? = nil, prepared: ProviderMessage? = nil) {
+        guard !Task.isCancelled else { return }
+        self.control = control
         // 兼容之前因退出页面、取消审批或异常中断而保存下来的不完整转录。
         transcript = Self.repairingDanglingToolCalls(transcript)
         // 每次发送都刷新 system(含 Skills 启用变更),保证任务中改 skill 能生效。
@@ -165,9 +188,29 @@ actor AgentRuntime {
         } else {
             transcript.insert(.system(systemPrompt), at: 0)
         }
-        transcript.append(.user(userMessage))
+        transcript.append(prepared ?? .user(userMessage))
         emit(.transcriptUpdated(transcript))
         startRunLoop()
+    }
+
+    /// 只恢复检查点中尚未执行的调用。重新评估策略，不继承原设备的批准。
+    func resumeCheckpoint(systemPrompt: String, calls: [ToolCallPayload], control: ControlSession) {
+        guard !Task.isCancelled else { return }
+        self.control = control
+        if let index = transcript.firstIndex(where: { $0.role == "system" }) {
+            transcript[index].content = systemPrompt
+        } else {
+            transcript.insert(.system(systemPrompt), at: 0)
+        }
+        emit(.transcriptUpdated(transcript))
+        runTask = Task {
+            do {
+                if !calls.isEmpty { try await handleToolCalls(calls, resuming: true) }
+                try Task.checkCancellation()
+                await runLoop()
+            } catch is CancellationError { return }
+            catch { emit(.runFinished(.failed, note: error.localizedDescription)) }
+        }
     }
 
     func resolveApproval(id: String, approved: Bool) {
@@ -183,7 +226,7 @@ actor AgentRuntime {
             continuation.resume(returning: .cancelled)
         }
         approvalContinuations.removeAll()
-        emit(.runFinished(.paused, note: "已停止"))
+        emit(.runFinished(.paused, note: Self.stoppedNote))
     }
 
     // MARK: 主循环
@@ -201,9 +244,20 @@ actor AgentRuntime {
             if Task.isCancelled { return }
             steps += 1
             do {
+                if let control {
+                    let queued = await control.takeInstructions()
+                    try Task.checkCancellation()
+                    if !queued.isEmpty {
+                        transcript += queued.map(ProviderMessage.user)
+                        emit(.transcriptUpdated(transcript))
+                    }
+                    try await control.checkpoint(transcript, phase: .thinking)
+                    try Task.checkCancellation()
+                }
                 let outcome = try await streamOneRound()
                 switch outcome {
                 case .finished:
+                    if let control, await control.hasInstructions { continue }
                     emit(.runFinished(.completed, note: nil))
                     return
                 case .toolCalls(let calls):
@@ -264,10 +318,10 @@ actor AgentRuntime {
         return toolCalls.isEmpty ? .finished : .toolCalls(toolCalls)
     }
 
-    private func handleToolCalls(_ calls: [ToolCallPayload]) async throws {
+    private func handleToolCalls(_ calls: [ToolCallPayload], resuming: Bool = false) async throws {
         // 无论正常结束、用户取消还是页面退出，都保证这一轮的每个 tool_call_id
         // 有对应结果，避免下次请求因转录结构不完整而被接口拒绝。
-        defer { appendMissingToolResults(for: calls) }
+        defer { if control == nil { appendMissingToolResults(for: calls) } }
         for call in calls {
             try Task.checkCancellation()
             let name = call.function.name
@@ -276,30 +330,45 @@ actor AgentRuntime {
                 with: Data(argsJSON.utf8)
             ) as? [String: Any]) ?? [:]
 
-            let preview = Self.preview(toolName: name, args: args)
+            // 收件人在审批卡片上要写成「任务 / 服务器 · 工作区」,不能只给一个 UUID(硬约束 8e)。
+            let targetLabel = await router.mailRecipientLabel(toolName: name, args: args)
+            let preview = Self.preview(toolName: name, args: args, targetLabel: targetLabel)
             let decision = policy.evaluate(
                 toolName: name, arguments: args, workspaceRoot: workspaceRoot
             )
 
             var approved = true
+            var mailApproval: Bool?
             switch decision {
             case .allow:
                 break
             case .block(let reason):
                 appendToolResult(call: call, output: "已被安全策略阻止:\(reason)", denied: true)
+                try await control?.checkpoint(transcript, phase: .result)
                 continue
-            case .ask(let risk, let reason):
+            case .ask:
+                // 用户给这个任务开了「自动批准写信」:只免 send_mail 的卡片。
+                // 收件那头仍有往来轮数与频率上限(`MailAutomation`),不会无限来回。
+                if !resuming, await router.mailAutoApproved(toolName: name) {
+                    mailApproval = true
+                    break
+                }
+                try Task.checkCancellation()
+                guard case .ask(let risk, let reason) = decision else { break }
                 let request = ApprovalRequest(
                     id: call.id, toolName: name, preview: preview,
                     cwd: workspaceRoot, risk: risk, reason: reason,
-                    detail: Self.approvalDetail(toolName: name, args: args)
+                    detail: Self.approvalDetail(toolName: name, args: args, targetLabel: targetLabel)
                 )
+                try await control?.checkpoint(transcript, phase: .waiting(request, call))
+                try Task.checkCancellation()
                 emit(.approvalRequired(request))
                 let outcome = await withCheckedContinuation { continuation in
                     approvalContinuations[call.id] = continuation
                 }
                 switch outcome {
                 case .approved:
+                    if name == "send_mail" { mailApproval = false }
                     approved = true
                 case .denied:
                     approved = false
@@ -311,12 +380,19 @@ actor AgentRuntime {
 
             guard approved else {
                 appendToolResult(call: call, output: "用户拒绝了此操作。请调整方案或询问用户意见。", denied: true)
+                try await control?.checkpoint(transcript, phase: .result)
                 continue
             }
 
+            // 写前记录必须已落盘。若断线发生在命令发出之后，接管端只能核查，不得自动重试。
+            try await control?.checkpoint(transcript, phase: .executing(call))
+            try Task.checkCancellation()
             emit(.toolStarted(id: call.id, name: name, preview: preview))
             do {
-                var output = try await router.execute(name: name, argumentsJSON: argsJSON)
+                try Task.checkCancellation()
+                var output = try await MailTools.$autoApproved.withValue(mailApproval) {
+                    try await router.execute(name: name, argumentsJSON: argsJSON)
+                }
                 if output.count > 8_000 {
                     output = String(output.prefix(8_000)) + "\n…[结果已截断]"
                 }
@@ -333,8 +409,12 @@ actor AgentRuntime {
                 // 由 `appendMissingToolResults` 写入正确的中断说明。
                 throw CancellationError()
             } catch {
+                if control != nil && !PolicyEngine.readOnlyTools.contains(name) {
+                    throw RemoteTaskStore.StoreError.conflict("工具结果未能确认，已暂停。请在远程控制中核查后接管。")
+                }
                 appendToolResult(call: call, output: "工具执行失败:\(error.localizedDescription)", denied: false)
             }
+            try await control?.checkpoint(transcript, phase: .result)
         }
     }
 
@@ -360,7 +440,10 @@ actor AgentRuntime {
     static let approvalDetailLimit = 8_000
 
     /// 写入类工具的审批详情(纯逻辑,便于单测)。其他工具返回 nil。
-    static func approvalDetail(toolName: String, args: [String: Any]) -> String? {
+    ///
+    /// `send_mail` 也算:它把一段话和若干文件送进另一个任务、交给另一个 AI,
+    /// 用户得看到全文与文件清单才谈得上批准。
+    static func approvalDetail(toolName: String, args: [String: Any], targetLabel: String? = nil) -> String? {
         var text: String
         switch toolName {
         case "apply_patch":
@@ -379,6 +462,22 @@ actor AgentRuntime {
         case "create_file":
             let content = args["content"] as? String ?? ""
             text = content.isEmpty ? "(空文件)" : content
+        case "send_mail":
+            let files = (args["files"] as? [Any] ?? []).compactMap { $0 as? String }
+            var lines = [
+                "收件人:\(targetLabel ?? "认不出这个 id(批准也会失败)")",
+                "主题:\(args["subject"] as? String ?? "")",
+            ]
+            if let reply = args["in_reply_to"] as? String, !reply.isEmpty {
+                lines.append("回复邮件:\(reply)")
+            }
+            if !files.isEmpty {
+                lines.append("复制到对方工作区的附件:")
+                lines += files.map { "- " + $0 }
+            }
+            lines.append("── 正文(进对方收件箱,要你再点一次才会交给那边的 AI)──")
+            lines.append(args["body"] as? String ?? "")
+            text = lines.joined(separator: "\n")
         default:
             return nil
         }
@@ -390,8 +489,12 @@ actor AgentRuntime {
         return text
     }
 
-    private static func preview(toolName: String, args: [String: Any]) -> String {
+    static func preview(toolName: String, args: [String: Any], targetLabel: String? = nil) -> String {
         switch toolName {
+        case "send_mail":
+            return "写信给 \(targetLabel ?? "?"):\(args["subject"] as? String ?? "?")"
+        case "list_mail_recipients":
+            return "查看可以写信的对象"
         case "run_command":
             return args["command"] as? String ?? "?"
         case "apply_patch":

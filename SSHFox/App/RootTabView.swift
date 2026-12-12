@@ -59,10 +59,8 @@ struct RootTabView: View {
                 // 原来两处都有:服务器页顶部一条列表 + 这个角标。撤掉服务器页那条是因为
                 // 两处渲染的是同一份 tasksNeedingAttention()、同一个 TaskLocationRowView,
                 // 而任务页本来就把它们排到最前面、还带着预览——服务器页那条纯属重复维护。
-                // 当初留着它的理由是"服务器页是默认落地页,零点击可见",但按当前架构站不住:
-                // waitingApproval(真正紧急、AI 卡住等你点的那种)离开页面就被清成 paused,
-                // 这里今天只会出现 failed——一个已经跑完但失败的任务,不会因为晚一分钟
-                // 看见而变得更糟,不值得为它单独占服务器页一块地方。
+                // 任务改由 `TaskRunHub` 托管后,waitingApproval 离开页面也会保留,
+                // 这个角标就是「有任务卡着等你点」的被动信号;任务页把它们排在最前。
                 .badge(attentionCount)
                 .tag(MainTab.tasks)
 

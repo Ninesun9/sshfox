@@ -36,7 +36,9 @@ final class EntitlementsTests: XCTestCase {
     }
 
     func testProExposesAllTools() {
-        let router = ToolRouter(context: ToolContext(ssh: FakeSSHService(), workspaceRoot: "/p"))
+        var context = ToolContext(ssh: FakeSSHService(), workspaceRoot: "/p")
+        context.mail = MailBridge(recipients: { [] }, send: { _ in "" })
+        let router = ToolRouter(context: context)
         XCTAssertEqual(router.schemas.count, ToolRouter.toolSchemas.count)
     }
 

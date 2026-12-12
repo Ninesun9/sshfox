@@ -5,15 +5,16 @@ import SwiftUI
 /// `waitingApproval` 排在最前:审批一旦没人点,`AgentRuntime` 会一直挂在
 /// `CheckedContinuation` 上,表现成「AI 不动了」。
 ///
-/// ⚠️ 但按当前架构,`waitingApproval` **只在对话页开着时存在**——
-/// 离开页面 `detach()` 会把它转成 paused,冷启动 `reconcileInterruptedTasks` 也会。
-/// 也就是说"任务在另一台服务器上等你确认"这个场景现在不可能出现,
-/// 这一条要等 `AgentRuntime` 提升到 `AppState`(见 AGENTS.md P1)之后才会真正亮起。
-/// 所以这里同时收集 `failed`:那是今天就会发生、而且原本很难被发现的情况。
+/// 任务控制器由 `TaskRunHub` 托管之后,离开对话页不再把 `waitingApproval` 清成 paused,
+/// 「任务在另一台服务器上等你确认」这个场景真实存在了,这里排第一位就是为它。
+/// 冷启动时 `reconcileInterruptedTasks` 仍会把它回收(runtime 不跨进程存活)。
+/// 同时收集 `failed`:已经跑完但失败、原本很难被发现的情况。
 @MainActor
 func tasksNeedingAttention(in db: AppDatabase) -> [TaskRecord] {
-    db.tasks
-        .filter { $0.status == .waitingApproval || $0.status == .failed }
+    // 收件箱里有信等转交的也算:不点「交给 AI」它就永远躺着(收信不会自动开跑)。
+    let withMail = Set(db.mails.filter(\.isPending).map(\.toTaskID))
+    return db.tasks
+        .filter { $0.status == .waitingApproval || $0.status == .failed || withMail.contains($0.id) }
         .sorted { lhs, rhs in
             if lhs.status != rhs.status { return lhs.status == .waitingApproval }
             return lhs.updatedAt > rhs.updatedAt
@@ -82,7 +83,7 @@ struct TaskRowView: View {
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    Text(task.updatedAt.formatted(.relative(presentation: .named)))
+                    Text(task.updatedAt.formatted(.relative(presentation: .named).locale(.app)))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -113,7 +114,7 @@ struct TaskLocationRowView: View {
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    Text(task.updatedAt.formatted(.relative(presentation: .named)))
+                    Text(task.updatedAt.formatted(.relative(presentation: .named).locale(.app)))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -121,6 +122,7 @@ struct TaskLocationRowView: View {
                 HStack(spacing: 8) {
                     StatusBadge(status: task.status)
                     RunningJobsBadge(taskID: task.id)
+                    PendingMailBadge(taskID: task.id)
                     Text(taskLocationText(task, in: db))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -134,6 +136,23 @@ struct TaskLocationRowView: View {
             }
         }
         .padding(.vertical, 3)
+    }
+}
+
+/// 任务行上的收件箱标记:有几封信等你决定是否交给 AI。
+private struct PendingMailBadge: View {
+    @EnvironmentObject private var db: AppDatabase
+    let taskID: UUID
+
+    var body: some View {
+        let count = db.pendingMails(for: taskID).count
+        if count > 0 {
+            Label("\(count)", systemImage: "envelope.fill")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .labelStyle(.titleAndIcon)
+                .accessibilityLabel("\(count) 封邮件待处理")
+        }
     }
 }
 

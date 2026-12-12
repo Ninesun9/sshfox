@@ -34,14 +34,17 @@ struct TaskTabView: View {
                 // 用赋值而不是 append:请求方刚把标签栏切过来,这里应该是一条干净的
                 // 「列表 → 这个任务」路径,而不是叠在用户上次浏览剩下的栈上面。
                 .onChange(of: appState.pendingTaskID) { _, taskID in
-                    guard let taskID, db.tasks.contains(where: { $0.id == taskID }) else { return }
-                    path = [taskID]
-                    appState.pendingTaskID = nil
+                    consumePendingTask(taskID)
                 }
+                // 从通知冷启动时,请求可能在这一页建出来之前就到了,onChange 看不到那次变化。
+                .onAppear { consumePendingTask(appState.pendingTaskID) }
                 // 路由值就是 taskID。这个栈只有两层、只有一种目的地,
                 // 再包一层单成员枚举没有信息量。
                 .navigationDestination(for: UUID.self) { taskID in
-                    if let task = db.tasks.first(where: { $0.id == taskID }) {
+                    // 总管借用同一条路由(固定 id),不必为它单独起一层枚举。
+                    if taskID == CoordinatorState.id {
+                        CoordinatorView()
+                    } else if let task = db.tasks.first(where: { $0.id == taskID }) {
                         TaskChatView(task: task)
                     } else {
                         ContentUnavailableView(
@@ -56,13 +59,49 @@ struct TaskTabView: View {
             NewTaskFlowView { taskID in path.append(taskID) }
         }
     }
+
+    private func consumePendingTask(_ taskID: UUID?) {
+        guard let taskID, db.tasks.contains(where: { $0.id == taskID }) else { return }
+        // 已经开着就不重推一遍,否则同一个任务页会被拆掉重建。
+        if path.last != taskID { path = [taskID] }
+        appState.pendingTaskID = nil
+    }
 }
 
 private struct TaskListPage: View {
+    @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var db: AppDatabase
     @Binding var showingNewTask: Bool
 
+    /// 「任务」看全部 AI 任务,「运行中」看各台服务器上在跑的东西(docs/CONTROL_PLANE.md §4)。
+    /// 放在任务页顶部而不是新开一个底部标签:四页结构不变,也不新增第二个任务创建入口(4e)。
+    enum Mode: Hashable { case tasks, running }
+    @State private var mode: Mode = .tasks
+
     var body: some View {
+        Group {
+            switch mode {
+            case .tasks: taskList
+            case .running: RunBoardView(appState: appState)
+            }
+        }
+        .navigationTitle(mode == .tasks ? "任务" : "运行中")
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("显示", selection: $mode) {
+                    Text("任务").tag(Mode.tasks)
+                    Text("运行中").tag(Mode.running)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 220)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button { showingNewTask = true } label: { Image(systemName: "plus") }
+            }
+        }
+    }
+
+    private var taskList: some View {
         List {
             if db.tasks.isEmpty {
                 Section {
@@ -77,6 +116,12 @@ private struct TaskListPage: View {
                 }
             }
 
+            if !db.tasks.isEmpty {
+                Section {
+                    NavigationLink(value: CoordinatorState.id) { CoordinatorRow() }
+                }
+            }
+
             ForEach(sortedTasks) { task in
                 NavigationLink(value: task.id) {
                     TaskLocationRowView(task: task)
@@ -85,10 +130,6 @@ private struct TaskListPage: View {
             .onDelete { indexSet in
                 for index in indexSet { db.deleteTask(sortedTasks[index]) }
             }
-        }
-        .navigationTitle("任务")
-        .toolbar {
-            Button { showingNewTask = true } label: { Image(systemName: "plus") }
         }
     }
 

@@ -16,7 +16,9 @@ enum PolicyDecision {
 struct PolicyEngine {
     static let readOnlyTools: Set<String> = [
         "read_file", "list_directory", "search_files", "git_status", "git_diff", "read_job_log",
-        "list_skills", "load_skill",
+        "list_skills", "load_skill", "list_mail_recipients",
+        // 总管的四个工具只读本机数据库(docs/CONTROL_PLANE.md §6b)。
+        "list_tasks", "task_summary", "list_attention", "run_board",
     ]
 
     /// 高风险命令识别。
@@ -105,6 +107,11 @@ struct PolicyEngine {
 
         case "kill_job":
             return .ask(risk: .medium, reason: "终止一个后台任务")
+
+        case "send_mail":
+            let files = (arguments["files"] as? [Any])?.count ?? 0
+            let suffix = files > 0 ? ",并复制 \(files) 个文件过去" : ""
+            return .ask(risk: .medium, reason: "给另一个任务写信(对方要等你转交才会处理)\(suffix)")
 
         default:
             return .ask(risk: .medium, reason: "未知工具 \(toolName)")
