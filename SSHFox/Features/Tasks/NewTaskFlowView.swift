@@ -63,14 +63,14 @@ private struct HostPickList: View {
 
     var body: some View {
         List {
-            if db.hosts.isEmpty {
+            if db.agentHosts.isEmpty {
                 ContentUnavailableView {
                     Label("还没有服务器", systemImage: "server.rack")
                 } description: {
                     Text("先添加一台服务器,才能在上面开任务。")
                 }
             } else {
-                ForEach(db.hosts) { host in
+                ForEach(db.agentHosts) { host in
                     Button {
                         path.append(.workspaces(hostID: host.id))
                     } label: {
@@ -87,7 +87,7 @@ private struct HostPickList: View {
                                 Text(host.name)
                                     .font(.body)
                                     .foregroundStyle(.primary)
-                                Text("\(host.username)@\(host.hostname)")
+                                Text(host.isLocal ? "这台 Mac,不经过 SSH" : "\(host.username)@\(host.hostname)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

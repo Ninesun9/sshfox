@@ -37,6 +37,11 @@ final class TaskChatViewModel: ObservableObject {
     private(set) var host: SSHHost
     private let appState: AppState
     private var runtime: AgentRuntime?
+    @Published var unsentDraft: String?
+    private var releasing: Task<Void, Never>?
+    private var control: ControlSession?
+    private var preparation: Task<Void, Never>?
+    var onIdle: (() -> Void)?
     private var eventTask: Task<Void, Never>?
     /// 攒着还没刷进 `streamingText` 的增量。
     private var pendingDelta = ""
@@ -55,6 +60,21 @@ final class TaskChatViewModel: ObservableObject {
     /// 用户在设置里换了默认模型、改了地址或 Key 之后,不重建的话任务会一直打旧模型——
     /// 旧模型不可用时表现为「切了模型也推进不了」。
     private var runtimeBuiltWithModel: ModelSignature?
+    /// 构建 runtime 时的主机凭据。runtime 的 ToolContext 固化着当时那条 SSH 通道;
+    /// 控制器现在由 `TaskRunHub` 托管、可以跨页面存活,用户中途改了密码 / 私钥,
+    /// 不重建就会一直拿旧 secret 去连(硬约束 4b)。
+    private var runtimeBuiltWithHostSecret: String?
+    private var runtimeHost: SSHHost?
+
+    /// 有页面挂着、正在跑、或有待批审批时,`TaskRunHub` 不回收它。
+    var isBusy: Bool { isRunning || pendingApproval != nil }
+
+    /// 一轮跑完时回调(`TaskRunHub` 用它回收已无页面挂着的控制器)。
+    var onRunFinished: (() -> Void)?
+
+    /// 任务需要用户的时刻(等审批、完成、失败、自己停下)。`TaskRunHub` 据此发本机通知,
+    /// 第二个参数是等审批时的工具名。用户主动停止不算。
+    var onAttention: ((TaskNoticeKind, String?) -> Void)?
 
     private struct ModelSignature: Equatable {
         let config: ModelConfiguration
@@ -64,7 +84,7 @@ final class TaskChatViewModel: ObservableObject {
     /// 当前设置下应该使用的模型。拿不到(未配置或缺 Key)时返回 nil,交给 ensureRuntime 报错。
     private var currentModelSignature: ModelSignature? {
         guard let config = appState.database.defaultModelConfig,
-              let key = appState.modelAPIKey(for: config), !key.isEmpty
+              let key = appState.providerIdentity(for: config), !key.isEmpty
         else { return nil }
         return ModelSignature(config: config, apiKey: key)
     }
@@ -132,7 +152,11 @@ final class TaskChatViewModel: ObservableObject {
     var modelName: String { appState.database.defaultModelConfig?.name ?? "未配置" }
     /// 这台主机开没开任务同步。聊天页据此决定要不要显示"已送达"标记——
     /// 没开的主机上显示打钩,等于承诺了一个不存在的能力。
-    var syncEnabled: Bool { currentHost.syncsTasksToServer }
+    var syncEnabled: Bool {
+        guard currentHost.syncsTasksToServer else { return false }
+        do { return try ControlPair.load(host: currentHost, keychain: appState.keychain) == nil }
+        catch { return false }
+    }
 
     /// 数据库里这台主机的最新记录。取 SSH 会话时一律用它,不用 init 时的快照 `host`:
     /// 快照里可能还没有首次连接采到的指纹,拿它去取会话会和别处互相顶掉连接。
@@ -147,7 +171,7 @@ final class TaskChatViewModel: ObservableObject {
             setupError = "还没有配置模型。请到「设置」里添加模型 API(支持 DeepSeek 预设)。"
             return nil
         }
-        guard let apiKey = appState.modelAPIKey(for: modelConfig), !apiKey.isEmpty else {
+        guard let apiKey = appState.providerIdentity(for: modelConfig), !apiKey.isEmpty else {
             setupError = "模型「\(modelConfig.name)」缺少 API Key,请到「设置」里补充。"
             return nil
         }
@@ -157,8 +181,12 @@ final class TaskChatViewModel: ObservableObject {
             return nil
         }
 
-        let ssh = await appState.sshSessions.service(for: host, secret: hostSecret)
-        let provider = OpenAICompatibleProvider(config: modelConfig, apiKey: apiKey)
+        // 任务专属通道:并行任务之间、与指标 / 终端之间互不掐断(docs/CONTROL_PLANE.md §2)。
+        let ssh = await appState.sshSessions.agentService(
+            for: host, secret: hostSecret, taskID: task.id
+        )
+        guard !Task.isCancelled else { return nil }
+        let provider = appState.makeProvider(config: modelConfig, apiKey: apiKey)
         let activeKeys = SkillCatalog.resolvedKeys(
             taskKeys: task.enabledSkillKeys,
             localSkills: appState.database.localSkills
@@ -188,11 +216,14 @@ final class TaskChatViewModel: ObservableObject {
                         )
                     }
                 },
-                backgroundJobsEnabled: isPro
+                backgroundJobsEnabled: isPro,
+                mail: TaskMailCourier.bridge(appState: appState, senderTaskID: taskID)
             )
         )
         runtimeBuiltWithPro = isPro
         runtimeBuiltWithModel = ModelSignature(config: modelConfig, apiKey: apiKey)
+        runtimeBuiltWithHostSecret = hostSecret
+        runtimeHost = host
         let newRuntime = AgentRuntime(
             provider: provider,
             router: router,
@@ -208,9 +239,10 @@ final class TaskChatViewModel: ObservableObject {
 
     private func subscribeToEvents(of runtime: AgentRuntime) async {
         let stream = await runtime.events()
+        guard !Task.isCancelled else { return }
         eventTask = Task { [weak self] in
             for await event in stream {
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 self.handle(event: event)
             }
         }
@@ -275,8 +307,10 @@ final class TaskChatViewModel: ObservableObject {
         case .approvalRequired(let request):
             pendingApproval = request
             updateTask { $0.status = .waitingApproval }
+            onAttention?(.waitingApproval, request.toolName)
 
         case .transcriptUpdated(let messages):
+            if control != nil { unsentDraft = nil }
             setTranscript(messages)
             appState.database.saveTranscript(messages, taskID: task.id)
 
@@ -299,6 +333,8 @@ final class TaskChatViewModel: ObservableObject {
             currentActivity = nil
             lastRunNote = note
             updateTask { $0.status = status }
+            finishControl(status)
+
             // 一轮跑完是同步的自然时机:此刻转录是完整的,而且用户多半要走开了。
             syncToServerIfEnabled()
             // 执行中收到过 skill 选择变更:此刻安全地重建 runtime(转录仍在 ViewModel)。
@@ -306,6 +342,15 @@ final class TaskChatViewModel: ObservableObject {
                 needsRuntimeRebuild = false
                 discardRuntime(cancel: false)
             }
+            switch status {
+            case .completed: onAttention?(.completed, nil)
+            case .failed: onAttention?(.failed, nil)
+            // 被叫停(用户点停止、后台宽限期到了)不通知:前者用户就在跟前,
+            // 后者由 TaskRunHub 发 `.suspended`。只有自己停下来的(达到最大步数)才说一声。
+            case .paused where note != AgentRuntime.stoppedNote: onAttention?(.paused, nil)
+            default: break
+            }
+            onRunFinished?()
 
         case .runError(let message):
             lastRunNote = message
@@ -315,9 +360,13 @@ final class TaskChatViewModel: ObservableObject {
     // MARK: - 用户操作
 
     func send(_ text: String) {
+        prepareSend(text, mail: nil, automatic: false)
+    }
+
+    private func prepareSend(_ text: String, mail: TaskMail?, automatic: Bool) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
-        if task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if mail == nil, task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let title = String(trimmed.prefix(60))
             updateTask { $0.title = title }
         }
@@ -328,27 +377,89 @@ final class TaskChatViewModel: ObservableObject {
         let transcriptBeforeSend = transcript
         if runtime != nil,
            runtimeBuiltWithPro != appState.store.isPro
-            || runtimeBuiltWithModel != currentModelSignature {
+            || runtimeBuiltWithModel != currentModelSignature
+            || runtimeHost.map({ !SSHSessionManager.sameEndpoint($0, currentHost) }) == true
+            || runtimeBuiltWithHostSecret != appState.hostSecret(for: currentHost) {
+            workspaceSkillCache.removeAll()
             discardRuntime(cancel: false)
         }
-        setTranscript(transcript + [.user(trimmed)])
-        appState.database.saveTranscript(transcript, taskID: task.id)
+        let prepared = ProviderMessage.user(trimmed)
+        if mail == nil { unsentDraft = trimmed }
+        let paired: Bool
+        do { paired = try ControlPair.load(host: currentHost, keychain: appState.keychain) != nil }
+        catch { setupError = error.localizedDescription; onIdle?(); return }
+        // 已配对任务必须先取得执行权，避免另一端运行时在本地产生分叉。
+        if mail == nil && !paired {
+            unsentDraft = nil
+            setTranscript(transcript + [prepared])
+            appState.database.saveTranscript(transcript, taskID: task.id)
+        }
         isRunning = true
-        Task {
+        // 第一次发任务时向系统要通知权限:此刻用户一定在前台,而且刚好知道为什么要。
+        appState.notifier.requestAuthorizationIfNeeded()
+        preparation = Task {
+            guard !Task.isCancelled else { return }
             // Runtime 必须从发送前的转录装配；send() 会正式追加本条用户消息。
             // 否则首次创建 Runtime 时会把乐观显示的消息重复追加一次。
             guard let runtime = await ensureRuntime(initialTranscript: transcriptBeforeSend) else {
+                guard !Task.isCancelled else { return }
+                preparation = nil
                 isRunning = false
+                if automatic { onAttention?(.mail, nil) }
+                onIdle?()
                 return
             }
-            updateTask { $0.status = .running }
+            guard !Task.isCancelled else { return }
             let snippets = await resolveSkillSnippets()
+            guard !Task.isCancelled else { return }
+            if paired {
+                do {
+                    let session = try await beginControl(messages: transcriptBeforeSend + [prepared])
+                    try Task.checkCancellation()
+                    control = session
+                    session.attach(self)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    setupError = error.localizedDescription
+                    preparation = nil
+                    isRunning = false
+                    if automatic { onAttention?(.mail, nil) }
+                    onIdle?()
+                    return
+                }
+            }
+            preparation = nil
+            if let mail {
+                // 准备期间用户可能已经忽略邮件或关闭自动处理。
+                let db = appState.database
+                guard db.mail(id: mail.id)?.isPending == true,
+                      !automatic || (db.tasks.first { $0.id == task.id }?.mailAutoDeliver == true
+                        && MailAutomation.canAutoDeliver(mail, history: db.mails, now: Date()))
+                else {
+                    finishControl(.paused)
+                    isRunning = false
+                    onIdle?()
+                    return
+                }
+                setTranscript(transcript + [prepared])
+                db.saveTranscript(transcript, taskID: task.id)
+                db.markMailHandled(mail.id, dismissed: false, automatic: automatic)
+            }
+            updateTask { $0.status = .running }
             let prompt = SystemPrompt.build(
                 workspace: workspace, host: host, skills: snippets,
                 backgroundJobs: runtimeBuiltWithPro ?? appState.store.isPro
             )
-            await runtime.send(userMessage: trimmed, systemPrompt: prompt)
+            await runtime.send(userMessage: trimmed, systemPrompt: prompt, control: control, prepared: prepared)
         }
+    }
+
+    /// 收件箱里的一封信交给 AI:正文作为一条用户消息发出去,信标记为已处理。
+    /// 正在跑或等审批时不接(按钮也是禁用的),否则这条消息会被 `send` 静默丢掉。
+    func deliverMailToAI(_ mail: TaskMail, automatic: Bool = false) {
+        guard !isBusy else { return }
+        guard mail.toTaskID == task.id, appState.database.mail(id: mail.id)?.isPending == true else { return }
+        prepareSend(TaskMailCourier.compose(mail), mail: mail, automatic: automatic)
     }
 
     /// 解析任务启用的 skill(本机立即取,工作区经 SSH 加载)。
@@ -374,6 +485,7 @@ final class TaskChatViewModel: ObservableObject {
                 activeSkillKeys: keys
             )
             for key in keys {
+                guard !Task.isCancelled else { return [] }
                 guard key.hasPrefix("ws:"),
                       let ref = SkillRef.parse(stableKey: key),
                       case .workspace(let path) = ref
@@ -391,6 +503,7 @@ final class TaskChatViewModel: ObservableObject {
                         relativePath: path,
                         context: context
                     )
+                    guard !Task.isCancelled else { return [] }
                     workspaceSkillCache[key] = snippet
                     workspaceBodies[key] = snippet
                 } catch {
@@ -452,10 +565,66 @@ final class TaskChatViewModel: ObservableObject {
         }
     }
 
-    func stop() {
-        Task {
-            await runtime?.cancel()
+    private func beginControl(messages: [ProviderMessage]) async throws -> ControlSession {
+        await releasing?.value
+        try Task.checkCancellation()
+        let link = try await ControlLink.connect(currentHost, app: appState)
+        let previous = try await link.read(task.id)
+        let record = RemoteTaskStore.Record(taskID: task.id, title: task.title, status: TaskStatus.paused.rawValue,
+            workspacePath: workspace.remotePath, workspaceName: workspace.name, gitRoot: workspace.gitRoot,
+            tokensIn: tokensIn, tokensOut: tokensOut, enabledSkillKeys: task.enabledSkillKeys,
+            updatedAt: Date(), deviceLabel: RemoteTaskStore.deviceLabel, messages: messages, parentTaskID: task.parentTaskID)
+        try RemoteTaskStore.validate(record, expectedID: task.id)
+        if let previous {
+            guard !previous.active, previous.mine, previous.uncertain == nil, !previous.needsResume,
+                  RemoteTaskStore.canPush(record, over: previous.record) else {
+                throw RemoteTaskStore.StoreError.conflict("请先在「跨设备接续 → 远程控制」查看执行端或核查并接管任务。")
+            }
         }
+        var frame = ControlFrame(owner: link.pair.localID, record: record)
+        frame.jobs = appState.database.jobs(taskID: task.id)
+        frame.step = previous?.step ?? 0
+        try Task.checkCancellation()
+        try link.check(appState)
+        try await link.store.claim(task.id, previous: previous?.revision, run: frame.run,
+                                   revision: frame.revision, bytes: frame.encoded(link.pair))
+        return ControlSession(link: link, frame: frame, app: appState)
+    }
+
+    func resumePaired(_ session: ControlSession) {
+        guard !isBusy else { return }
+        isRunning = true
+        setupError = nil
+        control = session
+        session.attach(self)
+        updateTask { $0.status = .running }
+        preparation = Task {
+            guard !Task.isCancelled else { return }
+            guard let runtime = await ensureRuntime(initialTranscript: transcript) else {
+                guard !Task.isCancelled else { return }
+                stop()
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let snippets = await resolveSkillSnippets()
+            guard !Task.isCancelled else { return }
+            preparation = nil
+            let prompt = SystemPrompt.build(workspace: workspace, host: currentHost, skills: snippets,
+                backgroundJobs: runtimeBuiltWithPro ?? appState.store.isPro)
+            await runtime.resumeCheckpoint(systemPrompt: prompt, calls: session.frame.outstanding, control: session)
+        }
+    }
+
+    private func finishControl(_ status: TaskStatus) {
+        if let control { releasing = control.finish(messages: transcript, status: status) }
+        control = nil
+    }
+
+    func stop() {
+        finishControl(.paused)
+        preparation?.cancel()
+        preparation = nil
+        discardRuntime(cancel: true)
         // 用户主动停:已经吐出来的字是有效内容,留在屏幕上;只停掉后续节流。
         flushPendingDelta()
         cancelStreamFlush()
@@ -465,14 +634,20 @@ final class TaskChatViewModel: ObservableObject {
         if isTaskActive {
             updateTask { $0.status = .paused }
         }
+        syncToServerIfEnabled()
+        onIdle?()
     }
 
-    /// 离开任务页时调用。
+    /// 控制器被 `TaskRunHub` 回收前调用。**页面消失不再直接调它**——那会让任务随页面一起停,
+    /// 正是控制台改造要去掉的限制(docs/CONTROL_PLANE.md §2)。
     ///
-    /// AgentRuntime 的生命周期绑在本 ViewModel 上,页面销毁后不会再有事件推进任务。
-    /// 如果不在这里收敛状态,任务列表会永远停在"执行中"/"等待确认",
-    /// 而那个审批请求其实已经随 runtime 一起消失了。
+    /// 走到这里有两种情况:空闲且没有页面挂着(正常回收),或者任务被删 / iOS 后台宽限期到了
+    /// (强制停)。后者 runtime 还在跑,必须在这里收敛状态,否则任务列表会永远停在
+    /// "执行中"/"等待确认",而那个审批请求其实已经随 runtime 一起消失了。
     func detach() {
+        finishControl(.paused)
+        preparation?.cancel()
+        preparation = nil
         // 先同步再拆:离开页面是最可能"这台设备到此为止、换台设备接着干"的时刻。
         syncToServerIfEnabled()
         let runtime = self.runtime
@@ -503,46 +678,57 @@ final class TaskChatViewModel: ObservableObject {
     ///
     /// 失败不打断任何事:没网、服务器关机都属正常,下一轮跑完会再试。
     func syncToServerIfEnabled() {
-        let currentHost = self.currentHost
-        guard currentHost.syncsTasksToServer,
-              let workspaceSnapshot = appState.database.workspace(id: task.workspaceID),
-              let hostSecret = appState.hostSecret(for: currentHost)
-        else { return }
-
-        let record = RemoteTaskStore.Record(
-            taskID: task.id,
-            title: task.title,
-            status: task.status.rawValue,
-            workspacePath: workspaceSnapshot.remotePath,
-            workspaceName: workspaceSnapshot.name,
-            gitRoot: workspaceSnapshot.gitRoot,
-            tokensIn: tokensIn,
-            tokensOut: tokensOut,
-            enabledSkillKeys: task.enabledSkillKeys,
-            updatedAt: Date(),
-            deviceLabel: RemoteTaskStore.deviceLabel,
-            messages: transcript
-        )
-        // 这次推送覆盖到哪条消息为止,在发起时就定下来——`transcript` 之后可能继续追加,
-        // 不能等 push 返回时再读「最新」的 last,那样会把这次并没有推上去的消息也标成已送达。
-        let pushedThroughUID = transcript.last?.uid
-        let sessions = appState.sshSessions
-
-        // 不捕获 self:离开页面时 ViewModel 可能马上就被释放,
-        // 但这次推送应该继续跑完。
-        Task.detached {
-            let ssh = await sessions.service(for: currentHost, secret: hostSecret)
-            do {
-                try await RemoteTaskStore.push(record, ssh: ssh)
-                await MainActor.run { [weak self] in
-                    self?.syncedThroughUID = pushedThroughUID
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    self?.syncNote = "同步到服务器失败:\(error.localizedDescription)"
-                }
-            }
+        guard syncEnabled, !isBusy, !task.status.isActive, !transcript.isEmpty,
+              syncedThroughUID != transcript.last?.uid, !syncing else { return }
+        Task {
+            guard !syncing else { return }
+            do { try await uploadSnapshot() }
+            catch { syncNote = "接续同步失败：\(error.localizedDescription)" }
         }
+    }
+
+    private(set) var syncing = false
+
+    func uploadSnapshot() async throws {
+        let db = appState.database
+        guard syncEnabled, !syncing, !isBusy, !task.status.isActive,
+              let live = db.host(id: host.id), live.syncsTasksToServer, !live.isLocal,
+              let workspaceSnapshot = db.workspace(id: task.workspaceID),
+              workspaceSnapshot.hostID == live.id, workspaceSnapshot.remotePath == workspace.remotePath,
+              db.tasks.contains(where: { $0.id == task.id }),
+              let hostSecret = appState.hostSecret(for: live) else {
+            throw RemoteTaskStore.StoreError.conflict("请确认同步已开启、凭据有效，且任务和上一次同步已结束。")
+        }
+        syncing = true
+        defer { syncing = false }
+        let record = RemoteTaskStore.Record(
+            taskID: task.id, title: task.title, status: task.status.rawValue,
+            workspacePath: workspaceSnapshot.remotePath, workspaceName: workspaceSnapshot.name,
+            gitRoot: workspaceSnapshot.gitRoot, tokensIn: tokensIn, tokensOut: tokensOut,
+            enabledSkillKeys: task.enabledSkillKeys, updatedAt: Date(),
+            deviceLabel: RemoteTaskStore.deviceLabel, messages: transcript, parentTaskID: task.parentTaskID
+        )
+        let ssh = await appState.sshSessions.service(for: live, secret: hostSecret)
+        try await RemoteTaskStore.push(record, ssh: ssh)
+        syncedThroughUID = record.messages.last?.uid
+        syncNote = nil
+        if transcript.last?.uid != syncedThroughUID {
+            Task { syncToServerIfEnabled() }
+        }
+    }
+
+    /// Mac 上同一对话可一直开着，合并后让视图与下一轮模型上下文一起刷新。
+    func reloadSnapshot(task: TaskRecord, messages: [ProviderMessage]) {
+        guard !isBusy else { return }
+        discardRuntime(cancel: false)
+        self.task = task
+        tokensIn = task.tokensIn ?? 0
+        tokensOut = task.tokensOut ?? 0
+        syncedThroughUID = nil
+        syncNote = nil
+        streamingText = ""
+        lastRunNote = nil
+        setTranscript(messages)
     }
 
     func fetchDiff() async -> String {

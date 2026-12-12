@@ -53,6 +53,7 @@ struct SSHHost: Codable, Identifiable, Hashable {
     /// 字段名沿用早先「公共文件夹」时的名字:JSON 键改了老数据就读不回来(硬约束 2)。
     /// Optional 同样是为了老数据能解码。
     var sharedFolderPath: String?
+    var jumpHostID: UUID?
 
     /// 连接时应当强校验的公钥集合(自动兼容旧的单 key 数据)。
     var trustedPublicKeys: [String] {
@@ -69,6 +70,24 @@ struct SSHHost: Codable, Identifiable, Hashable {
     }
 
     var hasTrustedHostKey: Bool { !trustedPublicKeys.isEmpty }
+}
+
+// MARK: - 本机
+
+/// Mac 上的「本机」:一台**虚拟**主机,让 AI 任务也能在这台 Mac 上跑。
+///
+/// 它不进 `hosts.json`(不能删、不能改、不进备份),由 `AppDatabase.host(id:)` 按固定 id 现造;
+/// 执行与文件走 `LocalExecService`(`SSHSessionManager` 按 `isLocal` 分派),不经 SSH、没有凭据。
+/// 工作区、任务、Job 仍是普通记录,`hostID` 指向这个固定 id。iPhone 上不存在本机——
+/// 那边 `host(id:)` 查不到它,备份导入时挂在它上面的工作区按孤儿丢弃。
+extension SSHHost {
+    static let localID = UUID(uuidString: "10CA1000-0000-4000-8000-000000000001")!
+
+    var isLocal: Bool { id == Self.localID }
+
+    static var local: SSHHost {
+        SSHHost(id: localID, name: "本机", hostname: "localhost", username: NSUserName())
+    }
 }
 
 // MARK: - Workspace
@@ -122,6 +141,51 @@ struct TaskRecord: Codable, Identifiable, Hashable {
     /// - `[]`: 明确不启用任何 skill
     /// - 非空: 仅启用列出的键(`local:<uuid>` / `ws:<相对路径>`)
     var enabledSkillKeys: [String]?
+    /// 由另一个任务发邮件到工作区(`send_mail`)而建出来时,发信任务的 id。
+    /// 这类任务**不自动开跑**:首封邮件躺在收件箱里,由用户点「交给 AI」才开始。
+    var parentTaskID: UUID?
+    // 邮件主题可能直接成为任务名，所有锁屏通知统一隐藏它。
+    var notificationTitle: String { parentTaskID == nil ? title : "邮件任务" }
+    /// 收到的信自动交给 AI,不等用户点(有往来轮数与频率上限,见 `MailAutomation`)。默认关。
+    var mailAutoDeliver: Bool?
+    /// 本任务的 AI 写信不弹审批卡片。默认关。
+    var mailAutoApprove: Bool?
+}
+
+// MARK: - 任务间邮件
+
+/// 一个任务的 AI 写给另一个任务的信(docs/CONTROL_PLANE.md §6)。
+///
+/// 收件任务的 AI **看不到**这封信,直到用户在收件箱里点「交给 AI」——那一刻正文作为一条
+/// 用户消息发进对话。发信时已经过一次审批(写什么、附什么,用户都看过),收信时再过一次人手,
+/// 两个 AI 之间就不会在没人看着的情况下来回对话。
+///
+/// 附件在投递时已**复制**进收件工作区的 `sshfox-attachments/`,这里存的是收件工作区的相对路径;
+/// 收件方的 AI 用普通文件工具读,不需要任何额外的读取范围(硬约束 6d)。
+struct TaskMail: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var fromTaskID: UUID
+    /// 发信时的「任务标题 · 服务器 · 工作区」快照。发信任务被删了也还看得出是谁写的。
+    var fromLabel: String
+    var toTaskID: UUID
+    var subject: String
+    var body: String
+    var attachments: [String] = []
+    /// 回的是哪一封。
+    var inReplyTo: UUID?
+    var sentAt: Date = Date()
+    /// 交给 AI 或忽略的时间。nil = 还在收件箱里等处理。
+    var handledAt: Date?
+    /// true = 用户选了「忽略」而不是交给 AI。
+    var dismissed: Bool?
+    /// 这一来一回是第几轮:新起的信是 1,回信是被回那封 + 1。自动转交的上限按它算。
+    var hop: Int?
+    /// 旧邮件没有审批来源，保持未知。
+    var autoApproved: Bool?
+    /// 是自动交给 AI 的(没经过用户的手)。
+    var autoDelivered: Bool?
+
+    var isPending: Bool { handledAt == nil }
 }
 
 // MARK: - 后台 Job
@@ -263,12 +327,19 @@ struct SkillSnippet: Hashable, Identifiable {
 
 // MARK: - Model Configuration
 
+enum LocalCLI: String, Codable, CaseIterable {
+    case codex, claude
+}
+
 struct ModelConfiguration: Codable, Identifiable, Hashable {
     var id: UUID = UUID()
     var name: String
     var baseURL: String        // 以 /v1 结尾,例如 https://api.deepseek.com/v1
     var modelID: String        // 例如 deepseek-chat
     var isDefault: Bool = false
+
+    /// 仅本机启用，不导出 CLI 的程序路径和本机登录信息。
+    var localCLI: LocalCLI?
 
     static func deepSeekPreset() -> ModelConfiguration {
         ModelConfiguration(
@@ -353,5 +424,31 @@ enum RiskLevel: String, Codable {
         case .medium: return "中风险"
         case .high: return "高风险"
         }
+    }
+}
+
+// MARK: - 总管
+
+/// 总管(docs/CONTROL_PLANE.md §6b)的设置与用量。每台设备一个,存 `coordinator.json`。
+///
+/// 它不是 `TaskRecord`:任务一定属于某个工作区,总管不属于任何工作区。
+/// 全部字段 Optional(同硬约束 2;Codable 自动合成不支持「缺字段用默认值」)。
+struct CoordinatorState: Codable, Equatable {
+    /// 固定 id:转录文件名、将来收发邮件都用它。合法 UUID,不会与随机生成的任务 id 撞上。
+    static let id = UUID(uuidString: "C0000000-0000-4000-8000-000000000001")!
+
+    /// 总管用的模型。nil 或已被删 = 跟随默认模型。
+    var modelConfigID: UUID?
+    var tokensIn: Int?
+    var tokensOut: Int?
+    /// 用户起的名字。nil 或空 = 「总管」。
+    var name: String?
+
+    static let defaultName = "总管"
+    static let maxNameChars = 20
+
+    var displayName: String {
+        let trimmed = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultName : trimmed
     }
 }

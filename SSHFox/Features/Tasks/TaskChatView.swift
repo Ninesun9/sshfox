@@ -1,6 +1,9 @@
 import SwiftUI
 
-/// 任务页外壳:只负责延迟装配 ViewModel 与生命周期收敛。
+/// 任务页外壳:从 `TaskRunHub` 取任务控制器,出现时挂接、消失时释放。
+///
+/// 控制器归 hub 所有,不归页面:页面关了任务照跑、审批照等(docs/CONTROL_PLANE.md §2)。
+/// 这里**不能**再在 onDisappear 里 `detach()`——那会让任务随页面一起停。
 ///
 /// ⚠️ 关键约束:真正消费 ViewModel 的界面必须是一个用 `@ObservedObject` 持有它的**子视图**。
 /// 早期版本把 ViewModel 当普通参数传给 `chatBody(vm:)`,SwiftUI 因此只订阅了 holder,
@@ -12,13 +15,22 @@ struct TaskChatView: View {
 
     let task: TaskRecord
 
-    /// StateObject 需要无参构造,这里用 holder 延迟装配 ViewModel。
+    /// StateObject 需要无参构造,这里用 holder 延迟从 hub 取控制器。
     @MainActor
     final class ViewModelHolder: ObservableObject {
         @Published var viewModel: TaskChatViewModel?
-        func setUpIfNeeded(task: TaskRecord, appState: AppState) {
-            guard viewModel == nil else { return }
-            viewModel = TaskChatViewModel(task: task, appState: appState)
+        private var attachedTaskID: UUID?
+
+        func attachIfNeeded(task: TaskRecord, appState: AppState) {
+            guard attachedTaskID == nil else { return }
+            attachedTaskID = task.id
+            viewModel = appState.runs.attach(task: task)
+        }
+
+        func release(appState: AppState) {
+            guard let taskID = attachedTaskID else { return }
+            attachedTaskID = nil
+            appState.runs.release(taskID: taskID)
         }
     }
 
@@ -35,12 +47,12 @@ struct TaskChatView: View {
             }
         }
         .onAppear {
-            viewModelHolder.setUpIfNeeded(task: task, appState: appState)
+            viewModelHolder.attachIfNeeded(task: task, appState: appState)
         }
         .onDisappear {
-            // 返回列表即结束本次会话:runtime 随页面销毁,任务状态必须同步收敛,
-            // 否则列表会一直显示"执行中"。DiffView 是 sheet,不会触发这里。
-            viewModelHolder.viewModel?.detach()
+            // 只释放挂接:空闲的控制器由 hub 回收(并在那里收敛状态、同步),
+            // 在跑 / 等审批的留着。DiffView 是 sheet,不会触发这里。
+            viewModelHolder.release(appState: appState)
         }
     }
 }
@@ -58,6 +70,8 @@ private struct TaskChatContentView: View {
     @State private var showingDiff = false
     @State private var showingSkills = false
     @State private var showingTerminal = false
+    @State private var showingHandoff = false
+    @State private var showingMailSettings = false
     @State private var didSendInitialGoal = false
     @FocusState private var inputFocused: Bool
     /// 对话附件(传进工作区 sshfox-attachments/,发送时附上相对路径)。见 `ChatAttachmentModel`。
@@ -66,6 +80,11 @@ private struct TaskChatContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             skillBanner
+            if let note = vm.syncNote, vm.syncEnabled {
+                Button { showingHandoff = true } label: {
+                    Label(note, systemImage: "arrow.triangle.2.circlepath").font(.caption)
+                }.padding(.horizontal)
+            }
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -198,6 +217,13 @@ private struct TaskChatContentView: View {
                 }
             }
 
+            // 收件箱:别的任务写来的信。放在输入栏上方而不是对话流里——它不是对话的一部分,
+            // 交给 AI 之前这个任务的 AI 根本看不到它。
+            TaskInboxView(taskID: vm.task.id, isBusy: vm.isBusy) { mail in
+                vm.deliverMailToAI(mail)
+            }
+            .frame(maxWidth: ChatMetrics.readableWidth)
+
             Divider()
             VStack(spacing: 0) { inputBar }
                 .frame(maxWidth: ChatMetrics.readableWidth)
@@ -224,6 +250,16 @@ private struct TaskChatContentView: View {
                         } label: {
                             Label("查看 Diff", systemImage: "plus.forwardslash.minus")
                         }
+                    }
+                    if !vm.host.isLocal {
+                        Button { showingHandoff = true } label: {
+                            Label("跨设备接续…", systemImage: "laptopcomputer.and.iphone")
+                        }
+                    }
+                    Button {
+                        showingMailSettings = true
+                    } label: {
+                        Label("任务邮件…", systemImage: "envelope")
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -257,6 +293,15 @@ private struct TaskChatContentView: View {
             NavigationStack {
                 // 带上工作区:终端会接进这个项目专属的 tmux 会话,且首次创建时就在项目目录里。
                 ConsoleView(host: vm.host, workspace: vm.workspace)
+            }
+        }
+        .sheet(isPresented: $showingHandoff) {
+            TaskHandoffView(hostID: vm.host.id, currentTaskID: vm.task.id)
+                .frame(minWidth: 280, idealWidth: 520, minHeight: 280, idealHeight: 520)
+        }
+        .sheet(isPresented: $showingMailSettings) {
+            NavigationStack {
+                TaskMailSettingsView(taskID: vm.task.id)
             }
         }
         .sheet(isPresented: $showingSkills) {
@@ -319,6 +364,10 @@ private struct TaskChatContentView: View {
     }
 
     private func sendInitialGoalIfNeeded() {
+        // 收信建出来的任务不自动开跑:标题只是来信的主题,要不要做由用户在收件箱里决定。
+        guard vm.task.parentTaskID == nil,
+              appState.database.pendingMails(for: vm.task.id).isEmpty
+        else { return }
         guard !didSendInitialGoal,
               !initialGoal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               vm.transcript.filter({ $0.role != "system" }).isEmpty
@@ -329,6 +378,12 @@ private struct TaskChatContentView: View {
 
     @ViewBuilder
     private var inputBar: some View {
+        if !vm.isRunning, let draft = vm.unsentDraft {
+            Button("恢复未发送内容") {
+                input = draft + (input.isEmpty ? "" : "\n" + input)
+                vm.unsentDraft = nil
+            }
+        }
         if let usage = vm.usageSummary {
             Text(usage)
                 .font(.caption2)

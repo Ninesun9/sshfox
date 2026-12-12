@@ -103,3 +103,9 @@ extension ToolbarItemPlacement {
         #endif
     }
 }
+
+extension Locale {
+    /// 界面文案全是中文,日期格式(尤其相对时间)不能跟系统语言走,
+    /// 否则英文系统上会拼出「采集于 14 seconds ago」。
+    static let app = Locale(identifier: "zh_CN")
+}
