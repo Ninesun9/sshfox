@@ -123,6 +123,11 @@ struct MainWindowView: View {
         .sheet(isPresented: $showsNewTask) {
             NewTaskSheet(isPresented: $showsNewTask) { taskID in workspace.openTask(taskID) }
         }
+        // 别处要求打开某个任务(目前是点了任务通知):开成标签页,已开着就切过去。
+        // Mac 没有底部标签页,`selectedTab` 在这里没有意义,只消费 pendingTaskID。
+        // onAppear 那次是给「从通知冷启动」的:请求可能在窗口建出来之前就到了。
+        .onChange(of: appState.pendingTaskID) { _, taskID in consumePendingTask(taskID) }
+        .onAppear { consumePendingTask(appState.pendingTaskID) }
         .confirmationDialog(
             "删除服务器「\(pendingHostDeletion?.name ?? "")」?",
             isPresented: Binding(
@@ -173,9 +178,9 @@ struct MainWindowView: View {
 
     /// 所有标签页都留在视图层级里,只显示选中的那个。
     ///
-    /// 不能只渲染选中的标签页:任务对话页离开层级时会 `detach()` 掉 AgentRuntime(那是 iPhone
-    /// 上「返回列表即结束本次会话」的语义),切去终端看一眼回来,任务就停了。Mac 上切标签页
-    /// 是常态,所以未选中的标签页隐藏而不销毁;终端窗格本来就由 `TerminalPane` 持有,不受影响。
+    /// 当初这么做是因为任务对话页离开层级会停掉 AgentRuntime。任务改由 `TaskRunHub` 托管后
+    /// 那个理由已经不在了,但叠放仍然保留:切回标签页时滚动位置、输入框草稿、附件状态都还在,
+    /// 而且隐藏标签页里等审批的任务要在标签上亮橙点。终端窗格本来就由 `TerminalPane` 持有,不受影响。
     @ViewBuilder
     private var tabArea: some View {
         if workspace.tabs.isEmpty {
@@ -202,6 +207,8 @@ struct MainWindowView: View {
         guard let tab = workspace.selectedTab else { return ("SSHFox", "") }
         if let custom = tab.customTitle { return (custom, "") }
         if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
+            if taskID == CoordinatorState.id { return (db.coordinator.displayName, "全部任务") }
+            if taskID == RunBoard.paneID { return ("运行中", "各台服务器的最后已知状态") }
             guard let task = db.tasks.first(where: { $0.id == taskID }) else { return ("AI 任务", "") }
             let ws = db.workspace(id: task.workspaceID)
             let host = ws.flatMap { db.host(id: $0.hostID) }
@@ -209,7 +216,7 @@ struct MainWindowView: View {
                     [host?.name, ws?.remotePath].compactMap { $0 }.joined(separator: " · "))
         }
         guard let pane = workspace.panes[tab.focusedPaneID] else { return ("SSHFox", "") }
-        guard let hostID = pane.kind.hostID, let host = hosts.host(id: hostID) else {
+        guard let hostID = pane.kind.hostID, hostID != SSHHost.localID, let host = hosts.host(id: hostID) else {
             return (pane.displayTitle, "本机")
         }
         return (pane.displayTitle, "\(host.username)@\(host.hostname)")
@@ -217,6 +224,13 @@ struct MainWindowView: View {
 
     private func toggleSidebar() {
         withAnimation(.easeOut(duration: 0.18)) { showsSidebar.toggle() }
+    }
+
+    private func consumePendingTask(_ taskID: UUID?) {
+        guard let taskID else { return }
+        appState.pendingTaskID = nil
+        guard db.tasks.contains(where: { $0.id == taskID }) else { return }
+        workspace.openTask(taskID)
     }
 
     private func hostDeletionMessage(_ host: SSHHost) -> String {

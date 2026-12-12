@@ -82,7 +82,12 @@ struct ToolPanelView: View {
     }
 
     /// 左侧当前聚焦的窗格对应的服务器:SSH 终端取它的主机,AI 任务取任务工作区的主机,本机终端为 nil。
+    /// 本机工作区的任务 / 终端同样为 nil:访达就是本机的文件管理,这里不再做一份。
     private var focusedHostID: UUID? {
+        rawFocusedHostID.flatMap { $0 == SSHHost.localID ? nil : $0 }
+    }
+
+    private var rawFocusedHostID: UUID? {
         guard let tab = workspace.selectedTab else { return nil }
         if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
             guard let task = db.tasks.first(where: { $0.id == taskID }) else { return nil }
@@ -220,7 +225,8 @@ private struct MemoPanel: View {
 
     /// 当前关心的主机:右键菜单指定的,否则是聚焦终端所在的主机。
     private var contextHost: SSHHost? {
-        (hostOverride ?? workspace.focusedPane?.kind.hostID).flatMap { hosts.host(id: $0) }
+        (hostOverride ?? workspace.focusedPane?.kind.hostID)
+            .flatMap { $0 == SSHHost.localID ? nil : hosts.host(id: $0) }
     }
 
     var body: some View {
@@ -306,7 +312,7 @@ private struct MemoPanel: View {
                     .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text(memo.updatedAt.formatted(.relative(presentation: .named)))
+                Text(memo.updatedAt.formatted(.relative(presentation: .named).locale(.app)))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

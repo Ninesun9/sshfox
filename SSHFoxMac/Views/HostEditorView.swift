@@ -44,6 +44,7 @@ struct HostEditorView: View {
                     TextField("用户名", text: $draft.username)
                 }
 
+                JumpHostSection(selection: $draft.jumpHostID, hostID: draft.id, hosts: hosts.hosts)
                 Section("认证") {
                     Picker("方式", selection: $draft.authMethod) {
                         ForEach(AuthMethodKind.allCases) { kind in
@@ -185,6 +186,8 @@ struct HostEditorView: View {
             return
         }
 
+        do { _ = try SSHRoute.gateways(for: host, hosts: hosts.hosts) }
+        catch { errorMessage = error.localizedDescription; return }
         if isNew && secret.isEmpty {
             errorMessage = "请填写\(host.authMethod.displayName)。"
             return

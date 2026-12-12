@@ -225,6 +225,23 @@ final class KeychainOnMacTests: XCTestCase {
         store.delete(key: key)
         XCTAssertNil(store.read(key: key))
     }
+
+    /// 老版本存在文件式钥匙串里的凭据:第一次读时搬进数据保护钥匙串,老条目随即删掉。
+    func testLegacyItemMigratesOnRead() throws {
+        let service = "dev.ninesun.SSHFoxMac.tests.\(UUID().uuidString)"
+        let store = KeychainStore(service: service)
+        let key = "migrate-\(UUID().uuidString)"
+        defer { store.delete(key: key) }
+        XCTAssertTrue(store.writeLegacyForTesting(key: key, value: "old-secret"))
+
+        XCTAssertEqual(store.read(key: key), "old-secret")
+        XCTAssertNil(store.legacyValueForTesting(key: key), "老条目应在搬完后删除")
+        // 换个实例(没有缓存)也能从新钥匙串读到。
+        XCTAssertEqual(KeychainStore(service: service).read(key: key), "old-secret")
+
+        store.delete(key: key)
+        XCTAssertNil(KeychainStore(service: service).read(key: key))
+    }
 }
 
 @MainActor

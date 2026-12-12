@@ -4,8 +4,19 @@ import AppKit
 /// SSHFox 的 macOS 多终端管理器:一个窗口里多个标签页与分屏,本机 shell 与 SSH 服务器终端混用。
 ///
 /// 与 iPhone 端共享的只有平台无关的一层(SSH 连接与认证、TOFU、主机模型、JSON 存储、
-/// 钥匙串、tmux 引导命令、终端配色),界面全部单独写,见 `project.yml` 的 SSHFoxMac target。
+/// 钥匙串、tmux 引导命令、终端配色),界面全部单独写,见 `mac/project.yml` 的 SSHFoxMac target。
 @main
+enum SSHFoxEntryPoint {
+    @MainActor
+    static func main() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--sshfox-mcp"]) {
+            StatusMCP.serve()
+        } else {
+            SSHFoxMacApp.main()
+        }
+    }
+}
+
 struct SSHFoxMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     /// 与 iPhone 共用的依赖容器:数据库、钥匙串、AI 用的 SSH exec 会话。

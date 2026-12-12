@@ -7,6 +7,7 @@ import SwiftUI
 struct TabBarView: View {
     @EnvironmentObject private var hosts: HostStore
     @ObservedObject var workspace: TerminalWorkspace
+    @State private var searching = false
     let height: CGFloat
     /// 侧边栏收起时,给左上角的红绿灯让出位置。
     let leadingInset: CGFloat
@@ -44,6 +45,18 @@ struct TabBarView: View {
                 .windowDragArea()
 
             HStack(spacing: 2) {
+                Button { searching = true } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .help("查找当前终端输出 (⌘F)")
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(workspace.focusedPane == nil)
+                .sheet(isPresented: $searching) {
+                    if let pane = workspace.focusedPane {
+                        TerminalSearchView(terminal: pane.container.terminal)
+                            .frame(width: 620, height: 440)
+                    }
+                }
                 Button { workspace.splitFocused(.horizontal) } label: {
                     Image(systemName: "rectangle.split.2x1")
                 }
@@ -251,19 +264,37 @@ private struct TaskTabLabel: View {
     var body: some View {
         let task = db.tasks.first { $0.id == taskID }
         HStack(spacing: 5) {
-            Image(systemName: "sparkles")
+            Image(systemName: symbol)
                 .font(.system(size: 11))
                 .foregroundStyle(Color.accentColor)
-            Text(customTitle ?? task.map { $0.title.isEmpty ? "新对话" : $0.title } ?? "已删除的任务")
+            Text(customTitle ?? specialTitle ?? task.map { $0.title.isEmpty ? "新对话" : $0.title } ?? "已删除的任务")
                 .lineLimit(1)
                 .truncationMode(.middle)
             // 隐藏标签页里的任务在等批准:不提示的话 AgentRuntime 会一直挂着,看起来像假死。
             if let task, task.status == .waitingApproval || task.status == .running || task.status == .failed {
                 StatusDot(color: task.status.color, size: 6)
                     .help(task.status.displayName)
+            } else if db.pendingMails(for: taskID).count > 0 {
+                Image(systemName: "envelope.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(Color.accentColor)
+                    .help("收件箱里有信")
             }
         }
         .font(.system(size: 12, weight: isSelected ? .medium : .regular))
         .foregroundStyle(isSelected ? Palette.textPrimary : Palette.textSecondary)
+    }
+
+    /// 总管与「运行中」看板借用任务窗格,标题不在任务库里。
+    private var specialTitle: String? {
+        if taskID == CoordinatorState.id { return db.coordinator.displayName }
+        if taskID == RunBoard.paneID { return "运行中" }
+        return nil
+    }
+
+    private var symbol: String {
+        if taskID == CoordinatorState.id { return "binoculars.fill" }
+        if taskID == RunBoard.paneID { return "waveform.path.ecg" }
+        return "sparkles"
     }
 }

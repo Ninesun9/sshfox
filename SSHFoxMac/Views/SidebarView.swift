@@ -6,6 +6,8 @@ enum SidebarItem: Hashable {
     case local
     case host(UUID)
     case task(UUID)
+    case coordinator
+    case runBoard
 }
 
 /// 侧边栏:实心深色底(不用系统半透明材质),顶部一行留给红绿灯,
@@ -14,6 +16,10 @@ struct SidebarView: View {
     @EnvironmentObject private var hosts: HostStore
     @EnvironmentObject private var db: AppDatabase
     @ObservedObject var workspace: TerminalWorkspace
+    /// 展开了「正在运行」下拉的服务器。默认全收起,不跨启动记住。
+    @State private var handoffHost: SSHHost?
+    @State private var forwarding: SSHHost?
+    @State private var expandedHosts: Set<UUID> = []
 
     let barHeight: CGFloat
     let onToggleSidebar: () -> Void
@@ -40,19 +46,7 @@ struct SidebarView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    SidebarRow(isSelected: currentItem == .local, action: { select(.local) }) {
-                        IconTile(symbol: "terminal", color: Color(white: 0.38))
-                        Text("本机终端")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer(minLength: 4)
-                        CountBadge(count: count(of: { $0.kind == .local }))
-                    }
-                    .contextMenu {
-                        Button("在新标签页打开") { workspace.openLocalTab() }
-                        Button("在右侧分屏打开") { workspace.splitFocused(.horizontal, kind: .local) }
-                    }
-
-                    SidebarSectionHeader(title: "服务器", count: hosts.hosts.count) {
+                    SidebarSectionHeader(title: "服务器", count: hosts.hosts.count + 1) {
                         Menu {
                             Button("添加服务器…", action: onAddHost)
                             Button("从 ~/.ssh/config 导入…", action: onImport)
@@ -68,6 +62,33 @@ struct SidebarView: View {
                         .help("添加服务器")
                     }
 
+                    // 本机排第一:单击开本机终端;也能建工作区跑 AI 任务(`SSHHost.local`)。
+                    SidebarRow(isSelected: currentItem == .local, action: { select(.local) }) {
+                        IconTile(symbol: "laptopcomputer", color: Color(white: 0.38))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("本机")
+                                .font(.system(size: 13, weight: .medium))
+                            Text("这台 Mac")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Palette.textTertiary)
+                        }
+                        Spacer(minLength: 4)
+                        CountBadge(count: count(of: { $0.kind == .local }))
+                        DisclosureChevron(isExpanded: expandedHosts.contains(SSHHost.localID)) {
+                            toggleExpanded(SSHHost.localID)
+                        }
+                    }
+                    .help("单击打开本机终端;右键查看更多")
+                    .contextMenu {
+                        Button("在新标签页打开") { workspace.openLocalTab() }
+                        Button("在右侧分屏打开") { workspace.splitFocused(.horizontal, kind: .local) }
+                        Divider()
+                        Button("在本机新建 AI 任务…", action: onNewTask)
+                    }
+                    if expandedHosts.contains(SSHHost.localID) {
+                        HostRunList(appState: hosts.appState, host: .local, workspace: workspace)
+                    }
+
                     if hosts.hosts.isEmpty {
                         EmptySectionCard(
                             symbol: "server.rack",
@@ -81,15 +102,51 @@ struct SidebarView: View {
                             host: host,
                             panes: panes(of: host.id),
                             isSelected: currentItem == .host(host.id),
+                            isExpanded: expandedHosts.contains(host.id),
+                            onToggleExpanded: { toggleExpanded(host.id) },
                             action: { select(.host(host.id)) }
                         )
                         .contextMenu { hostMenu(host) }
+                        if expandedHosts.contains(host.id) {
+                            HostRunList(appState: hosts.appState, host: host, workspace: workspace)
+                        }
                     }
 
                     SidebarSectionHeader(title: "AI 任务", count: db.tasks.count) {
                         Button(action: onNewTask) { Image(systemName: "plus") }
                             .buttonStyle(HoverIconButtonStyle(size: 20))
                             .help("新建 AI 任务")
+                    }
+
+                    if !db.tasks.isEmpty {
+                        SidebarRow(isSelected: currentItem == .coordinator, action: { select(.coordinator) }) {
+                            IconTile(symbol: "binoculars.fill", color: Color.accentColor.opacity(0.85))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(db.coordinator.displayName)
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(attentionCount > 0 ? "\(attentionCount) 个任务需要你" : "问问全局进展")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(attentionCount > 0 ? Color.caution : Palette.textTertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .help("一个看全部任务的对话:谁在等你、什么卡住了。它不能替你批准,也不运行命令")
+                        .contextMenu {
+                            Button("打开") { workspace.openCoordinator() }
+                            Button("在右侧分屏打开") { workspace.openTask(CoordinatorState.id, splitting: .horizontal) }
+                        }
+                    }
+                    // 本机始终在,所以「运行中」也始终在。
+                    SidebarRow(isSelected: currentItem == .runBoard, action: { select(.runBoard) }) {
+                        IconTile(symbol: "waveform.path.ecg", color: Palette.hostColors[0].opacity(0.85))
+                        Text("运行中")
+                            .font(.system(size: 13, weight: .medium))
+                        Spacer(minLength: 4)
+                    }
+                    .help("各台服务器上的后台 Job、tmux 会话与外部 agent(最后一次采集的结果)")
+                    .contextMenu {
+                        Button("打开") { workspace.openRunBoard() }
+                        Button("在右侧分屏打开") { workspace.openTask(RunBoard.paneID, splitting: .horizontal) }
                     }
 
                     if db.modelConfigs.isEmpty {
@@ -125,6 +182,16 @@ struct SidebarView: View {
             SidebarFooter()
         }
         .background(Palette.chrome)
+        .sheet(item: $forwarding) { host in
+            ForwardView(manager: hosts.appState.forwards, hostID: host.id)
+                .frame(width: 480, height: 550)
+        }
+        .sheet(item: $handoffHost) { host in
+            TaskHandoffView(hostID: host.id)
+                .environmentObject(hosts.appState)
+                .environmentObject(db)
+                .frame(width: 520, height: 520)
+        }
     }
 
     // MARK: - 选中
@@ -135,30 +202,50 @@ struct SidebarView: View {
         case .local: workspace.focusOrOpenLocal()
         case .host(let id): workspace.focusOrOpenSSH(hostID: id)
         case .task(let id): workspace.openTask(id)
+        case .coordinator: workspace.openCoordinator()
+        case .runBoard: workspace.openRunBoard()
+        }
+    }
+
+    private func toggleExpanded(_ hostID: UUID) {
+        withAnimation(.easeOut(duration: 0.15)) {
+            if expandedHosts.contains(hostID) {
+                expandedHosts.remove(hostID)
+            } else {
+                expandedHosts.insert(hostID)
+            }
         }
     }
 
     private var currentItem: SidebarItem? {
         guard let tab = workspace.selectedTab else { return nil }
-        if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) { return .task(taskID) }
+        if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
+            if taskID == CoordinatorState.id { return .coordinator }
+            if taskID == RunBoard.paneID { return .runBoard }
+            return .task(taskID)
+        }
         guard let pane = workspace.panes[tab.focusedPaneID] else { return nil }
         switch pane.kind {
         case .local: return .local
-        case .ssh(let hostID, _), .workspace(let hostID, _): return .host(hostID)
+        case .ssh(let hostID, _), .workspace(let hostID, _), .tmux(let hostID, _):
+            return hostID == SSHHost.localID ? .local : .host(hostID)
         }
     }
 
     // MARK: - 数据
 
-    /// 需要处理的(等待批准 / 失败)排在最前,其余按最近活动。与 iPhone 任务页一致。
+    /// 需要处理的(等待批准 / 失败 / 收件箱有信)排在最前,其余按最近活动。与 iPhone 任务页一致。
     private var sortedTasks: [TaskRecord] {
-        db.tasks.sorted { a, b in
-            let aUrgent = a.status == .waitingApproval || a.status == .failed
-            let bUrgent = b.status == .waitingApproval || b.status == .failed
+        let urgent = Set(tasksNeedingAttention(in: db).map(\.id))
+        return db.tasks.sorted { a, b in
+            let aUrgent = urgent.contains(a.id)
+            let bUrgent = urgent.contains(b.id)
             if aUrgent != bUrgent { return aUrgent }
             return a.updatedAt > b.updatedAt
         }
     }
+
+    private var attentionCount: Int { tasksNeedingAttention(in: db).count }
 
     private func panes(of hostID: UUID) -> [TerminalPane] {
         workspace.panes.values.filter { $0.kind.hostID == hostID }
@@ -182,6 +269,8 @@ struct SidebarView: View {
         Divider()
         Button("浏览文件…") { onBrowseFiles(host, .home) }
         Button("缓存文件夹…") { onBrowseFiles(host, .cache) }
+        Button("跨设备接续…") { handoffHost = host }
+        Button("端口转发…") { forwarding = host }
         Button("备忘录") { onShowMemos(host.id) }
         Button("编辑…") { onEditHost(host) }
         Divider()
@@ -371,6 +460,8 @@ private struct HostRow: View {
     let host: SSHHost
     let panes: [TerminalPane]
     let isSelected: Bool
+    let isExpanded: Bool
+    let onToggleExpanded: () -> Void
     let action: () -> Void
 
     var body: some View {
@@ -398,6 +489,7 @@ private struct HostRow: View {
             }
             Spacer(minLength: 4)
             CountBadge(count: panes.count > 1 ? panes.count : 0)
+            DisclosureChevron(isExpanded: isExpanded, action: onToggleExpanded)
         }
         .help("单击打开或切到它的终端;右键查看更多")
     }
@@ -438,7 +530,7 @@ private struct TaskRow: View {
                         .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(task.updatedAt.formatted(.relative(presentation: .named)))
+                    Text(task.updatedAt.formatted(.relative(presentation: .named).locale(.app)))
                         .font(.system(size: 10))
                         .foregroundStyle(Palette.textTertiary)
                         .lineLimit(1)
@@ -447,6 +539,13 @@ private struct TaskRow: View {
                     if isUrgentOrActive {
                         Text(task.status.displayName)
                             .foregroundStyle(task.status.color)
+                        Text("·").foregroundStyle(Palette.textTertiary)
+                    }
+                    let mail = db.pendingMails(for: task.id).count
+                    if mail > 0 {
+                        Label("\(mail)", systemImage: "envelope.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .help("收件箱里有 \(mail) 封信等你处理")
                         Text("·").foregroundStyle(Palette.textTertiary)
                     }
                     Text(location)

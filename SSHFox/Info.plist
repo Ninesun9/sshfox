@@ -22,6 +22,8 @@
 	<string>1</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>扫描另一台设备的配对二维码，核对远程控制身份。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>用于解锁保存在本机的 SSH 凭据与 API Key。</string>
 	<key>UILaunchScreen</key>

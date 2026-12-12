@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 凭据存进「数据保护钥匙串」(与 iOS 同一套),按团队 + 访问组授权,不再逐条弹登录密码框。
+	     见 KeychainStore 顶部注释。访问组名与 bundle id 一致,别改,否则已存凭据读不回来。 -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)dev.ninesun.SSHFoxMac</string>
+	</array>
+</dict>
+</plist>

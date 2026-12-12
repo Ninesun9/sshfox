@@ -83,6 +83,20 @@ final class TerminalWorkspace: ObservableObject {
         openTab(with: makePane(kind).id)
     }
 
+    /// 接上服务器上一个已有的 tmux 会话(「运行中」看板)。已经开着就切过去。
+    func openTmuxSession(hostID: UUID, session: String) {
+        let kind = TerminalPane.Kind.tmux(hostID: hostID, session: session)
+        if let existing = panes.values.first(where: { $0.kind == kind }) {
+            focus(paneID: existing.id)
+            return
+        }
+        openTab(with: makePane(kind).id)
+    }
+
+    /// 打开总管 / 「运行中」看板。它们借用任务窗格的机制(固定 id),同样只开一份。
+    func openCoordinator() { openTask(CoordinatorState.id) }
+    func openRunBoard() { openTask(RunBoard.paneID) }
+
     /// 把当前窗格一分为二。`kind` 为 nil 时新窗格与当前窗格同类(同一台主机或本机)。
     func splitFocused(_ axis: SplitAxis, kind: TerminalPane.Kind? = nil) {
         // 传进来的 SSH 槽位不作数,一律按当前占用情况重新分配;
@@ -91,7 +105,7 @@ final class TerminalWorkspace: ObservableObject {
         let resolved: TerminalPane.Kind
         switch base {
         case .local: resolved = .local
-        case .ssh(let hostID, _), .workspace(let hostID, _): resolved = sshKind(for: hostID)
+        case .ssh(let hostID, _), .workspace(let hostID, _), .tmux(let hostID, _): resolved = sshKind(for: hostID)
         }
         insertSplit(paneID: makePane(resolved).id, axis: axis)
     }
@@ -292,7 +306,8 @@ final class TerminalWorkspace: ObservableObject {
 
     private func disposePane(_ paneID: UUID) {
         panes.removeValue(forKey: paneID)?.close()
-        // 任务窗格:视图离开层级时 `TaskChatView.onDisappear` 会 detach runtime,这里只删记录。
+        // 任务窗格:视图离开层级时 `TaskChatView.onDisappear` 释放对控制器的挂接,
+        // 任务若还在跑由 `TaskRunHub` 继续托管(侧边栏可见状态),这里只删记录。
         taskPanes.removeValue(forKey: paneID)
     }
 
@@ -305,6 +320,19 @@ final class TerminalWorkspace: ObservableObject {
         } else {
             select(tabID: tabs[min(index, tabs.count - 1)].id)
         }
+    }
+
+    /// 这台主机上、此刻正开在本窗口某个窗格里的 tmux 会话名。
+    /// 侧边栏的运行列表据此把「我自己开着的终端」藏起来——那不是「在跑的东西」,是用户眼前的窗格。
+    func openTmuxSessionNames(hostID: UUID) -> Set<String> {
+        Set(panes.values.compactMap { pane -> String? in
+            switch pane.kind {
+            case .ssh(let id, let slot) where id == hostID: return TmuxNaming.sessionName(slot: slot)
+            case .workspace(let id, let workspaceID) where id == hostID: return TerminalSession.name(workspaceID: workspaceID)
+            case .tmux(let id, let session) where id == hostID: return session
+            default: return nil
+            }
+        })
     }
 
     /// 为这台主机挑一个空闲的 tmux 槽位,见 `TmuxNaming`。
@@ -330,6 +358,22 @@ final class TerminalWorkspace: ObservableObject {
                 fontSize: fontSize
             )
             pane = TerminalPane(kind: kind, baseTitle: slot > 1 ? "\(name) #\(slot)" : name, session: session)
+        case .workspace(let hostID, let workspaceID) where hostID == SSHHost.localID:
+            // 本机工作区:同一套 tmux 会话名与降级规则,只是不经 SSH。没装 tmux 时也先 cd 到项目目录。
+            let workspace = hosts.appState.database.workspace(id: workspaceID)
+            let bootstrap = (workspace.map { "cd \(shellQuoted($0.remotePath)) 2>/dev/null; " } ?? "")
+                + TerminalSession.bootstrapCommand(workspace: workspace)
+            pane = TerminalPane(
+                kind: kind,
+                baseTitle: workspace.map { "本机 · \($0.name)" } ?? "本机",
+                session: LocalShellSession(fontSize: fontSize, bootstrap: bootstrap)
+            )
+        case .tmux(let hostID, let sessionName) where hostID == SSHHost.localID:
+            let bootstrap = "exec tmux -u attach -t \(shellQuoted(sessionName))\n"
+            pane = TerminalPane(
+                kind: kind, baseTitle: "本机 · \(sessionName)",
+                session: LocalShellSession(fontSize: fontSize, bootstrap: bootstrap)
+            )
         case .workspace(let hostID, let workspaceID):
             let hostName = hosts.host(id: hostID)?.name ?? "服务器"
             let workspace = hosts.appState.database.workspace(id: workspaceID)
@@ -342,6 +386,12 @@ final class TerminalWorkspace: ObservableObject {
             )
             let title = workspace.map { "\(hostName) · \($0.name)" } ?? hostName
             pane = TerminalPane(kind: kind, baseTitle: title, session: session)
+        case .tmux(let hostID, let sessionName):
+            let hostName = hosts.host(id: hostID)?.name ?? "服务器"
+            let session = SSHTerminalSession(
+                hostID: hostID, tmuxSession: sessionName, hosts: hosts, fontSize: fontSize
+            )
+            pane = TerminalPane(kind: kind, baseTitle: "\(hostName) · \(sessionName)", session: session)
         }
         pane.onFocused = { [weak self] id in self?.paneDidFocus(id) }
         panes[pane.id] = pane

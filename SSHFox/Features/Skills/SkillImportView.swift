@@ -172,9 +172,9 @@ struct SkillImportView: View {
 
     private func makeProvider() -> ModelProvider? {
         guard let config = appState.database.defaultModelConfig,
-              let apiKey = appState.modelAPIKey(for: config), !apiKey.isEmpty
+              let apiKey = appState.providerIdentity(for: config), !apiKey.isEmpty
         else { return nil }
-        return OpenAICompatibleProvider(config: config, apiKey: apiKey)
+        return appState.makeProvider(config: config, apiKey: apiKey)
     }
 
     private func saveSelected() {

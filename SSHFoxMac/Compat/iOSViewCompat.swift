@@ -3,7 +3,7 @@ import AppKit
 
 // iOS 专属 API 在 macOS 上的兜底实现。
 //
-// 任务对话、Skills、Diff、模型配置这些页面是和 iPhone 端共享的同一份源文件(见 project.yml)。
+// 任务对话、Skills、Diff、模型配置这些页面是和 iPhone 端共享的同一份源文件(见 mac/project.yml)。
 // 它们里面零星用到几个只在 iOS 上存在的修饰符和系统颜色,Mac 上没有意义(没有软键盘、
 // 没有导航栏标题样式)。在这里给出空实现或等价物,共享文件就不必为 Mac 到处加 #if——
 // 那样的话两端的页面迟早会各自长歪。
