@@ -41,6 +41,12 @@ enum TerminalSession {
             .prefix(8).lowercased()
     }
 
+    /// 分屏使用稳定的第二个槽位，避免两个客户端同时接进同一个 tmux。
+    static func secondaryName(workspaceID: UUID?, original: String?) -> String {
+        let second = name(workspaceID: workspaceID) + "-split"
+        return original == second ? second + "-2" : second
+    }
+
     /// PTY 打开后作为第一段输入写进去的引导命令。
     ///
     /// - Parameters:
