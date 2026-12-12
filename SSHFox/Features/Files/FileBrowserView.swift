@@ -73,6 +73,7 @@ struct FileBrowserView: View {
                     ForEach(model.transfers) { transfer in
                         TransferRow(
                             transfer: transfer,
+                            onPause: { model.pause(transfer.id) },
                             onCancel: { model.cancel(transfer.id) },
                             onRetry: { model.retry(transfer.id) }
                         )
@@ -122,7 +123,7 @@ struct FileBrowserView: View {
             }
         }
         .task { await model.start(start) }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             // 切回前台时补一次:离开的这段时间里 AI 或别的终端可能已经改过目录。
             guard phase == .active else { return }
             Task { await model.refresh(silent: true) }
@@ -150,6 +151,9 @@ struct FileBrowserView: View {
             model.exportURL = nil
         }
         .quickLookPreview($model.previewURL)
+        .sheet(item: $model.editingFile) { entry in
+            RemoteTextEditor(model: model, entry: entry)
+        }
         .sheet(item: $choosingSendDirectory) { choice in
             SendDirectoryPicker(host: choice.target, appState: appState, fileName: choice.entry.name) { path in
                 model.send(choice.entry, to: choice.target, destination: .directory(path))
@@ -338,6 +342,11 @@ struct FileBrowserView: View {
                 Label("打开", systemImage: "folder")
             }
         } else {
+            if entry.kind == .file {
+                Button { model.editingFile = entry } label: {
+                    Label("编辑文本", systemImage: "square.and.pencil")
+                }
+            }
             Button {
                 model.download(entry, intent: .preview)
             } label: {
@@ -421,6 +430,7 @@ private struct FileEntryRow: View {
 
 private struct TransferRow: View {
     let transfer: FileBrowserModel.Transfer
+    let onPause: () -> Void
     let onCancel: () -> Void
     let onRetry: () -> Void
 
@@ -447,9 +457,14 @@ private struct TransferRow: View {
                 }
             }
             if transfer.failure != nil {
-                Button("重试", action: onRetry)
+                Button(transfer.paused ? "继续" : "重试", action: onRetry)
                     .buttonStyle(.borderless)
                     .font(.callout)
+            } else if transfer.canResume {
+                Button(action: onPause) { Image(systemName: "pause.circle") }
+                    .buttonStyle(.borderless)
+                    .disabled(transfer.paused)
+                    .accessibilityLabel("暂停传输")
             }
             Button(action: onCancel) {
                 Image(systemName: "xmark.circle.fill")

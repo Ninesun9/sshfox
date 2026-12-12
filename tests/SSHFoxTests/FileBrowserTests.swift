@@ -7,6 +7,24 @@ import XCTest
 #endif
 
 final class FileBrowserTests: XCTestCase {
+    func testEditorRejectsOversizedAndBinaryData() throws {
+        XCTAssertThrowsError(try EditableFile.decode(Data(repeating: 65, count: EditableFile.limit + 1)))
+        XCTAssertThrowsError(try EditableFile.decode(Data([0xff])))
+        XCTAssertThrowsError(try EditableFile.decode(Data([65, 0, 66])))
+        let original = Data("\u{feff}配置\r\n".utf8)
+        XCTAssertEqual(Data(try EditableFile.decode(original).utf8), original)
+    }
+
+    func testCheckpointRejectsChangedSource() throws {
+        let checkpoint = FileCheckpoint()
+        let version = FileCheckpoint.Version(size: 90, modified: Date(timeIntervalSince1970: 99))
+        XCTAssertEqual(try checkpoint.resumeOffset(for: version), 0)
+        checkpoint.advance(45)
+        XCTAssertEqual(try checkpoint.resumeOffset(for: version), 45)
+        XCTAssertThrowsError(try checkpoint.resumeOffset(for: .init(size: 70, modified: version.modified)))
+        XCTAssertThrowsError(try checkpoint.resumeOffset(for: .init(size: 90, modified: Date(timeIntervalSince1970: 101))))
+    }
+
     func testParent() {
         XCTAssertNil(RemotePath.parent(of: "/"))
         XCTAssertEqual(RemotePath.parent(of: "/home"), "/")
