@@ -100,6 +100,63 @@ enum ExecFailureClassifier {
     }
 }
 
+/// 命令执行与超时的赛跑结果。
+enum ExecRace<T> {
+    /// 执行侧先完成(它抛出的错误由调用方继续分类)。
+    case value(T)
+    /// 超时先到。`value` 是执行侧被解除阻塞后可能带回来的东西:半截输出,
+    /// 也可能是刚好跑完的完整输出。
+    case timedOut(T?)
+}
+
+/// 让一条命令与「超时」赛跑。
+///
+/// `onTimeout` 负责解除执行侧的阻塞(SSH 上是关闭底层连接——`executeCommand` 不保证响应
+/// `Task.cancel()`)。它一旦被调用,结果**必须**是 `.timedOut`:执行侧被解除阻塞后很可能
+/// 抢先返回半截输出,谁先被任务组排到不能决定报什么错。
+enum ExecTimeoutRace {
+    static func run<T: Sendable>(
+        timeout: TimeInterval,
+        exec: @escaping @Sendable () async throws -> T,
+        onTimeout: @escaping @Sendable () async -> Void
+    ) async throws -> ExecRace<T> {
+        let fired = TimeoutFlag()
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await exec() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                // 先置位、再解除执行侧的阻塞:执行侧被解除阻塞后很可能抢先返回半截输出,
+                // 标志必须在那之前就为真,否则「谁先被任务组排到」就会决定报什么错。
+                fired.set()
+                await onTimeout()
+                throw SSHServiceError.commandTimedOut("")
+            }
+            do {
+                guard let first = try await group.next() else {
+                    throw SSHServiceError.connectionFailed("命令执行任务意外结束")
+                }
+                group.cancelAll()
+                return fired.value ? .timedOut(first) : .value(first)
+            } catch {
+                group.cancelAll()
+                // 超时任务抛的 commandTimedOut、执行侧被关连接后抛的传输错误,
+                // 只要超时已经触发,一律按超时处理——不能把超时伪装成「连接中断」。
+                if fired.value { return .timedOut(nil) }
+                throw error
+            }
+        }
+    }
+}
+
+/// 超时是否已经触发。两个子任务共享,谁读到都必须是同一个答案。
+private final class TimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+
+    func set() { lock.withLock { fired = true } }
+    var value: Bool { lock.withLock { fired } }
+}
+
 /// SSH 抽象。UI 与工具层只依赖这个协议,Citadel 相关代码全部隔离在 CitadelSSHService。
 protocol SSHService: AnyObject, Sendable {
     /// 在远程主机执行命令,stdout/stderr 合并返回,并带真实退出码。
@@ -229,5 +286,63 @@ protocol RemoteFileService: AnyObject, Sendable {
 extension RemoteFileService {
     func createDirectory(_ path: String) async throws {
         try await createDirectory(path, permissions: nil)
+    }
+}
+
+/// 仅文件管理页面使用，普通附件和中转仍走一次性传输。
+protocol BrowserFileService: RemoteFileService {
+    func resumeDownload(_ path: String, to url: URL, checkpoint: FileCheckpoint,
+                        progress: @escaping @Sendable (UInt64) -> Void) async throws
+    func resumeUpload(from url: URL, to path: String, checkpoint: FileCheckpoint,
+                      progress: @escaping @Sendable (UInt64) -> Void) async throws
+    func readEditableFile(_ path: String) async throws -> Data
+    func saveEditableFile(_ path: String, original: Data, replacement: Data) async throws
+}
+
+/// 断点只活在当前传输行里。重试沿用同一份，删除行或关闭面板后清理临时文件。
+final class FileCheckpoint: @unchecked Sendable {
+    struct Version: Equatable, Sendable {
+        let size: UInt64
+        let modified: Date?
+    }
+
+    let nonce = UUID().uuidString
+    private let lock = NSLock()
+    private var source: Version?
+    private var cleanup: (@Sendable () -> Void)?
+    private var offset: UInt64 = 0
+
+    func resumeOffset(for version: Version) throws -> UInt64 {
+        try lock.withLock {
+            if let source, source != version || (offset > 0 && version.modified == nil) {
+                throw RemoteFileError.operationFailed("源文件已变化或无法核实修改时间，请移除传输后重新开始。")
+            }
+            source = version
+            return offset
+        }
+    }
+
+    var hasPartialFile: Bool { lock.withLock { cleanup != nil } }
+
+    func registerCleanup(_ action: @escaping @Sendable () -> Void) {
+        lock.withLock { cleanup = action }
+    }
+    func advance(_ bytes: UInt64) { lock.withLock { offset = bytes } }
+    func finish() { lock.withLock { cleanup = nil } }
+    deinit { cleanup?() }
+}
+
+enum EditableFile {
+    static let limit = 1024 * 1024
+    static func decode(_ data: Data) throws -> String {
+        guard data.count <= limit else {
+            throw RemoteFileError.operationFailed("编辑器只支持 1 MB 以内的文本文件。")
+        }
+        // Foundation 的 String(data:encoding:) 会吞掉 UTF-8 BOM。先解码，再按原字节验证无损。
+        let text = String(decoding: data, as: UTF8.self)
+        guard !data.contains(0), data.elementsEqual(text.utf8) else {
+            throw RemoteFileError.operationFailed("无法编辑二进制文件或非 UTF-8 文本。")
+        }
+        return text
     }
 }

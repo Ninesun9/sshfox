@@ -64,6 +64,9 @@ struct ServerListView: View {
     @State private var showingAddHost = false
     @State private var paywall: ProFeature?
     @State private var connectedHosts: Set<UUID> = []
+    /// 滑动删除只负责**发起**:删主机会连带抹掉它下面的全部工作区、任务与对话转录,
+    /// 不可恢复,滑动删除在 iOS 上「轻量、可撤销」的语义配不上这个后果(同硬约束 4g)。
+    @State private var pendingDeletions: [SSHHost] = []
 
     var body: some View {
         List {
@@ -86,12 +89,37 @@ struct ServerListView: View {
                 }
             }
             .onDelete { indexSet in
-                for index in indexSet { db.deleteHost(db.hosts[index]) }
+                pendingDeletions = indexSet.compactMap { db.hosts.indices.contains($0) ? db.hosts[$0] : nil }
             }
         }
         .navigationTitle("服务器")
         .toolbar {
             Button { addHost() } label: { Image(systemName: "plus") }
+        }
+        .confirmationDialog(
+            pendingDeletions.count > 1
+                ? "删除这 \(pendingDeletions.count) 台服务器?"
+                : "删除「\(pendingDeletions.first?.name ?? "")」?",
+            isPresented: .init(
+                get: { !pendingDeletions.isEmpty },
+                set: { if !$0 { pendingDeletions = [] } }
+            ),
+            presenting: pendingDeletions
+        ) { hosts in
+            Button("删除", role: .destructive) {
+                // 走 AppState 而不是直接删库:删除必须同时丢弃这台主机的 SSH 会话,
+                // 否则旧连接与旧凭据会一直活到下次凭据比对为止。
+                for host in hosts { appState.deleteHost(host) }
+                pendingDeletions = []
+            }
+            Button("取消", role: .cancel) {}
+        } message: { hosts in
+            let counts = hosts.reduce(into: (workspaces: 0, tasks: 0)) { total, host in
+                let dependents = db.dependents(ofHostID: host.id)
+                total.workspaces += dependents.workspaces
+                total.tasks += dependents.tasks
+            }
+            Text(AppState.hostDeletionMessage(workspaces: counts.workspaces, tasks: counts.tasks))
         }
         .sheet(isPresented: $showingAddHost) {
             NavigationStack { HostEditView(host: nil) }
@@ -146,7 +174,7 @@ private struct ServerRowView: View {
 
     private var lastConnectedText: String {
         guard let date = host.lastConnectedAt else { return "尚未连接过" }
-        return date.formatted(.relative(presentation: .named))
+        return date.formatted(.relative(presentation: .named).locale(.app))
     }
 
     private var summaryLine: some View {
