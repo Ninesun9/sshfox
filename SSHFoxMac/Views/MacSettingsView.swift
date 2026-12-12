@@ -11,6 +11,10 @@ struct MacSettingsView: View {
                 .tabItem { Label("模型", systemImage: "cpu") }
             NavigationStack { SkillListView() }
                 .tabItem { Label("Skills", systemImage: "books.vertical") }
+            NavigationStack { BackupView() }
+                .tabItem { Label("备份", systemImage: "externaldrive") }
+            StatusMCPSettings()
+                .tabItem { Label("MCP", systemImage: "network") }
             GeneralSettingsTab()
                 .tabItem { Label("通用", systemImage: "gearshape") }
         }
@@ -26,11 +30,12 @@ private struct ModelSettingsTab: View {
     @State private var selection: UUID?
     @State private var editing: ModelConfiguration?
     @State private var showsAdd = false
+    @State private var showsCLI = false
     @State private var pendingDeletion: ModelConfiguration?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("AI 任务使用 OpenAI 兼容接口。自带 DeepSeek 预设;API Key 只存在本机钥匙串。")
+            Text("可添加 OpenAI 兼容接口，或使用这台 Mac 上已登录的 Codex 和 Claude Code。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -75,6 +80,7 @@ private struct ModelSettingsTab: View {
                     .disabled(selectedConfig == nil)
                     .help("删除所选模型")
                     Spacer()
+                    Button("添加本机 CLI…") { showsCLI = true }.padding(.trailing, 12)
                     Button("编辑…") { editing = selectedConfig }
                         .disabled(selectedConfig == nil)
                         .padding(.trailing, 6)
@@ -96,9 +102,14 @@ private struct ModelSettingsTab: View {
             NavigationStack { ModelConfigEditView(config: nil) }
                 .frame(width: 520, height: 560)
         }
+        .sheet(isPresented: $showsCLI) { LocalCLIEditor() }
         .sheet(item: $editing) { config in
-            NavigationStack { ModelConfigEditView(config: config) }
-                .frame(width: 520, height: 560)
+            if config.localCLI != nil {
+                LocalCLIEditor(existing: config)
+            } else {
+                NavigationStack { ModelConfigEditView(config: config) }
+                    .frame(width: 520, height: 560)
+            }
         }
         .confirmationDialog(
             "删除模型「\(pendingDeletion?.name ?? "")」?",
@@ -110,7 +121,7 @@ private struct ModelSettingsTab: View {
                 if selection == config.id { selection = nil }
             }
         } message: { _ in
-            Text("会同时删除钥匙串里的 API Key。")
+            Text(pendingDeletion?.localCLI != nil ? "保留 CLI 的登录状态和程序路径。" : "会同时删除钥匙串里的 API Key。")
         }
     }
 
@@ -128,7 +139,7 @@ private struct ModelRow: View {
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(config.name)
-                Text("\(config.modelID) · \(config.baseURL)")
+                Text(config.localCLI != nil ? "本机命令行 · 使用 CLI 登录" : "\(config.modelID) · \(config.baseURL)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -154,9 +165,21 @@ private struct GeneralSettingsTab: View {
     @AppStorage(TerminalPreferences.allowRemoteClipboardKey) private var allowRemoteClipboard = false
     @AppStorage("sshfox.priceInPerM") private var priceInPerM: Double = 0
     @AppStorage("sshfox.priceOutPerM") private var priceOutPerM: Double = 0
+    /// 默认开,与 `TaskNotifier.isEnabled` 的缺省值一致。
+    @AppStorage(TaskNotifier.enabledKey) private var taskNotifications = true
+    @EnvironmentObject private var appState: AppState
 
     var body: some View {
         Form {
+            Section("通知") {
+                Toggle("AI 任务需要我时通知", isOn: $taskNotifications)
+                    .onChange(of: taskNotifications) { _, enabled in
+                        if enabled { appState.notifier.requestAuthorizationIfNeeded() }
+                    }
+                Text("任务等你批准、完成、失败或暂停,而 SSHFox 不在前台(或任务没开着)时提醒你。点通知打开对应任务。通知里不包含命令和代码内容。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Section("终端") {
                 Toggle("允许服务器写入本机剪贴板(OSC 52)", isOn: $allowRemoteClipboard)
                 Text("开启后 tmux / vim 里的「复制到系统剪贴板」才能用。代价是信任连接的服务器:它可以在你不知情时替换剪贴板内容。本机终端不受此开关限制。")

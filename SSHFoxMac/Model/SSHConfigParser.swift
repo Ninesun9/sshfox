@@ -28,7 +28,7 @@ struct SSHConfigEntry: Equatable, Identifiable {
 ///
 /// - `Match` 块:条件涉及执行命令、本机用户等,算不准就不算。整块跳过。
 /// - `Include`:需要读别的文件,导入功能不值得为此展开一棵文件树。
-/// - `ProxyJump` / `ProxyCommand`:当前连接层不支持跳板,导入后连接会直接失败。
+/// - `ProxyJump` / `ProxyCommand`:导入时不解析，需在编辑页手动选择已保存的跳板机。
 ///   这类条目照常导入(用户也许会改成直连),由连接时的报错说明情况。
 enum SSHConfigParser {
 

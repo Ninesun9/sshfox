@@ -20,11 +20,14 @@ final class TerminalPane: ObservableObject, Identifiable {
         /// tmux 会话名按工作区算(`TerminalSession.name(workspaceID:)`),首次创建时落在项目目录,
         /// 与 iPhone 端同一套规则——同一个项目每次进来都接回同一个会话。
         case workspace(hostID: UUID, workspaceID: UUID)
+        /// 接上一个已有的 tmux 会话:「运行中」看板里点「在终端里接上」。
+        /// 会话名来自远端采集,不是我们起的,所以不参与槽位分配。
+        case tmux(hostID: UUID, session: String)
 
         var hostID: UUID? {
             switch self {
             case .local: return nil
-            case .ssh(let id, _), .workspace(let id, _): return id
+            case .ssh(let id, _), .workspace(let id, _), .tmux(let id, _): return id
             }
         }
     }

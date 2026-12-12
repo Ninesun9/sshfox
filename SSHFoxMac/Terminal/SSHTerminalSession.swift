@@ -57,6 +57,7 @@ final class SSHTerminalSession: NSObject, PaneSession {
         let service = CitadelSSHService(
             host: host,
             secret: secret,
+            jumpResolver: hosts.appState.sshSessions.jumpResolver,
             onHostKeyCaptured: { id, keys in
                 Task { @MainActor in hostStore.recordHostKeys(hostID: id, keys: keys) }
             },

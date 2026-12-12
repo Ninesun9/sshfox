@@ -228,6 +228,7 @@ extension TerminalPane {
         case .local: return "terminal"
         case .ssh: return "server.rack"
         case .workspace: return "folder"
+        case .tmux: return "rectangle.split.3x1"
         }
     }
 }

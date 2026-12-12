@@ -160,7 +160,7 @@ struct TaskSkillPickerView: View {
         scanning = true
         scanError = nil
         defer { scanning = false }
-        guard let secret = appState.hostSecret(for: host), !secret.isEmpty else {
+        guard let secret = appState.hostSecret(for: host), !secret.isEmpty || host.isLocal else {
             scanError = "缺少主机凭据,无法扫描。"
             return
         }

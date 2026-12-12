@@ -226,7 +226,9 @@ private struct SendDirectorySheet: ViewModifier {
     @EnvironmentObject private var appState: AppState
 
     func body(content: Content) -> some View {
-        content.sheet(item: $choosing) { choice in
+        content.sheet(item: $model.editingFile) { entry in
+            RemoteTextEditor(model: model, entry: entry)
+        }.sheet(item: $choosing) { choice in
             SendDirectoryPicker(host: choice.target, appState: appState, fileName: choice.entry.name) { path in
                 model.send(choice.entry, to: choice.target, destination: .directory(path))
             }
@@ -255,9 +257,16 @@ private struct PanelTransferList: View {
                             }
                         }
                         if transfer.failure != nil, transfer.retry != nil {
-                            Button { model.retry(transfer.id) } label: { Image(systemName: "arrow.clockwise") }
+                            Button { model.retry(transfer.id) } label: {
+                                Image(systemName: transfer.paused ? "play.fill" : "arrow.clockwise")
+                            }
+                            .buttonStyle(.hoverIcon)
+                            .help(transfer.paused ? "继续" : "重试")
+                        } else if transfer.canResume {
+                            Button { model.pause(transfer.id) } label: { Image(systemName: "pause.fill") }
                                 .buttonStyle(.hoverIcon)
-                                .help("重试")
+                                .help("暂停传输")
+                                .disabled(transfer.paused)
                         }
                         Button { model.cancel(transfer.id) } label: { Image(systemName: "xmark") }
                             .buttonStyle(.hoverIcon)
@@ -384,6 +393,7 @@ struct RemoteTreeSection: View {
                 Button("以此为根") { Task { await reroot(entry.path) } }
                 Button("在文件管理中打开") { onBrowseFiles(.path(entry.path)) }
             } else {
+                if entry.kind == .file { Button("编辑文本") { model.editingFile = entry } }
                 Button("预览") { model.download(entry, intent: .preview) }
                 Button("下载到…") { model.download(entry, intent: .export) }
                 PanelSendMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
@@ -605,6 +615,7 @@ struct CacheFolderPanelSection: View {
                 if entry.isDirectory {
                     Button("打开") { Task { await model.activate(entry) } }
                 } else {
+                    if entry.kind == .file { Button("编辑文本") { model.editingFile = entry } }
                     Button("预览") { model.download(entry, intent: .preview) }
                     Button("下载到…") { model.download(entry, intent: .export) }
                     PanelSendMenu(model: model, entry: entry, choosing: $choosingSendDirectory)

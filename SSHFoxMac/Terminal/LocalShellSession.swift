@@ -13,9 +13,12 @@ final class LocalShellSession: NSObject, PaneSession {
     var onStatus: ((TerminalPane.Status) -> Void)?
 
     private var process: LocalProcess?
+    /// shell 起来后作为第一段输入写进去的命令(本机工作区 / tmux 会话用,同 SSH 窗格的引导命令)。
+    private let bootstrap: String?
 
-    init(fontSize: Double) {
+    init(fontSize: Double, bootstrap: String? = nil) {
         terminalView = TerminalView(frame: .zero)
+        self.bootstrap = bootstrap
         super.init()
         terminalView.applySSHFoxTheme(fontSize: fontSize)
         terminalView.terminalDelegate = self
@@ -34,6 +37,9 @@ final class LocalShellSession: NSObject, PaneSession {
             environment: Self.environment(),
             execName: execName
         )
+        if process.running, let bootstrap {
+            process.send(data: ArraySlice(Array(bootstrap.utf8)))
+        }
         onStatus?(process.running ? .running : .ended("无法启动 \(shell)。"))
     }
 

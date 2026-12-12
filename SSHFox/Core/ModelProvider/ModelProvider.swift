@@ -25,10 +25,30 @@ enum ModelProviderError: LocalizedError {
     }
 }
 
-/// 统一的模型接口。V0.1 只有 OpenAICompatibleProvider 一个实现。
+/// 统一的模型接口。兼容 HTTP 流式服务和 Mac 本机 CLI。
 protocol ModelProvider: Sendable {
     func stream(
         messages: [ProviderMessage],
         tools: [[String: Any]]
     ) -> AsyncThrowingStream<ModelEvent, Error>
+}
+
+@MainActor
+extension AppState {
+    /// 只供运行时比较配置是否失效。本机 CLI 不读写模型钥匙串。
+    func providerIdentity(for config: ModelConfiguration) -> String? {
+        #if os(macOS)
+        if let cli = config.localCLI { return "cli-" + cli.rawValue }
+        #endif
+        return modelAPIKey(for: config)
+    }
+
+    func makeProvider(config: ModelConfiguration, apiKey: String) -> any ModelProvider {
+        #if os(macOS)
+        if let cli = config.localCLI {
+            return LocalCLIProvider(command: cli, model: config.modelID)
+        }
+        #endif
+        return OpenAICompatibleProvider(config: config, apiKey: apiKey)
+    }
 }

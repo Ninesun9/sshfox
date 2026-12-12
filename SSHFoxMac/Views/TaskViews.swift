@@ -12,10 +12,24 @@ private struct OpenWorkspaceTerminalKey: EnvironmentKey {
     static let defaultValue: OpenWorkspaceTerminalAction? = nil
 }
 
+/// 由主窗口注入:在本窗口的标签页里接上某台服务器上已有的 tmux 会话(「运行中」看板)。
+struct OpenTmuxSessionAction {
+    let handler: (_ hostID: UUID, _ session: String) -> Void
+    func callAsFunction(hostID: UUID, session: String) { handler(hostID, session) }
+}
+
+private struct OpenTmuxSessionKey: EnvironmentKey {
+    static let defaultValue: OpenTmuxSessionAction? = nil
+}
+
 extension EnvironmentValues {
     var openWorkspaceTerminal: OpenWorkspaceTerminalAction? {
         get { self[OpenWorkspaceTerminalKey.self] }
         set { self[OpenWorkspaceTerminalKey.self] = newValue }
+    }
+    var openTmuxSession: OpenTmuxSessionAction? {
+        get { self[OpenTmuxSessionKey.self] }
+        set { self[OpenTmuxSessionKey.self] = newValue }
     }
 }
 
@@ -25,15 +39,20 @@ extension EnvironmentValues {
 struct ConsoleView: View {
     let host: SSHHost
     var workspace: Workspace?
+    /// 「运行中」看板里「在终端里接上」:接已有的 tmux 会话。
+    var sessionName: String? = nil
 
     @Environment(\.openWorkspaceTerminal) private var openWorkspaceTerminal
+    @Environment(\.openTmuxSession) private var openTmuxSession
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ProgressView()
             .padding(40)
             .onAppear {
-                if let workspace {
+                if let sessionName {
+                    openTmuxSession?(hostID: host.id, session: sessionName)
+                } else if let workspace {
                     openWorkspaceTerminal?(hostID: host.id, workspaceID: workspace.id)
                 }
                 dismiss()
@@ -49,6 +68,7 @@ struct ConsoleView: View {
 /// 不进窗口工具栏(见 `SSHFoxMac/Compat/TaskChatChrome+Mac.swift`)。
 struct TaskPaneView: View {
     @EnvironmentObject private var db: AppDatabase
+    @EnvironmentObject private var appState: AppState
     @ObservedObject var workspace: TerminalWorkspace
     let paneID: UUID
     let taskID: UUID
@@ -57,7 +77,21 @@ struct TaskPaneView: View {
 
     var body: some View {
         Group {
-            if let task = db.tasks.first(where: { $0.id == taskID }) {
+            if taskID == CoordinatorState.id {
+                NavigationStack { CoordinatorView() }
+            } else if taskID == RunBoard.paneID {
+                NavigationStack {
+                    RunBoardView(appState: appState)
+                        .environment(\.runBoardOpenTask, RunBoardOpenTaskAction { workspace.openTask($0) })
+                        .taskChatChrome(
+                            titleMenu: { Text("运行中").font(.headline) },
+                            trailing: { EmptyView() }
+                        )
+                }
+                .environment(\.openTmuxSession, OpenTmuxSessionAction { hostID, session in
+                    workspace.openTmuxSession(hostID: hostID, session: session)
+                })
+            } else if let task = db.tasks.first(where: { $0.id == taskID }) {
                 NavigationStack {
                     TaskChatView(task: task)
                 }
