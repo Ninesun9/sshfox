@@ -5,6 +5,7 @@ struct HostEditView: View {
     @EnvironmentObject private var db: AppDatabase
     @Environment(\.dismiss) private var dismiss
 
+    @State private var jumpHostID: UUID?
     @State private var name: String
     @State private var hostname: String
     @State private var port: String
@@ -12,6 +13,7 @@ struct HostEditView: View {
     @State private var authMethod: AuthMethodKind
     @State private var secret: String = ""
     @State private var syncTasks: Bool
+    @State private var allowPlaintext = false
     @State private var sharedFolderPath: String?
     @State private var testState: TestState = .idle
     @State private var saveError: String?
@@ -39,6 +41,7 @@ struct HostEditView: View {
 
     init(host: SSHHost?) {
         self.existingHost = host
+        _jumpHostID = State(initialValue: host?.jumpHostID)
         _name = State(initialValue: host?.name ?? "")
         _hostname = State(initialValue: host?.hostname ?? "")
         _port = State(initialValue: host.map { String($0.port) } ?? "22")
@@ -63,6 +66,7 @@ struct HostEditView: View {
                     .autocorrectionDisabled()
             }
 
+            JumpHostSection(selection: $jumpHostID, hostID: existingHost?.id ?? draftID, hosts: db.hosts)
             Section("认证方式") {
                 Picker("方式", selection: $authMethod) {
                     ForEach(AuthMethodKind.allCases) { kind in
@@ -129,10 +133,14 @@ struct HostEditView: View {
 
             Section {
                 Toggle(isOn: $syncTasks) {
-                    Label("同步任务上下文到这台服务器", systemImage: "arrow.triangle.2.circlepath")
-                }
+                    Label("同步普通快照（明文）", systemImage: "arrow.triangle.2.circlepath")
+                }.disabled(!allowPlaintext)
             } footer: {
-                Text("开启后,完整对话会写到这台服务器的 ~/.sshfox/tasks/,换设备连过来就能接着干。\n\n对话里有源码和命令输出——共用的机器上 root 与备份都能读到。")
+                if allowPlaintext {
+                    Text("完整对话、源码和命令输出会以明文写入服务器的 ~/.sshfox/tasks/，管理员和备份服务可能读到。")
+                } else {
+                    Text("已配对或暂时无法确认配对状态，明文同步已关闭。请在「跨设备接续」中管理配对。")
+                }
             }
 
             CacheFolderSettingsSection(stored: $sharedFolderPath)
@@ -166,6 +174,10 @@ struct HostEditView: View {
                         .foregroundStyle(.red)
                 }
             }
+        }
+        .onAppear {
+            allowPlaintext = canSyncPlaintext()
+            if !allowPlaintext { syncTasks = false }
         }
         .keyboardDismissBar()
         .navigationTitle(existingHost == nil ? "添加主机" : "编辑主机")
@@ -210,6 +222,13 @@ struct HostEditView: View {
             && (existingHost != nil || !secret.isEmpty)
     }
 
+    private func canSyncPlaintext() -> Bool {
+        guard let existingHost else { return true }
+        let live = db.host(id: existingHost.id) ?? existingHost
+        do { return try ControlPair.load(host: live, keychain: appState.keychain) == nil }
+        catch { return false }
+    }
+
     private func buildHost() -> SSHHost {
         // 优先以数据库里的最新记录为底(含测试连接刚写入的 host key),避免保存时覆盖指纹。
         var host: SSHHost
@@ -221,12 +240,13 @@ struct HostEditView: View {
         }
         let previousHostname = host.hostname
         let previousPort = host.port
+        host.jumpHostID = jumpHostID
         host.name = name
         host.hostname = hostname
         host.port = Int(port) ?? 22
         host.username = username
         host.authMethod = authMethod
-        host.syncTasksToServer = syncTasks
+        host.syncTasksToServer = syncTasks && canSyncPlaintext()
         host.sharedFolderPath = sharedFolderPath
 
         // 换了地址或端口,就不能假定还是同一台机器。沿用旧指纹的话,下次连接必然校验失败,
@@ -263,12 +283,14 @@ struct HostEditView: View {
             return
         }
         let host = buildHost()
+        do { _ = try SSHRoute.gateways(for: host, hosts: db.hosts) }
+        catch { saveError = error.localizedDescription; return }
         // 只比较影响连接的字段(不含指纹/时间戳),避免「仅更新展示信息」也误杀会话。
         let connectionChanged = existingHost.map {
             $0.hostname != host.hostname
                 || $0.port != host.port
                 || $0.username != host.username
-                || $0.authMethod != host.authMethod
+                || $0.authMethod != host.authMethod || $0.jumpHostID != host.jumpHostID
         } ?? true
         db.upsertHost(host)
         if !secret.isEmpty {
@@ -297,6 +319,7 @@ struct HostEditView: View {
         let service = CitadelSSHService(
             host: host,
             secret: effectiveSecret,
+            jumpResolver: appState.sshSessions.jumpResolver,
             onHostKeyCaptured: { hostID, keys in
                 Task { @MainActor in
                     db.recordHostKeys(hostID: hostID, keys: keys)

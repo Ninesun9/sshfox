@@ -233,3 +233,87 @@ final class RemoteTaskStoreTests: XCTestCase {
         XCTAssertFalse(SSHSessionManager.sameEndpoint(snapshot, fresh), "换地址必须重建会话")
     }
 }
+
+extension RemoteTaskStoreTests {
+    func testRejectsStaleOrDivergentUploads() {
+        let shared = message("user", "初始")
+        let base = makeRecord(messages: [.system("旧"), shared])
+        var newer = base
+        newer.messages = [.system("新"), shared, .assistant("进展")]
+        XCTAssertTrue(RemoteTaskStore.canPush(newer, over: base))
+        XCTAssertFalse(RemoteTaskStore.canPush(base, over: newer))
+        var fork = base
+        fork.messages.append(.assistant("另一条分支"))
+        XCTAssertFalse(RemoteTaskStore.canPush(fork, over: newer))
+        fork.messages = RemoteTaskStore.mergeTranscripts(local: fork.messages, remote: newer.messages)
+        XCTAssertTrue(RemoteTaskStore.canPush(fork, over: newer))
+        fork.workspacePath = "/other"
+        XCTAssertFalse(RemoteTaskStore.canPush(fork, over: newer))
+    }
+
+    func testSnapshotIdentityAndApprovalProtection() throws {
+        var record = makeRecord(messages: [.user("任务")])
+        try RemoteTaskStore.validate(record, expectedID: record.taskID)
+        XCTAssertThrowsError(try RemoteTaskStore.validate(record, expectedID: UUID()))
+        for status in [TaskStatus.running, .waitingApproval] {
+            record.status = status.rawValue
+            XCTAssertThrowsError(try RemoteTaskStore.validate(record, expectedID: record.taskID))
+        }
+        record.status = TaskStatus.paused.rawValue
+        record.taskID = CoordinatorState.id
+        XCTAssertThrowsError(try RemoteTaskStore.validate(record, expectedID: record.taskID))
+        record.taskID = UUID()
+        record.messages.removeAll()
+        XCTAssertThrowsError(try RemoteTaskStore.validate(record, expectedID: record.taskID))
+    }
+
+    @MainActor
+    func testTerminalSearchAndSplitNames() {
+        let lines = ["中文 Error", "日志", "error 42"]
+        XCTAssertEqual(TerminalSearchView.matchingRows(lines, query: "Error"), [0, 2])
+        XCTAssertEqual(TerminalSearchView.matchingRows(lines, query: "中文"), [0])
+        XCTAssertEqual(TerminalSearchView.matchingRows(lines, query: ""), [])
+        let id = UUID()
+        let second = TerminalSession.secondaryName(workspaceID: id, original: nil)
+        XCTAssertNotEqual(second, TerminalSession.name(workspaceID: id))
+        XCTAssertEqual(second, TerminalSession.secondaryName(workspaceID: id, original: nil))
+        XCTAssertNotEqual(second, TerminalSession.secondaryName(workspaceID: id, original: second))
+    }
+
+    #if os(macOS)
+    /// 把 HOME 指向临时目录；只在其中验证真实 shell 的发布、分块读取和冲突保护。
+    private final class IsolatedHome: SSHService {
+        init(home: String) { self.home = home }
+        let home: String
+        let service = LocalExecService()
+
+        func run(_ command: String, cwd: String?, timeout: TimeInterval) async throws -> CommandResult {
+            try await service.run("export HOME=\(shellQuoted(home)) && (\n\(command)\n)", cwd: cwd, timeout: timeout)
+        }
+        func runTerminal(inputs: AsyncStream<TerminalInput>, onOutput: @escaping @Sendable (Data) async -> Void) async throws {}
+        func disconnect() async {}
+    }
+
+    func testHandoffRoundTripAcrossExecSizeLimit() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let service = IsolatedHome(home: home.path)
+        let initial = makeRecord(messages: [.user(String(repeating: "你", count: 80_000))])
+        try await RemoteTaskStore.push(initial, ssh: service)
+        let list = try await RemoteTaskStore.list(ssh: service)
+        XCTAssertEqual(list, [initial.meta])
+        let read = try await RemoteTaskStore.pull(taskID: initial.taskID, ssh: service)
+        XCTAssertEqual(read, initial)
+        var next = initial
+        next.messages.append(.assistant("已完成"))
+        try await RemoteTaskStore.push(next, ssh: service)
+        do {
+            try await RemoteTaskStore.push(initial, ssh: service)
+            XCTFail("旧快照不能覆盖新进度")
+        } catch RemoteTaskStore.StoreError.conflict {}
+        let final = try await RemoteTaskStore.pull(taskID: initial.taskID, ssh: service)
+        XCTAssertEqual(final, next)
+    }
+    #endif
+}

@@ -417,6 +417,137 @@ check "kill script stops the job" 1 "$?"
 ps -eo args | grep -q '^sleep 31$'
 check "kill script stops the grandchild worker" 1 "$?"
 
+# 16. RemoteProbe:一条命令采集 Job / tmux / 外部 agent(与 RemoteProbe.script 逐字一致,
+#     RemoteProbeTests.testShellTestUsesExactScript 守着;改脚本两边一起改)
+# 先落到文件再读:bash 3.2(macOS 的 /bin/sh)解析 `$( heredoc )` 里的 case 分支有老 bug。
+mkdir -p "$ROOT/probe"
+cat > "$ROOT/probe/script.sh" <<'SSHFOX_PROBE_EOF'
+_sec() { printf '\n@@%s %s\n' "$M" "$*"; }
+_sec jobs
+for d in "$HOME"/.sshfox/jobs/*/; do
+  [ -d "$d" ] || continue
+  id=$(basename "$d")
+  if [ -f "$d/exit-code" ]; then
+    printf '%s finished %s\n' "$id" "$(cat "$d/exit-code" 2>/dev/null | tr -d ' \n')"
+  else
+    p=$(cat "$d/pid" 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+      st=$(ps -o stat= -p "$p" 2>/dev/null)
+      case "$st" in
+        Z*) printf '%s zombie -\n' "$id" ;;
+        *) printf '%s running -\n' "$id" ;;
+      esac
+    else
+      printf '%s unknown -\n' "$id"
+    fi
+  fi
+done 2>/dev/null
+if command -v tmux >/dev/null 2>&1; then
+  T=$(printf '\037')
+  TAB=$(printf '\t')
+  _sec tmux ok
+  tmux list-sessions -F "#{session_name}${TAB}#{session_windows}${TAB}#{session_attached}${TAB}#{session_activity}" 2>/dev/null
+  tmux list-panes -a -F "#{pane_id}${TAB}#{window_index}.#{pane_index}${TAB}#{pane_pid}${TAB}#{session_name}${TAB}#{pane_current_command}" 2>/dev/null | head -n 200 |
+  while IFS="$TAB" read -r pid idx ppid sess cmd; do
+    a0=$(ps -o args= -p "$ppid" 2>/dev/null | head -n 1)
+    c=$(pgrep -P "$ppid" 2>/dev/null | head -n 1)
+    a1=""
+    [ -n "$c" ] && a1=$(ps -o args= -p "$c" 2>/dev/null | head -n 1)
+    _sec pane
+    printf '%s\n' "$pid$T$sess$T$idx$T$cmd$T$a0$T$a1"
+    case "$cmd $a0 $a1" in
+      *claude*|*codex*|*gemini*|*aider*|*opencode*)
+        tmux capture-pane -p -t "$pid" </dev/null 2>/dev/null | sed '/^[[:space:]]*$/d' | tail -n 20 ;;
+    esac
+  done
+else
+  _sec tmux absent
+fi
+_sec end
+SSHFOX_PROBE_EOF
+PROBE_SCRIPT=$(cat "$ROOT/probe/script.sh")
+PROOT="$ROOT/probe"
+PHOME="$PROOT/home"
+mkdir -p "$PHOME/.sshfox/jobs/j1" "$PHOME/.sshfox/jobs/j2" "$PHOME/.sshfox/jobs/j3" "$PROOT/bin" "$PROOT/notmux" "$PROOT/fake"
+echo 3 > "$PHOME/.sshfox/jobs/j1/exit-code"
+sleep 30 & JPID=$!
+echo "$JPID" > "$PHOME/.sshfox/jobs/j2/pid"
+echo 999999 > "$PHOME/.sshfox/jobs/j3/pid"
+
+probe() { # PATH
+  env -u TMUX HOME="$PHOME" PATH="$1" sh -c "M=TESTMARK
+$PROBE_SCRIPT" 2>&1
+}
+# 第 n 个段头之后、下一个段头之前的正文
+nth_section() { # output n
+  printf '%s\n' "$1" | awk -v want="$2" '/^@@TESTMARK /{n++; next} n==want'
+}
+
+# 16a. 没有 tmux:只给脚本用到的那几个外部工具,PATH 里刻意不放 tmux
+for t in sh basename cat tr ps head pgrep sed tail; do
+  ln -s "$(command -v $t)" "$PROOT/notmux/$t"
+done
+out=$(probe "$PROOT/notmux")
+printf '%s\n' "$out" | grep -q '^@@TESTMARK end$'; check "probe(no tmux) reaches end marker" 0 "$?"
+printf '%s\n' "$out" | grep -q '^@@TESTMARK tmux absent$'; check "probe(no tmux) reports absent" 0 "$?"
+jobs_out=$(nth_section "$out" 1 | grep . | sort | tr '\n' ';')
+check "probe jobs section" "j1 finished 3;j2 running -;j3 unknown -;" "$jobs_out"
+
+# 16b. 假 tmux:验证逐 pane 的字段、子进程参数、抓屏的过滤与截断
+printf '#!/bin/sh\nsleep 30\n' > "$PROOT/bin/claude"
+chmod +x "$PROOT/bin/claude"
+sh -c "'$PROOT/bin/claude'; :" & APID=$!
+sleep 30 & SPID=$!
+sleep 0.3
+TAB=$(printf '\t')
+{
+  echo '#!/bin/sh'
+  echo 'case "$1" in'
+  # 分隔符在生成时就展开成真字符(与真 tmux 一样输出制表符)。
+  echo "  list-sessions) echo 'work | api${TAB}1${TAB}0${TAB}1700000000' ;;"
+  # 字段顺序与 RemoteProbe.script 的 list-panes -F 一致:id、窗口.窗格、pid、会话名、命令(可能为空,放最后)
+  echo "  list-panes) echo '%1${TAB}0.0${TAB}$APID${TAB}work | api${TAB}2.0.14'; echo '%2${TAB}0.1${TAB}$SPID${TAB}work | api${TAB}' ;;"
+  echo '  capture-pane) i=1; while [ $i -le 25 ]; do echo "line $i"; echo ""; echo "   "; i=$((i+1)); done; echo "Do you want to proceed?" ;;'
+  echo 'esac'
+} > "$PROOT/fake/tmux"
+chmod +x "$PROOT/fake/tmux"
+out=$(probe "$PROOT/fake:$PATH")
+printf '%s\n' "$out" | grep -q '^@@TESTMARK tmux ok$'; check "probe(fake tmux) reports ok" 0 "$?"
+printf '%s\n' "$out" | grep -q '^@@TESTMARK end$'; check "probe(fake tmux) reaches end marker" 0 "$?"
+# 段序:1 jobs、2 tmux、3 pane(%1)、4 pane(%2)、5 end
+sess=$(nth_section "$out" 2 | head -n 1 | tr '\t' '|')
+check "probe session line keeps spaces and pipes" "work | api|1|0|1700000000" "$sess"
+p1=$(nth_section "$out" 3)
+check "probe pane id" "%1" "$(printf '%s\n' "$p1" | head -n 1 | cut -d "$(printf '\037')" -f 1)"
+case "$(printf '%s\n' "$p1" | head -n 1 | cut -d "$(printf '\037')" -f 6)" in
+  *claude*) check "probe pane child args reveal agent" ok ok ;;
+  *) check "probe pane child args reveal agent" ok "BAD: $p1" ;;
+esac
+cap_lines=$(printf '%s\n' "$p1" | sed 1d | grep .)
+check "probe capture is trimmed to 20 lines" 20 "$(printf '%s\n' "$cap_lines" | wc -l | tr -d ' ')"
+check "probe capture drops blank lines" 0 "$(printf '%s\n' "$cap_lines" | grep -c '^[[:space:]]*$')"
+check "probe capture keeps the last line" "Do you want to proceed?" "$(printf '%s\n' "$cap_lines" | tail -n 1)"
+# 每个段头前都有一个换行(_sec 的 \n),所以只数非空行
+check "probe plain pane has no capture" 1 "$(nth_section "$out" 4 | grep -c .)"
+
+# 16c. 真 tmux(有就跑):核对 -F 格式串在真实 tmux 上的输出;TMUX_TMPDIR 隔离出独立的 server
+if command -v tmux >/dev/null 2>&1; then
+  export TMUX_TMPDIR="$PROOT/tmuxsock"; mkdir -p "$TMUX_TMPDIR"
+  printf '#!/bin/sh\necho "Do you want to proceed? (y/n)"\nsleep 30\n' > "$PROOT/bin/claude"
+  env -u TMUX tmux new-session -d -s 'probe test' "$PROOT/bin/claude"
+  sleep 0.5
+  out=$(probe "$PATH")
+  sess=$(nth_section "$out" 2 | grep '^probe test' | cut -f 1,2 | tr '\t' '|')
+  check "probe(real tmux) lists session" "probe test|1" "$sess"
+  printf '%s\n' "$out" | grep -q 'Do you want to proceed? (y/n)'; check "probe(real tmux) captures agent screen" 0 "$?"
+  env -u TMUX tmux kill-server 2>/dev/null
+  unset TMUX_TMPDIR
+else
+  echo "SKIP: probe(real tmux) — 本机没有 tmux"
+fi
+kill "$JPID" "$SPID" 2>/dev/null
+kill $(pgrep -P "$APID") "$APID" 2>/dev/null
+
 echo ""
 echo "=== $PASS passed, $FAIL failed ==="
 rm -rf "$ROOT"

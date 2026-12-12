@@ -29,6 +29,7 @@ struct ServerDetailView: View {
 
     let host: SSHHost
 
+    @State private var showingForwards = false
     @State private var showingTerminal = false
     /// 文件管理从哪里开始;nil = 没打开。
     @State private var fileBrowserStart: FileBrowserModel.Start?
@@ -36,10 +37,7 @@ struct ServerDetailView: View {
     @State private var pickingWorkspace = false
     /// 等待确认删除的工作区。删除会级联清掉任务与转录,必须先让用户确认。
     @State private var pendingWorkspaceDeletion: Workspace?
-    @State private var remoteTasks: [RemoteTaskStore.Meta]?
-    @State private var loadingRemoteTasks = false
-    @State private var remoteTaskError: String?
-    @State private var pullingTaskID: UUID?
+    @State private var showingHandoff = false
     @State private var refreshingJobs = false
     @State private var killingJobID: String?
     @State private var jobError: String?
@@ -80,6 +78,9 @@ struct ServerDetailView: View {
                     Label("打开终端", systemImage: "terminal.fill")
                         .font(.body.weight(.medium))
                 }
+                Button { showingForwards = true } label: {
+                    Label("端口转发", systemImage: "arrow.left.arrow.right")
+                }
                 Button {
                     fileBrowserStart = .home
                 } label: {
@@ -118,6 +119,9 @@ struct ServerDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         // 轮询绑在页面上,离开即取消。
         .task { await metrics.run(appState: appState) }
+        .sheet(isPresented: $showingForwards) {
+            ForwardView(manager: appState.forwards, hostID: live.id)
+        }
         .sheet(isPresented: $showingTerminal) {
             NavigationStack { ConsoleView(host: live) }
         }
@@ -302,132 +306,13 @@ struct ServerDetailView: View {
         }
     }
 
-    // MARK: - 服务器上的任务(跨设备接续)
-
-    /// 刻意做成**按需加载**而不是进页面就拉。
-    ///
-    /// 大多数时候用户进详情页是要看状态或开终端,不是来找旧任务的。
-    /// 自动拉一次等于给每次进页面加一趟往返,换来一个多数时候没人看的列表。
-    @ViewBuilder
     private var remoteTasksSection: some View {
-        if live.syncsTasksToServer {
-            Section {
-                if let remoteTasks {
-                    if remoteTasks.isEmpty {
-                        Text("这台服务器上还没有同步过的任务。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(remoteTasks) { meta in
-                        RemoteTaskRow(
-                            meta: meta,
-                            existsLocally: db.tasks.contains { $0.id == meta.taskID },
-                            isPulling: pullingTaskID == meta.taskID
-                        ) {
-                            Task { await pull(meta) }
-                        }
-                    }
-                }
-
-                Button {
-                    Task { await loadRemoteTasks() }
-                } label: {
-                    if loadingRemoteTasks {
-                        HStack { ProgressView(); Text("正在读取…") }
-                    } else {
-                        Label(
-                            remoteTasks == nil ? "查看服务器上的任务" : "刷新",
-                            systemImage: "arrow.triangle.2.circlepath"
-                        )
-                    }
-                }
-                .disabled(loadingRemoteTasks)
-
-                if let remoteTaskError {
-                    Text(remoteTaskError)
-                        .font(.caption)
-                        .foregroundStyle(Color.caution)
-                }
-            } header: {
-                Text("服务器上的任务")
-            } footer: {
-                Text("从其他设备同步上来的任务,拉下来即可继续。")
+        Section {
+            Button { showingHandoff = true } label: {
+                Label("跨设备接续", systemImage: "laptopcomputer.and.iphone")
             }
         }
-    }
-
-    private func loadRemoteTasks() async {
-        loadingRemoteTasks = true
-        remoteTaskError = nil
-        defer { loadingRemoteTasks = false }
-        guard let secret = appState.hostSecret(for: live) else {
-            remoteTaskError = "找不到该主机的凭据。"
-            return
-        }
-        let ssh = await appState.sshSessions.service(for: live, secret: secret)
-        do {
-            remoteTasks = try await RemoteTaskStore.list(ssh: ssh)
-        } catch {
-            remoteTaskError = error.localizedDescription
-        }
-    }
-
-    /// 拉一条远端任务到本机。
-    ///
-    /// 本地已有同一个任务时**合并**而不是覆盖:转录是只追加的,
-    /// 取公共前缀加两边的尾巴就不会丢消息(见 `RemoteTaskStore.mergeTranscripts`)。
-    private func pull(_ meta: RemoteTaskStore.Meta) async {
-        pullingTaskID = meta.taskID
-        remoteTaskError = nil
-        defer { pullingTaskID = nil }
-
-        guard let secret = appState.hostSecret(for: live) else {
-            remoteTaskError = "找不到该主机的凭据。"
-            return
-        }
-        let ssh = await appState.sshSessions.service(for: live, secret: secret)
-        do {
-            let record = try await RemoteTaskStore.pull(taskID: meta.taskID, ssh: ssh)
-            // 跨设备靠**路径**认工作区:同一个目录在另一台设备上是另一个 UUID。
-            let workspace = db.workspaces.first {
-                $0.hostID == live.id && $0.remotePath == record.workspacePath
-            } ?? {
-                let created = Workspace(
-                    hostID: live.id,
-                    name: record.workspaceName,
-                    remotePath: record.workspacePath,
-                    gitRoot: record.gitRoot
-                )
-                db.upsertWorkspace(created)
-                return created
-            }()
-
-            let merged = RemoteTaskStore.mergeTranscripts(
-                local: db.loadTranscript(taskID: record.taskID),
-                remote: record.messages
-            )
-            db.saveTranscript(merged, taskID: record.taskID)
-
-            var task = db.tasks.first { $0.id == record.taskID }
-                ?? TaskRecord(id: record.taskID, workspaceID: workspace.id, title: record.title)
-            task.workspaceID = workspace.id
-            if task.title.isEmpty { task.title = record.title }
-            task.tokensIn = record.tokensIn
-            task.tokensOut = record.tokensOut
-            task.enabledSkillKeys = record.enabledSkillKeys
-            // 拉下来的任务一律是暂停态:那台设备上的 AgentRuntime 不在这里,
-            // 直接标成「执行中」会是个谎。用户发下一条消息就会重新起来。
-            task.status = .paused
-            db.upsertTask(task)
-
-            // 拉取的目的就是"接着聊",所以照样落进对话——但要**先把标签栏切过去**。
-            // 以前这里是 `path.append(.task(...))`,人在服务器页却打开了一个对话,
-            // 标签栏还停在「服务器」,像走错了房间。
-            appState.selectedTab = .tasks
-            appState.pendingTaskID = task.id
-        } catch {
-            remoteTaskError = error.localizedDescription
-        }
+        .sheet(isPresented: $showingHandoff) { TaskHandoffView(hostID: host.id) }
     }
 
     // MARK: - 连接
@@ -469,111 +354,6 @@ struct ServerDetailView: View {
             }
         } header: {
             Text("连接")
-        }
-    }
-}
-
-// MARK: - 远端任务行
-
-private struct RemoteTaskRow: View {
-    let meta: RemoteTaskStore.Meta
-    let existsLocally: Bool
-    let isPulling: Bool
-    let onPull: () -> Void
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(meta.displayTitle)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(2)
-                Text("\(meta.workspaceName) · \(meta.messageCount) 条消息")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text("来自 \(meta.deviceLabel) · \(meta.updatedAt.formatted(.relative(presentation: .named)))")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 0)
-            if isPulling {
-                ProgressView().controlSize(.small)
-            } else {
-                Button(existsLocally ? "合并" : "拉取") { onPull() }
-                    .font(.caption.weight(.medium))
-                    .buttonStyle(.bordered)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-}
-
-// MARK: - 后台任务行
-
-private struct JobRowView: View {
-    let job: JobRecord
-    let isKilling: Bool
-    let onKill: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(job.command)
-                .font(.caption.monospaced())
-                .lineLimit(2)
-
-            HStack(spacing: 8) {
-                Label(stateText, systemImage: icon)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(tint)
-                Text(job.startedAt.formatted(.relative(presentation: .named)) + "启动")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                Spacer(minLength: 0)
-                if job.state.isActive {
-                    if isKilling {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Button("终止", role: .destructive) { onKill() }
-                            .font(.caption.weight(.medium))
-                            .buttonStyle(.bordered)
-                    }
-                }
-            }
-
-            if let checkedAt = job.checkedAt {
-                Text("状态更新于 " + checkedAt.formatted(.relative(presentation: .named)))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            } else {
-                Text("尚未查询过状态")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(.vertical, 3)
-    }
-
-    private var stateText: String {
-        if job.state == .finished, let code = job.exitCode {
-            return code == 0 ? "已结束 · 成功" : "已结束 · 退出码 \(code)"
-        }
-        return job.state.displayName
-    }
-
-    private var icon: String {
-        switch job.state {
-        case .running: return "circle.dotted"
-        case .finished: return job.didFail ? "xmark.circle.fill" : "checkmark.circle.fill"
-        case .zombie, .unknown: return "questionmark.circle"
-        case .gone: return "trash.circle"
-        }
-    }
-
-    private var tint: Color {
-        switch job.state {
-        case .running: return .blue
-        case .finished: return job.didFail ? .red : .green
-        case .zombie, .unknown: return .caution
-        case .gone: return .secondary
         }
     }
 }
