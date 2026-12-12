@@ -22,3 +22,6 @@ _to_delete/
 
 # 打包产物(dmg)
 dist/
+
+# 打包中间产物(scripts/package-mac.sh)
+build/

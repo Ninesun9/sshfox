@@ -1,0 +1,139 @@
+name: SSHFoxMac
+options:
+  bundleIdPrefix: dev.ninesun
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+
+packages:
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel.git
+    from: "0.8.0"
+  swift-crypto:
+    url: https://github.com/apple/swift-crypto.git
+    from: "3.12.3"
+  SwiftTerm:
+    path: ../Vendor/SwiftTerm
+
+targets:
+  # macOS 多终端管理器:一个窗口里多个标签页 + 分屏,本地 shell 与 SSH 服务器终端混用。
+  # 与 iOS 共享的只有平台无关的那一层(按文件列出,不整目录引入——Features 下的 SwiftUI 页面
+  # 大多是 UIKit 绑定的,也没有必要给 Mac 用)。Citadel 依然只在 Core/SSH 的两个文件里 import。
+  #
+  # 最低 macOS 15:Citadel 的 `withPTY` 与 `TTYOutput` 的 AsyncSequence 在 macOS 上标注为 15+。
+  #
+  # 不开 App Sandbox:沙盒里的本地 shell 看不到用户文件、跑不了常用命令,等于不能用。
+  # 代价是不能上 Mac App Store,分发走 Developer ID 公证。
+  SSHFoxMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../SSHFoxMac
+      # 整个 Core 共享(SSH、Agent、工具、策略、模型供应商、Skills、数据库、内购门槛)。
+      # 唯一例外是 AppLock:Face ID 遮挡依赖 UIKit 的场景 API。
+      - path: ../SSHFox/Core
+        excludes:
+          - Security/AppLock.swift
+      - path: ../SSHFox/App/AppState.swift
+      - path: ../SSHFox/DesignSystem/Theme.swift
+      - path: ../SSHFox/Resources
+      - path: ../SSHFox/Assets.xcassets
+      # 任务对话、Skills、Diff、模型配置:这些 SwiftUI 页面本身平台无关,直接复用;
+      # 少数 iOS 专属修饰符由 SSHFoxMac/Compat 里的空实现兜住,不在共享文件里散落 #if。
+      - path: ../SSHFox/Features/Tasks/ChatComponents.swift
+      - path: ../SSHFox/Features/Tasks/ChatLayout.swift
+      - path: ../SSHFox/Features/Tasks/TaskHandoffView.swift
+      - path: ../SSHFox/Features/Tasks/TaskChatView.swift
+      # TaskChatChrome.swift 刻意不列:它是 iPhone 端的顶部摆放,Mac 的同名实现在 SSHFoxMac/Compat。
+      - path: ../SSHFox/Features/Tasks/TaskChatViewModel.swift
+      - path: ../SSHFox/Features/Tasks/TaskRunHub.swift
+      # 「运行中」看板:内容组装与刷新模型 + 界面(Mac 上作为一个标签页打开)。
+      - path: ../SSHFox/Features/Tasks/RunBoard.swift
+      - path: ../SSHFox/Features/Tasks/TaskRowViews.swift
+      - path: ../SSHFox/Features/Tasks/TaskMailCourier.swift
+      - path: ../SSHFox/Features/Tasks/TaskInboxView.swift
+      - path: ../SSHFox/Features/Coordinator/CoordinatorTools.swift
+      - path: ../SSHFox/Features/Coordinator/CoordinatorViewModel.swift
+      - path: ../SSHFox/Features/Coordinator/CoordinatorView.swift
+      - path: ../SSHFox/Features/Tasks/RunBoardView.swift
+      - path: ../SSHFox/Features/Tasks/JobRowView.swift
+      - path: ../SSHFox/Features/Tasks/NewTaskFlowView.swift
+      - path: ../SSHFox/Features/Skills
+      - path: ../SSHFox/Features/Settings/ModelConfigEditView.swift
+      # 加密备份与文件管理(SFTP):两端共用同一份页面,入口各自放(iPhone 设置页 / 服务器详情,
+      # Mac 设置窗口 / 侧边栏主机右键菜单)。
+      - path: ../SSHFox/Features/Settings/BackupView.swift
+      - path: ../SSHFox/Features/Connections
+      - path: ../SSHFox/Features/Files
+      - path: ../SSHFox/Features/DiffViewer/DiffView.swift
+      - path: ../SSHFox/Features/Workspaces/RemoteDirectoryPickerView.swift
+      - path: ../SSHFox/Features/Terminal/TerminalSearchView.swift
+      - path: ../SSHFox/Features/Terminal/TerminalSession.swift
+      - path: ../SSHFox/Features/Terminal/TerminalTheme.swift
+    dependencies:
+      - package: Citadel
+      - package: swift-crypto
+        product: _CryptoExtras
+      - package: SwiftTerm
+    info:
+      path: ../SSHFoxMac/Info.plist
+      properties:
+        CFBundleDisplayName: SSHFox
+        NSHumanReadableCopyright: ""
+        LSApplicationCategoryType: public.app-category.developer-tools
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ninesun.SSHFoxMac
+        # 与 iPhone 同名同图标:App 叫 SSHFox(菜单栏、Dock、「关于」都显示这个)。
+        # 模块名仍是 SSHFoxMac——测试里 `@testable import SSHFoxMac`;bundle id 也不改,
+        # 否则钥匙串与 Application Support 里的数据都对不上。
+        PRODUCT_NAME: SSHFox
+        PRODUCT_MODULE_NAME: SSHFoxMac
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon-Mac
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: F77N68HPKY
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        # 只为 keychain-access-groups:凭据走数据保护钥匙串,不再逐条弹 Mac 登录密码框。
+        # 这是受限权限,需要描述文件——自动签名会生成(命令行构建要带 -allowProvisioningUpdates)。
+        CODE_SIGN_ENTITLEMENTS: ../SSHFoxMac/SSHFoxMac.entitlements
+
+  # macOS 端的纯逻辑测试:分屏树、ssh_config 解析、tmux 会话编号、剪贴板/备忘,外加共享 Core 的全部单测。
+  # 直接在本机跑,不依赖模拟器。
+  SSHFoxMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: ../tests/SSHFoxMacTests
+      # iPhone 端的纯逻辑测试(PathGuard、PolicyEngine、RemoteFile…)测的是共享的 Core,
+      # 在 macOS 上同样成立。模拟器不可用时这是验证 Core 改动最快的办法。
+      - path: ../tests/SSHFoxTests
+        excludes:
+          - AppLockTests.swift
+      - path: ../tests/shell/run_tests.sh
+        buildPhase: resources
+    dependencies:
+      - target: SSHFoxMac
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        # 宿主 App 的产物名是 SSHFox(不是 target 名 SSHFoxMac),XcodeGen 按 target 名推断会找不到。
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/SSHFox.app/Contents/MacOS/SSHFox
+        BUNDLE_LOADER: $(TEST_HOST)
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: F77N68HPKY
+
+schemes:
+  SSHFoxMac:
+    build:
+      targets:
+        SSHFoxMac: all
+        SSHFoxMacTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SSHFoxMacTests

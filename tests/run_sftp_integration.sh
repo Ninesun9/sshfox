@@ -5,7 +5,7 @@
 # 跑完即停。它只能登录当前用户,测试只在家目录下一个随机命名的目录里读写,结束时删掉。
 #
 # 用法:在仓库根目录执行 ./tests/run_sftp_integration.sh [端口,默认 2222]
-# 需要先 xcodegen generate。服务端是 macOS 自带的 sftp-server;Linux 服务器上的表现
+# 需要先在 mac/ 里 xcodegen generate。服务端是 macOS 自带的 sftp-server;Linux 服务器上的表现
 # 仍需在真机上用 App 验证(AGENTS.md 下一步 3c)。
 set -eu
 cd "$(dirname "$0")/.."
@@ -44,6 +44,6 @@ TEST_RUNNER_SSHFOX_IT_PORT="$PORT" \
 TEST_RUNNER_SSHFOX_IT_USER="$(id -un)" \
 TEST_RUNNER_SSHFOX_IT_KEY="$DIR/clientkey" \
 TEST_RUNNER_SSHFOX_IT_HOSTKEY="$(cut -d' ' -f1-2 "$DIR/hostkey.pub")" \
-xcodebuild -project SSHFox.xcodeproj -scheme SSHFoxMac -destination 'platform=macOS' \
+xcodebuild -project mac/SSHFoxMac.xcodeproj -scheme SSHFoxMac -destination 'platform=macOS' \
   -only-testing:SSHFoxMacTests/SFTPIntegrationTests test 2>&1 \
   | grep -E "error:|Test Case .*(passed|failed|skipped)|XCTAssert|Executed|TEST (SUCCEEDED|FAILED)"

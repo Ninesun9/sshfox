@@ -12,12 +12,13 @@
 # 1. 安装 XcodeGen(只需一次)
 brew install xcodegen
 
-# 2. 在仓库根目录生成 Xcode 工程
+# 2. 生成 Xcode 工程(两端各一份,共享源码在仓库同一处)
 cd ~/Desktop/vibecoding/sshfox
-xcodegen generate
+(cd ios && xcodegen generate)   # → ios/SSHFox.xcodeproj
+(cd mac && xcodegen generate)   # → mac/SSHFoxMac.xcodeproj
 
 # 3. 打开工程
-open SSHFox.xcodeproj
+open ios/SSHFox.xcodeproj
 ```
 
 首次打开后 Xcode 会自动拉取 SPM 依赖(Citadel)。选择你的开发者签名 Team 即可跑真机。
@@ -75,7 +76,7 @@ open SSHFox.xcodeproj
 
 ```
 sshfox/
-├─ project.yml              # XcodeGen 配置(SPM: Citadel)
+├─ ios/project.yml          # XcodeGen 配置(iPhone;SPM: Citadel)
 ├─ README_DEV.md            # 本文件
 ├─ docs/                    # 产品与架构文档(原有)
 └─ SSHFox/

@@ -1,6 +1,6 @@
 # SSHFox
 
-SSHFox 是一个纯 iPhone、本地优先、BYOK（用户自带 API Key）的远程 AI 开发工作台。
+SSHFox 是面向 iPhone、iPad 和 Mac 的本地优先 AI 开发工作台。
 
 它通过标准 SSH 连接用户自己的 Mac mini、Linux 主机或云服务器，让用户用自然语言完成读取项目、搜索代码、修改文件、运行命令、查看测试结果和审查 Git Diff 等操作。
 
@@ -12,10 +12,10 @@ SSHFox 不是传统 SSH 终端的简单换皮，也不是手机上的完整 IDE�
 
 核心原则：
 
-- 纯手机端，不依赖 SSHFox 自建后端。
+- 使用设备上的客户端，不依赖 SSHFox 自建后端。
 - 远程主机只需开启标准 SSH，不强制安装 Companion。
-- 用户自带 DeepSeek 或其他兼容模型的 API Key。
-- SSH 私钥、API Key 和任务记录保存在设备本地。
+- 可使用 DeepSeek 或其他兼容模型的 API Key，Mac 还支持本机 Codex 和 Claude Code CLI。
+- 凭据保存在本机钥匙串。任务默认保存在本机，按主机开启接续后会把对话和工具输出同步到该服务器。
 - 手机连接可以中断，但对话记录和任务状态必须可恢复。
 - 所有危险操作都必须可见、可解释、可拒绝。
 - 原始终端作为兼容和排障入口保留。
@@ -32,23 +32,29 @@ SSHFox 不是传统 SSH 终端的简单换皮，也不是手机上的完整 IDE�
 → 用户在手机上审查 Diff
 ```
 
+## 使用指南
+
+- [本机 Codex、Claude Code 与只读 MCP](docs/LOCAL_CLI_MCP.md)
+- [Mac 与 iPhone 任务接续、终端搜索和分屏](docs/HANDOFF.md)
+- [跳板机、端口转发、远程编辑与断点续传](docs/CONNECTIONS.md)
+
 ## 文档
 
 - [完整产品设计](docs/PRODUCT_DESIGN.md)
 - [技术架构](docs/TECHNICAL_ARCHITECTURE.md)
 - [MVP 与开发路线](docs/MVP_ROADMAP.md)
 
-## 暂定技术栈
+## 技术栈
 
 - SwiftUI
 - Swift Concurrency
-- SwiftData 或 SQLite
+- 本机 JSON 文件
 - Keychain / LocalAuthentication
-- SwiftNIO SSH 或经过验证的 SSH 实现
+- Citadel / SwiftNIO SSH
 - OpenAI-compatible Model Provider
 - 原生 Unified Diff 查看器
 - SwiftTerm 交互式终端组件
 
 ## 当前状态
 
-产品定义阶段。下一步是创建 iOS 工程并验证：SSH 连接、模型流式响应、工具调用和 Patch/Diff 闭环。
+工程由 XcodeGen 生成，两端各是一份独立的工程：`ios/project.yml` → `ios/SSHFox.xcodeproj`（iPhone），`mac/project.yml` → `mac/SSHFoxMac.xcodeproj`（Mac）。共享源码仍在仓库同一处，由两边按路径引用。在对应目录里运行 `xcodegen generate` 后即可在 Xcode 中打开。构建与测试方法见 [AGENTS.md](AGENTS.md)。
