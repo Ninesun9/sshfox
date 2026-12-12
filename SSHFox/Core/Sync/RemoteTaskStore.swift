@@ -45,6 +45,8 @@ enum RemoteTaskStore {
         /// 最后写入者,用来在 UI 上说清"这是从哪台设备同步过来的"。
         var deviceLabel: String
         var messages: [ProviderMessage]
+        /// 邮件创建的任务在另一端也要隐藏通知标题。
+        var parentTaskID: UUID?
 
         /// 索引头:去掉正文的同一条记录。
         var meta: Meta {
@@ -77,8 +79,8 @@ enum RemoteTaskStore {
     static let maxRecordBytes = 2_000_000
     /// 列表一次最多解析多少条。
     static let maxListedTasks = 100
-    /// 列表输出总量上限(meta 很小,这个额度足够)。
-    static let maxListBytes = 400_000
+    /// 保持在命令输出截断上限以内。
+    static let maxListBytes = 160_000
     static let listMarker = "===SSHFOX_TASK_META==="
 
     // MARK: - 本机设备名
@@ -92,11 +94,16 @@ enum RemoteTaskStore {
     /// 这里生成一次随机后缀存下来,够用来区分"这条是哪台设备写的"。
     static var deviceLabel: String {
         let defaults = UserDefaults.standard
-        if let existing = defaults.string(forKey: deviceLabelKey), !existing.isEmpty {
+        #if os(macOS)
+        let prefix = "Mac-"
+        #else
+        let prefix = "iPhone-"
+        #endif
+        if let existing = defaults.string(forKey: deviceLabelKey), existing.hasPrefix(prefix) {
             return existing
         }
         let suffix = String(UUID().uuidString.prefix(4))
-        let label = "iPhone-\(suffix)"
+        let label = prefix + suffix
         defaults.set(label, forKey: deviceLabelKey)
         return label
     }
@@ -125,6 +132,7 @@ enum RemoteTaskStore {
         case newerSchema(Int)
         case tooLarge(Int)
         case homeUnavailable
+        case conflict(String)
 
         var errorDescription: String? {
             switch self {
@@ -134,6 +142,7 @@ enum RemoteTaskStore {
                 return "这条任务是更新版本的 SSHFox 写的(格式 v\(version)),请先升级 App。"
             case .tooLarge(let size):
                 return "任务上下文过大(\(size) 字节),没有同步到服务器。"
+            case .conflict(let reason): return reason
             case .homeUnavailable:
                 return "无法确定远端家目录,同步已跳过。"
             }
@@ -160,7 +169,8 @@ enum RemoteTaskStore {
     /// `mkdir -m 700`:对话正文里有源码和命令输出,在多用户服务器上不该对别人可读。
     /// 这里用双引号让 `$HOME` 展开——命令里没有任何用户输入,不存在注入面。
     static let ensureDirectoryCommand =
-        "mkdir -p -m 700 \"$HOME/.sshfox/tasks\" && printf '%s' \"$HOME\""
+        "umask 077 && [ ! -L \"$HOME/.sshfox\" ] && [ ! -L \"$HOME/.sshfox/tasks\" ] && "
+        + "mkdir -p -m 700 \"$HOME/.sshfox/tasks\" && chmod 700 \"$HOME/.sshfox/tasks\" && printf '%s' \"$HOME\""
 
     private static func ensureDirectory(ssh: SSHService) async throws -> String {
         let result = try await ssh.run(ensureDirectoryCommand, cwd: nil, timeout: 20)
@@ -173,42 +183,108 @@ enum RemoteTaskStore {
 
     // MARK: - 推送
 
-    /// 把一条任务写到服务器。全文先写,meta 后写:
-    /// 中途失败时宁可"列表里看不到",也不要"列表里有、点开是半截"。
-    static func push(_ record: Record, ssh: SSHService) async throws {
-        let data = try encode(record)
-        guard data.count <= maxRecordBytes else {
-            throw StoreError.tooLarge(data.count)
-        }
-        let home = try await ensureDirectory(ssh: ssh)
+    /// 只允许前进，不允许另一台设备的旧快照盖掉新增消息。
+    /// 每轮会重写 system 内容，比较时不把它当作对话分支。
+    static func canPush(_ next: Record, over previous: Record) -> Bool {
+        guard previous.taskID == next.taskID, previous.workspacePath == next.workspacePath else { return false }
+        let incoming = next.messages.filter { $0.role != "system" }
+        let stored = previous.messages.filter { $0.role != "system" }
+        return incoming.starts(with: stored)
+    }
 
-        try await RemoteFile.write(
-            data: data, to: recordPath(home: home, taskID: record.taskID), ssh: ssh
-        )
-        let metaData = try JSONEncoder().encode(record.meta)
-        try await RemoteFile.write(
-            data: metaData, to: metaPath(home: home, taskID: record.taskID), ssh: ssh
-        )
+    static func validate(_ record: Record, expectedID: UUID) throws {
+        let path = record.workspacePath
+        guard record.taskID == expectedID, expectedID != CoordinatorState.id, expectedID != RunBoard.paneID,
+              path.hasPrefix("/"), path != "/", !path.contains("\0"), !path.contains("\n"),
+              !path.split(separator: "/").contains(".."), !PathGuard.isSensitivePath(path),
+              !PathGuard.isWriteProtected(path, root: "/"),
+              record.messages.contains(where: { $0.role == "user" }),
+              Set(record.messages.map(\.uid)).count == record.messages.count else {
+            throw StoreError.malformed("任务编号、工作区路径或消息不合法。")
+        }
+        guard let status = TaskStatus(rawValue: record.status), !status.isActive else {
+            throw StoreError.conflict("请先在原设备结束任务或处理审批，再同步。")
+        }
+    }
+
+    static func push(_ record: Record, ssh: SSHService) async throws {
+        try validate(record, expectedID: record.taskID)
+        let data = try encode(record)
+        guard data.count <= maxRecordBytes else { throw StoreError.tooLarge(data.count) }
+        let home = try await ensureDirectory(ssh: ssh)
+        let path = recordPath(home: home, taskID: record.taskID)
+        let base = try await revision(path: path, ssh: ssh)
+        if base != "new" {
+            let previous = try await readRecord(path: path, revision: base, ssh: ssh)
+            guard canPush(record, over: previous) else {
+                throw StoreError.conflict("服务器已有不同的进度。请先打开跨设备接续，核对工作区并合并。")
+            }
+        }
+        let dir = directory(home: home)
+        let stage = dir + "/." + UUID().uuidString
+        let meta = metaPath(home: home, taskID: record.taskID)
+        let clean = "rm -f " + shellQuoted(stage) + " " + shellQuoted(stage + ".index")
+        do {
+            try await RemoteFile.write(data: data, to: stage, ssh: ssh, scratch: dir)
+            try await RemoteFile.write(data: JSONEncoder().encode(record.meta), to: stage + ".index", ssh: ssh, scratch: dir)
+            try Task.checkCancellation()
+            // 仅对 SSHFox 自己的私有快照做原子发布。锁只跨一条命令，断线时由 shell 回收。
+            let command = """
+            lock=\(shellQuoted(path + ".lock"))
+            mkdir "$lock" || exit 1
+            trap 'rmdir "$lock"' EXIT
+            rev=$(\(revisionCommand(path: path))) || exit 1
+            [ "$rev" = \(shellQuoted(base)) ] &&
+            [ ! -d \(shellQuoted(meta)) ] &&
+            mv -f \(shellQuoted(stage)) \(shellQuoted(path)) &&
+            mv -f \(shellQuoted(stage + ".index")) \(shellQuoted(meta))
+            """
+            let result = try await ssh.run(command, cwd: nil, timeout: 20)
+            guard result.succeeded else {
+                throw StoreError.conflict("服务器记录已变化或无法写入。请刷新后再试。")
+            }
+        } catch {
+            _ = try? await ssh.run(clean, cwd: nil, timeout: 15)
+            throw error
+        }
     }
 
     // MARK: - 拉取
 
+    private static func revisionCommand(path: String) -> String {
+        let file = shellQuoted(path)
+        return "if [ -L \(file) ]; then exit 1; elif [ -f \(file) ]; then cksum < \(file); "
+            + "elif [ ! -e \(file) ]; then echo new; else exit 1; fi"
+    }
+
+    private static func revision(path: String, ssh: SSHService) async throws -> String {
+        let result = try await ssh.run(revisionCommand(path: path), cwd: nil, timeout: 20)
+        guard result.succeeded else { throw StoreError.malformed("无法读取任务版本。") }
+        return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func pull(taskID: UUID, ssh: SSHService) async throws -> Record {
         let home = try await ensureDirectory(ssh: ssh)
-        switch try await RemoteFile.readText(
-            path: recordPath(home: home, taskID: taskID),
-            maxBytes: maxRecordBytes,
-            ssh: ssh
-        ) {
-        case .text(let text, _):
-            return try decode(text)
-        case .tooLarge(let size):
-            throw StoreError.tooLarge(size)
-        case .notUTF8:
-            throw StoreError.malformed("不是 UTF-8 文本")
-        case .unreadable(let detail):
-            throw StoreError.malformed(detail)
+        let path = recordPath(home: home, taskID: taskID)
+        let before = try await revision(path: path, ssh: ssh)
+        guard before != "new" else { throw StoreError.malformed("服务器上的任务已不存在。") }
+        let record = try await readRecord(path: path, revision: before, ssh: ssh)
+        guard try await revision(path: path, ssh: ssh) == before else {
+            throw StoreError.conflict("另一台设备刚更新了任务，请刷新后再试。")
         }
+        try validate(record, expectedID: taskID)
+        return record
+    }
+
+    private static func readRecord(path: String, revision: String, ssh: SSHService) async throws -> Record {
+        guard let count = revision.split(whereSeparator: { $0.isWhitespace }).last.flatMap({ Int($0) }),
+              count > 0 else { throw StoreError.malformed("快照长度不合法。") }
+        guard count <= maxRecordBytes else { throw StoreError.tooLarge(count) }
+        let bytes = try await RemoteFile.readInChunks(path: path, expectedCount: count, ssh: ssh)
+        guard let text = String(data: bytes, encoding: .utf8) else {
+            throw StoreError.malformed("快照不是 UTF-8 文本。")
+        }
+        return try decode(text)
     }
 
     // MARK: - 列表
@@ -218,8 +294,9 @@ enum RemoteTaskStore {
     /// 与 `SkillCatalog.discoverWorkspaceSkills` 同样的理由:逐文件读会变成
     /// N 次网络往返,蜂窝网下不可接受。这里用标记分隔,本地切分。
     static let listCommand =
-        "for f in \"$HOME\"/.sshfox/tasks/*.meta.json; do "
-        + "[ -f \"$f\" ] || continue; printf '\\n\(listMarker)\\n'; cat \"$f\"; "
+        "[ ! -L \"$HOME/.sshfox\" ] && [ ! -L \"$HOME/.sshfox/tasks\" ] || exit 1; "
+        + "for f in \"$HOME\"/.sshfox/tasks/*.meta.json; do "
+        + "[ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; printf '\\n\(listMarker)\\n'; cat \"$f\"; "
         + "done 2>/dev/null | head -c \(maxListBytes)"
 
     static func list(ssh: SSHService) async throws -> [Meta] {
