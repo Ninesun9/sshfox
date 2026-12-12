@@ -1,6 +1,7 @@
 import Foundation
 import Citadel
 import NIOCore
+import NIOPosix
 import NIOSSH
 import Crypto
 
@@ -28,6 +29,7 @@ import Crypto
 final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendable {
     let host: SSHHost
     private let secret: String
+    private let jumpResolver: SSHRoute.Resolver?
     private let onHostKeyCaptured: ((UUID, [HostKeyUtil.ParsedKey]) -> Void)?
     /// TOFU 首次连接后若读不到任何 host key,通知上层展示警告(否则会永久 acceptAnything)。
     private let onHostKeyCaptureFailed: ((UUID, String) -> Void)?
@@ -59,16 +61,25 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
     private let lock = NSLock()
 
     private static let exitMarkerPrefix = "__SSHFOX_EXIT_"
-    private static let maxOutputBytes = 200_000
+    /// 模型能看到的输出上限(超出的部分截断)。
+    static let maxOutputBytes = 200_000
+    /// 单次命令响应体的上限。
+    ///
+    /// 整条输出是先全量进内存、之后才截断的(`parse` 只留 `maxOutputBytes`),
+    /// 不给上限的话,一条 `cat 大日志` / `find /` 级别的命令就能把手机内存撑爆。
+    /// 上限要远大于截断阈值,这样「输出偏大」仍然只是被截断,超过它才直接失败并提示缩小范围。
+    static let maxExecResponseBytes = 8_000_000
 
     init(
         host: SSHHost,
         secret: String,
+        jumpResolver: SSHRoute.Resolver? = nil,
         onHostKeyCaptured: ((UUID, [HostKeyUtil.ParsedKey]) -> Void)? = nil,
         onHostKeyCaptureFailed: ((UUID, String) -> Void)? = nil
     ) {
         self.host = host
         self.secret = secret
+        self.jumpResolver = jumpResolver
         self.onHostKeyCaptured = onHostKeyCaptured
         self.onHostKeyCaptureFailed = onHostKeyCaptureFailed
     }
@@ -149,20 +160,78 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
         }
     }
 
+    private static func authentication(_ host: SSHHost, _ secret: String) throws -> SSHAuthenticationMethod {
+        switch host.authMethod {
+        case .password:
+            return .passwordBased(username: host.username, password: secret)
+        case .privateKey:
+            // 密钥类型由内容决定,不由用户在 UI 上选——`~/.ssh` 里躺着什么用户自己往往也说不清。
+            // 支持的类型与各自走哪条路见 `PrivateKeyAuthentication`。
+            return try PrivateKeyAuthentication.method(username: host.username, privateKeyText: secret)
+        }
+    }
+
+    /// 路线上的每台跳板都使用自己的已保存密钥。末端首次连接仍走原有的 TOFU。
+    private func connectRoute(auth: SSHAuthenticationMethod, validator: SSHHostKeyValidator) async throws -> SSHClient {
+        var clients: [SSHClient] = []
+        do {
+            if host.jumpHostID != nil {
+                guard let jumpResolver else { throw SSHServiceError.connectionFailed("无法解析跳板机。") }
+                let hops = try await jumpResolver(host)
+                guard !hops.isEmpty else { throw SSHServiceError.connectionFailed("跳板路线为空。") }
+                for hop in hops {
+                    try Task.checkCancellation()
+                    let keys = Self.parsableTrustedHostKeys(hop.host.trustedPublicKeys)
+                    guard !keys.isEmpty else { throw SSHServiceError.connectionFailed("无法校验跳板机「\(hop.host.name)」的公钥。") }
+                    let method = try Self.authentication(hop.host, hop.secret)
+                    let settings = SSHClientSettings(host: hop.host.hostname, port: hop.host.port,
+                        authenticationMethod: { method }, hostKeyValidator: .trustedKeys(Set(keys)))
+                    do {
+                        let gateway = try await Self.connect(settings, via: clients.last)
+                        clients.append(gateway)
+                    } catch {
+                        throw SSHServiceError.connectionFailed("跳板机「\(hop.host.name)」连接失败，请核对地址、凭据和指纹。")
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            let settings = SSHClientSettings(host: host.hostname, port: host.port,
+                authenticationMethod: { auth }, hostKeyValidator: validator)
+            let target = try await Self.connect(settings, via: clients.last)
+            if !clients.isEmpty {
+                let parents = clients
+                target.onDisconnect {
+                    Task { for client in parents.reversed() { try? await client.close() } }
+                }
+            }
+            return target
+        } catch {
+            for client in clients.reversed() { try? await client.close() }
+            throw error
+        }
+    }
+
+    private static func connect(_ settings: SSHClientSettings, via gateway: SSHClient?) async throws -> SSHClient {
+        guard let gateway else { return try await SSHClient.connect(to: settings) }
+        // Citadel 的 jump 等待内层握手，不受普通 TCP 建连超时约束。
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(30))
+            try? await gateway.close()
+        }
+        defer { timeout.cancel() }
+        return try await withTaskCancellationHandler {
+            try await gateway.jump(to: settings)
+        } onCancel: {
+            Task { try? await gateway.close() }
+        }
+    }
+
     private func establishClient(for kind: ChannelKind) async throws -> SSHClient {
         // 无论成功失败都要清掉 in-flight 标记。成功路径上客户端已经先写入
         // `*Client`,后来者会在第一个分支就命中,不会看到中间态。
         defer { lock.withLock { setConnectTaskLocked(nil, for: kind) } }
 
-        let auth: SSHAuthenticationMethod
-        switch host.authMethod {
-        case .password:
-            auth = .passwordBased(username: host.username, password: secret)
-        case .privateKey:
-            // 密钥类型由内容决定,不由用户在 UI 上选——`~/.ssh` 里躺着什么用户自己往往也说不清。
-            // 支持的类型与各自走哪条路见 `PrivateKeyAuthentication`。
-            auth = try PrivateKeyAuthentication.method(username: host.username, privateKeyText: secret)
-        }
+        let auth = try Self.authentication(host, secret)
 
         // Host Key 校验:有已存公钥则强校验,否则 TOFU 首次接受并捕获。
         let storedKeys = host.hasTrustedHostKey
@@ -188,13 +257,7 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
         }
 
         do {
-            let newClient = try await SSHClient.connect(
-                host: host.hostname,
-                port: host.port,
-                authenticationMethod: auth,
-                hostKeyValidator: validator,
-                reconnect: .never
-            )
+            let newClient = try await connectRoute(auth: auth, validator: validator)
             // 连接期间收到 disconnect():这条连接已经没有归属了,直接关掉,
             // 否则它会在 disconnect 之后被写回 `*Client`,变成一条谁也管不到的活连接。
             if Task.isCancelled {
@@ -317,7 +380,7 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
     }
 
     private func rawExec(client: SSHClient, command: String) async throws -> String {
-        let buffer = try await client.executeCommand(command)
+        let buffer = try await client.executeCommand(command, maxResponseSize: Self.maxExecResponseBytes)
         var buf = buffer
         return buf.readString(length: buf.readableBytes) ?? ""
     }
@@ -333,11 +396,14 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
     }
 
     private func dropClient(_ kind: ChannelKind, ifIdentityMatches client: SSHClient?) {
-        lock.withLock {
-            if client == nil || clientLocked(kind) === client {
-                setClientLocked(nil, for: kind)
-            }
+        let dropped: SSHClient? = lock.withLock {
+            guard client == nil || clientLocked(kind) === client else { return nil }
+            let old = clientLocked(kind)
+            setClientLocked(nil, for: kind)
+            return old
         }
+        // 结束 PTY 时底层 SSH 可能仍然存活，显式关闭才能一并释放跳板连接。
+        if let dropped { Task { try? await dropped.close() } }
     }
 
     // MARK: - 命令执行
@@ -352,26 +418,18 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
         let wrapped = Self.wrap(command: command, cwd: cwd, marker: marker)
 
         do {
-            let raw = try await withThrowingTaskGroup(of: String.self) { group in
-                group.addTask {
-                    try await self.rawExec(client: client, command: wrapped)
-                }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            let race = try await ExecTimeoutRace.run(
+                timeout: timeout,
+                exec: { try await self.rawExec(client: client, command: wrapped) },
+                onTimeout: {
                     // executeCommand 不保证响应 Swift Task.cancel()。先关闭底层连接,
                     // 让正在等待的 NIO 操作实际解除阻塞,再报告超时。
                     // 这里关闭的是 exec 专用连接,不会影响用户正开着的交互式终端。
                     try? await client.close()
                     self.dropClient(.exec, ifIdentityMatches: client)
-                    throw SSHServiceError.commandTimedOut(command)
                 }
-                guard let first = try await group.next() else {
-                    throw SSHServiceError.connectionFailed("命令执行任务意外结束")
-                }
-                group.cancelAll()
-                return first
-            }
-            return try Self.parse(raw: raw, marker: marker)
+            )
+            return try Self.settle(race, marker: marker, command: command)
         } catch let error as SSHServiceError {
             throw error
         } catch {
@@ -508,6 +566,21 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
     }
 
     // MARK: - 输出解析
+
+    /// 把「执行 vs 超时」的赛跑结果落成 `CommandResult`。
+    ///
+    /// 超时必须报超时:伪装成「未收到退出状态」或「连接中断」会让模型无意义地重试一条
+    /// 注定超时的命令,还会丢掉一条其实只该重建的连接(硬约束 5c)。
+    static func settle(_ race: ExecRace<String>, marker: String, command: String) throws -> CommandResult {
+        switch race {
+        case .value(let raw):
+            return try parse(raw: raw, marker: marker)
+        case .timedOut(let raw):
+            // 超时那一刻命令其实已经跑完(输出里带着退出标记):如实返回,不要报假超时。
+            if let raw, let parsed = try? parse(raw: raw, marker: marker) { return parsed }
+            throw SSHServiceError.commandTimedOut(command)
+        }
+    }
 
     private static func makeNonce() -> String {
         String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
@@ -856,6 +929,12 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
 
 /// 按主机复用 SSH 连接;主机配置(含已信任公钥)或凭据变化时自动重建会话。
 actor SSHSessionManager {
+    nonisolated let jumpResolver: SSHRoute.Resolver?
+
+    init(jumpResolver: SSHRoute.Resolver? = nil) {
+        self.jumpResolver = jumpResolver
+    }
+
     private var services: [UUID: CitadelSSHService] = [:]
     /// 与 services 同步的凭据快照。secret 不在 SSHHost 里,必须单独比较,
     /// 否则用户改密码后仍会复用持有旧 secret 的连接。
@@ -871,7 +950,16 @@ actor SSHSessionManager {
         hostKeyFailureHandler = handler
     }
 
+    #if os(macOS)
+    /// 「本机」(`SSHHost.local`)的执行与文件通道。无状态、不建连接,全 App 共用一个;
+    /// 每条命令各是一个进程,任务之间的超时互不牵连(5e 担心的问题在本机不存在)。
+    private let localService = LocalExecService()
+    #endif
+
     func service(for host: SSHHost, secret: String) -> SSHService {
+        #if os(macOS)
+        if host.isLocal { return localService }
+        #endif
         if let existing = services[host.id],
            Self.sameEndpoint(existing.host, host),
            secrets[host.id] == secret {
@@ -885,6 +973,7 @@ actor SSHSessionManager {
         let service = CitadelSSHService(
             host: host,
             secret: secret,
+            jumpResolver: jumpResolver,
             onHostKeyCaptured: hostKeyHandler,
             onHostKeyCaptureFailed: failureHandler
         )
@@ -907,28 +996,97 @@ actor SSHSessionManager {
             && a.port == b.port
             && a.username == b.username
             && a.authMethod == b.authMethod
+            && a.jumpHostID == b.jumpHostID
     }
 
     /// 当前持有活跃连接的主机。纯内存查询,不发任何网络请求。
     func connectedHostIDs() -> Set<UUID> {
         var result: Set<UUID> = []
+        #if os(macOS)
+        result.insert(SSHHost.localID)
+        #endif
         for (id, service) in services where service.hasLiveConnection {
             result.insert(id)
         }
+        for lane in agentLanes.values where lane.service.hasLiveConnection {
+            result.insert(lane.service.host.id)
+        }
         return result
+    }
+
+    /// 当前是否还缓存着这台主机的会话(按主机共享的那条,或任一任务专属通道)。
+    /// 纯内存查询:用来断言「删主机 / 改凭据之后旧连接确实被丢弃」。
+    func hasSession(hostID: UUID) -> Bool {
+        services[hostID] != nil || agentLanes.values.contains { $0.service.host.id == hostID }
+    }
+
+    // MARK: - 任务专属通道
+
+    /// 每个 AI 任务一条自己的 exec 通道(独立的 service),键是 taskID。
+    ///
+    /// 为什么不和按主机共享的那条合用:命令超时必须 `close()` exec 连接才能解除 NIO 阻塞
+    /// (硬约束 6)。任务能并行之后,A 的一条命令超时会把同主机上 B 正在跑的命令一起掐断,
+    /// B 拿到传输错误再丢一次连接——硬约束 5c 记录过的那种级联。各走各的连接就没有这个问题。
+    /// 见 docs/CONTROL_PLANE.md §2。
+    private struct AgentLane {
+        let service: CitadelSSHService
+        let secret: String
+    }
+    private var agentLanes: [UUID: AgentLane] = [:]
+
+    func agentService(for host: SSHHost, secret: String, taskID: UUID) -> SSHService {
+        #if os(macOS)
+        if host.isLocal { return localService }
+        #endif
+        if let lane = agentLanes[taskID],
+           lane.service.host.id == host.id,
+           Self.sameEndpoint(lane.service.host, host),
+           lane.secret == secret {
+            return lane.service
+        }
+        if let stale = agentLanes.removeValue(forKey: taskID) {
+            Task { await stale.service.disconnect() }
+        }
+        let service = CitadelSSHService(
+            host: host,
+            secret: secret,
+            jumpResolver: jumpResolver,
+            onHostKeyCaptured: hostKeyHandler,
+            onHostKeyCaptureFailed: hostKeyFailureHandler
+        )
+        agentLanes[taskID] = AgentLane(service: service, secret: secret)
+        return service
+    }
+
+    /// 任务控制器回收时调用,关掉它的专属连接。
+    func releaseAgentService(taskID: UUID) async {
+        if let lane = agentLanes.removeValue(forKey: taskID) {
+            await lane.service.disconnect()
+        }
     }
 
     /// 文件管理用的服务。与 AI / 终端共用同一个按主机缓存的 service(同样的凭据比对与失效规则),
     /// 但内部走自己的第三条连接。
     func fileService(for host: SSHHost, secret: String) -> RemoteFileService {
+        #if os(macOS)
+        if host.isLocal { return localService }
+        #endif
         // `service(for:)` 只会造出 CitadelSSHService,这里的强转不会失败。
-        service(for: host, secret: secret) as! CitadelSSHService
+        return service(for: host, secret: secret) as! CitadelSSHService
     }
 
+    /// 凭据 / 指纹变更后调用(硬约束 4b)。任务专属通道同样持有旧 secret,一并断开并移出;
+    /// 任务控制器在下一次 send 前发现凭据变了会重建 runtime,经 `agentService` 拿到新通道
+    /// (见 `TaskChatViewModel.send`)。
     func dropSession(hostID: UUID) async {
         secrets.removeValue(forKey: hostID)
         if let service = services.removeValue(forKey: hostID) {
             await service.disconnect()
+        }
+        let stale = agentLanes.filter { $0.value.service.host.id == hostID }
+        for (taskID, lane) in stale {
+            agentLanes.removeValue(forKey: taskID)
+            await lane.service.disconnect()
         }
     }
 }
@@ -941,4 +1099,366 @@ actor SSHSessionManager {
 /// 协议本身定义在 `SSHService.swift`,那边不依赖 Citadel,所以分类逻辑可以单测。
 extension SSHClient.CommandFailed: CommandExitReporting {
     var reportedExitCode: Int { exitCode }
+}
+
+// MARK: - 文件面板的断点续传及文本编辑
+
+extension CitadelSSHService: BrowserFileService {
+    private static func version(_ attrs: SFTPFileAttributes) throws -> FileCheckpoint.Version {
+        guard let size = attrs.size, RemoteFileEntry.kind(fromPermissions: attrs.permissions) == .file else {
+            throw RemoteFileError.operationFailed("无法取得普通文件大小。")
+        }
+        return .init(size: size, modified: attrs.accessModificationTime?.modificationTime)
+    }
+
+    private static func localVersion(_ url: URL) throws -> FileCheckpoint.Version {
+        let info = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let size = info[.size] as? NSNumber, info[.type] as? FileAttributeType == .typeRegular else {
+            throw RemoteFileError.operationFailed("请选择本机普通文件。")
+        }
+        return .init(size: size.uint64Value, modified: info[.modificationDate] as? Date)
+    }
+
+    /// SFTP v3 的修改时间只有秒精度，再核实文件开头和断点前的数据。
+    /// 检查后本机文件指针停在续传处，每次续传最多多读 32 KB。
+    private static func checkBoundary(_ remote: SFTPFile, local: FileHandle, offset: UInt64) async throws {
+        let window: UInt64 = 16 * 1024
+        let spans = offset <= window * 2 ? [0..<offset] : [0..<window, (offset - window)..<offset]
+        for span in spans {
+            try local.seek(toOffset: span.lowerBound)
+            var position = span.lowerBound
+            while position < span.upperBound {
+                try Task.checkCancellation()
+                var block = try await remote.read(from: position, length: UInt32(span.upperBound - position))
+                guard block.readableBytes > 0, let bytes = block.readBytes(length: block.readableBytes),
+                      try local.read(upToCount: bytes.count) == Data(bytes) else {
+                    throw RemoteFileError.operationFailed("断点数据已变化，请移除传输后重新开始。")
+                }
+                position += UInt64(bytes.count)
+            }
+        }
+    }
+
+    func resumeDownload(_ path: String, to url: URL, checkpoint: FileCheckpoint,
+                        progress: @escaping @Sendable (UInt64) -> Void) async throws {
+        beginTransfer()
+        defer { endTransfer() }
+        let part = url.deletingLastPathComponent().appendingPathComponent(".sshfox-part-" + checkpoint.nonce)
+        try await withSFTP(path) { session in
+            try await session.withFile(filePath: Self.sftpPath(path), flags: .read) { file in
+                let version = try Self.version(await file.readAttributes())
+                var offset = try checkpoint.resumeOffset(for: version)
+                if offset == 0 {
+                    try Data().write(to: part, options: .atomic)
+                    checkpoint.registerCleanup { try? FileManager.default.removeItem(at: part) }
+                }
+                let output = try FileHandle(forUpdating: part)
+                defer { try? output.close() }
+                guard try output.seekToEnd() == offset else {
+                    throw RemoteFileError.operationFailed("本机临时文件大小不符，请重新下载。")
+                }
+                try await Self.checkBoundary(file, local: output, offset: offset)
+                progress(offset)
+                while offset < version.size {
+                    try Task.checkCancellation()
+                    var chunk = try await file.read(from: offset, length: UInt32(Self.transferChunk))
+                    guard chunk.readableBytes > 0, let bytes = chunk.readBytes(length: chunk.readableBytes) else {
+                        throw RemoteFileError.operationFailed("下载提前结束，源文件可能已经改变。")
+                    }
+                    try output.write(contentsOf: bytes)
+                    offset += UInt64(bytes.count)
+                    checkpoint.advance(offset)
+                    progress(offset)
+                }
+                guard offset == version.size, try Self.version(await file.readAttributes()) == version else {
+                    throw RemoteFileError.operationFailed("下载期间文件发生变化，请重新下载。")
+                }
+            }
+        }
+        try Task.checkCancellation()
+        try FileManager.default.moveItem(at: part, to: url)
+        checkpoint.finish()
+    }
+
+    func resumeUpload(from url: URL, to path: String, checkpoint: FileCheckpoint,
+                      progress: @escaping @Sendable (UInt64) -> Void) async throws {
+        let version = try Self.localVersion(url)
+        let start = try checkpoint.resumeOffset(for: version)
+        let target = Self.sftpPath(path)
+        let parent = (target as NSString).deletingLastPathComponent
+        let part = (parent.isEmpty ? "" : parent + "/") + ".sshfox-part-" + checkpoint.nonce
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        beginTransfer()
+        defer { endTransfer() }
+        if try await exists(path) { throw RemoteFileError.alreadyExists(path) }
+        let present = try await exists(part)
+        if present {
+            guard checkpoint.hasPartialFile else { throw RemoteFileError.alreadyExists(part) }
+            let actual = try await realPath(part)
+            let expected = RemoteFileEntry.join(try await realPath(parent.isEmpty ? "." : parent), (part as NSString).lastPathComponent)
+            guard actual == expected else { throw RemoteFileError.operationFailed("临时文件路径已改变。") }
+        } else if start != 0 {
+            throw RemoteFileError.operationFailed("远端断点已不存在，请重新上传。")
+        }
+
+        try await withSFTP(path) { session in
+            let flags: SFTPOpenFileFlags = present ? [.read, .write] : [.read, .write, .create, .forceCreate]
+            var attrs = SFTPFileAttributes.none
+            attrs.permissions = 0o600
+            try await session.withFile(filePath: part, flags: flags, attributes: attrs) { file in
+                // 只用当前会话尽力清理。面板销毁时绝不能拿改密前的旧凭据重新建立连接。
+                checkpoint.registerCleanup {
+                    if session.isActive { Task { try? await session.remove(at: part) } }
+                }
+                let received = try Self.version(await file.readAttributes()).size
+                // 断线可能发生在服务器已写完一块、客户端还没收到确认之间。
+                guard received >= start, received <= version.size, received - start <= UInt64(Self.transferChunk) else {
+                    throw RemoteFileError.operationFailed("远端断点大小不符，请重新上传。")
+                }
+                try await Self.checkBoundary(file, local: input, offset: start)
+                var offset = start
+                progress(offset)
+                while offset < version.size {
+                    try Task.checkCancellation()
+                    guard let bytes = try input.read(upToCount: Self.transferChunk), !bytes.isEmpty else {
+                        throw RemoteFileError.operationFailed("本机文件提前结束。")
+                    }
+                    try await file.write(ByteBuffer(bytes: bytes), at: offset)
+                    offset += UInt64(bytes.count)
+                    checkpoint.advance(offset)
+                    progress(offset)
+                }
+                guard offset == version.size, try Self.localVersion(url) == version,
+                      try Self.version(await file.readAttributes()).size == offset else {
+                    throw RemoteFileError.operationFailed("上传期间文件发生变化，请重新上传。")
+                }
+            }
+            try Task.checkCancellation()
+            try await session.rename(at: part, to: target)
+            checkpoint.finish()
+        }
+    }
+
+    private static func readTextBytes(_ file: SFTPFile) async throws -> Data {
+        guard try version(await file.readAttributes()).size <= UInt64(EditableFile.limit) else {
+            throw RemoteFileError.operationFailed("编辑器只支持 1 MB 以内的文本文件。")
+        }
+        var data = Data()
+        while data.count <= EditableFile.limit {
+            try Task.checkCancellation()
+            var chunk = try await file.read(from: UInt64(data.count), length: UInt32(transferChunk))
+            guard chunk.readableBytes > 0, let bytes = chunk.readBytes(length: chunk.readableBytes) else { break }
+            data.append(contentsOf: bytes)
+        }
+        _ = try EditableFile.decode(data)
+        return data
+    }
+
+    func readEditableFile(_ path: String) async throws -> Data {
+        guard try await realPath(path) == path else {
+            throw RemoteFileError.operationFailed("仅支持直接打开普通文件。")
+        }
+        beginTransfer()
+        defer { endTransfer() }
+        return try await withSFTP(path) { session in
+            try await session.withFile(filePath: path, flags: .read) { file in
+                try await Self.readTextBytes(file)
+            }
+        }
+    }
+
+    private static func writeTextBytes(_ data: Data, to file: SFTPFile) async throws {
+        for start in stride(from: 0, to: data.count, by: transferChunk) {
+            let end = min(start + transferChunk, data.count)
+            try await file.write(ByteBuffer(bytes: data[start..<end]), at: UInt64(start))
+        }
+    }
+
+    func saveEditableFile(_ path: String, original: Data, replacement: Data) async throws {
+        _ = try EditableFile.decode(replacement)
+        guard try await realPath(path) == path else {
+            throw RemoteFileError.operationFailed("文件路径已经改变，已停止保存。")
+        }
+        beginTransfer()
+        defer { endTransfer() }
+        let backup = RemoteFileEntry.join((path as NSString).deletingLastPathComponent, ".sshfox-original-" + UUID().uuidString)
+        // 同一文件句柄完成内容比对与原地写入，保留原文件权限和属主。先落一份私有恢复副本。
+        try await withSFTP(path) { session in
+            try await session.withFile(filePath: path, flags: [.read, .write]) { file in
+                guard try await Self.readTextBytes(file) == original else {
+                    throw RemoteFileError.operationFailed("远端已有其他修改，请复制当前草稿后重新加载。")
+                }
+                var attrs = SFTPFileAttributes.none
+                attrs.permissions = 0o600
+                try await session.withFile(filePath: backup, flags: [.write, .create, .forceCreate], attributes: attrs) {
+                    try await Self.writeTextBytes(original, to: $0)
+                }
+                do {
+                    guard try await Self.readTextBytes(file) == original else {
+                        throw RemoteFileError.operationFailed("远端已变化，未写入。")
+                    }
+                    try Task.checkCancellation()
+                    try await Self.writeTextBytes(replacement, to: file)
+                    if replacement.count < original.count {
+                        var truncate = SFTPFileAttributes.none
+                        truncate.size = UInt64(replacement.count)
+                        try await file.setAttributes(to: truncate)
+                    }
+                    guard try await Self.readTextBytes(file) == replacement else {
+                        throw RemoteFileError.operationFailed("写入后校验失败。")
+                    }
+                } catch {
+                    throw RemoteFileError.operationFailed("保存未完成。原件副本在 \(backup) 。\(error.localizedDescription)")
+                }
+            }
+            do {
+                try await session.remove(at: backup)
+            } catch {
+                throw RemoteFileError.operationFailed("内容已写入，未能删除原件副本 \(backup)。")
+            }
+        }
+    }
+}
+
+// MARK: - 端口转发
+
+extension CitadelSSHService {
+    /// 每条规则独占一个服务实例。监听端口仅绑定回环，停止时关闭底层连接及所有子通道。
+    func forward(_ rule: ForwardRule, ready: @escaping @MainActor @Sendable () -> Void) async throws {
+        guard rule.valid, rule.hostID == host.id else { throw SSHServiceError.connectionFailed("转发规则无效。") }
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let client = try await connectedClient(for: .exec)
+            try Task.checkCancellation()
+            if rule.reverse {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        // Citadel 0.12 高层接口把 SSHChannelData 当作 ByteBuffer，首包会触发断言。
+                        try await client.withRemotePortForward(host: "127.0.0.1", port: rule.listenPort,
+                            onOpen: { _ in await ready() }, handleChannel: { remote, _ in
+                                remote.setOption(ChannelOptions.autoRead, value: false).flatMap {
+                                    remote.setOption(ChannelOptions.allowRemoteHalfClosure, value: true)
+                                }.flatMap {
+                                    remote.pipeline.addHandler(ForwardCodec())
+                                }.flatMap {
+                                    ClientBootstrap(group: remote.eventLoop)
+                                        .channelOption(ChannelOptions.autoRead, value: false)
+                                        .channelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
+                                        .channelInitializer { local in
+                                            local.pipeline.addHandler(ForwardPipe(peer: remote)).flatMap {
+                                                remote.pipeline.addHandler(ForwardPipe(peer: local))
+                                            }
+                                        }.connect(host: rule.destination, port: rule.targetPort).map { _ in () }
+                                }
+                            })
+                    }
+                    group.addTask {
+                        while client.isConnected { try await Task.sleep(for: .seconds(1)) }
+                        throw SSHServiceError.notConnected
+                    }
+                    defer { group.cancelAll() }
+                    _ = try await group.next()
+                }
+                return
+            }
+            let listener = try await ServerBootstrap(group: client.eventLoop)
+                .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+                .childChannelOption(ChannelOptions.autoRead, value: false)
+                .childChannelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
+                .childChannelInitializer { local in
+                    let promise = local.eventLoop.makePromise(of: Void.self)
+                    Task {
+                        do {
+                            guard let address = local.remoteAddress else { throw SSHServiceError.notConnected }
+                            let request = SSHChannelType.DirectTCPIP(targetHost: rule.destination,
+                                targetPort: rule.targetPort, originatorAddress: address)
+                            _ = try await client.createDirectTCPIPChannel(using: request) { remote in
+                                remote.setOption(ChannelOptions.autoRead, value: false).flatMap {
+                                    local.pipeline.addHandler(ForwardPipe(peer: remote))
+                                }.flatMap {
+                                    remote.pipeline.addHandler(ForwardPipe(peer: local))
+                                }
+                            }
+                            promise.succeed(())
+                        } catch { promise.fail(error) }
+                    }
+                    return promise.futureResult
+                }.bind(host: "127.0.0.1", port: rule.listenPort).get()
+            do {
+                try Task.checkCancellation()
+                await ready()
+                while listener.isActive && client.isConnected {
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+            } catch {
+                try? await listener.close()
+                throw error
+            }
+            try? await listener.close()
+        } onCancel: {
+            Task { await self.disconnect() }
+        }
+    }
+}
+
+/// 两边共用 SSH 的事件循环。写完一批再读下一批，限制慢接收端占用的内存。
+private final class ForwardPipe: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = ByteBuffer
+    private let peer: Channel
+    private var lastWrite: EventLoopFuture<Void>?
+    init(peer: Channel) { self.peer = peer }
+    func channelActive(context: ChannelHandlerContext) {
+        context.fireChannelActive()
+        context.read()
+    }
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        lastWrite = peer.write(unwrapInboundIn(data))
+    }
+    func channelReadComplete(context: ChannelHandlerContext) {
+        let channel = context.channel
+        peer.flush()
+        guard let lastWrite else { channel.read(); return }
+        self.lastWrite = nil
+        lastWrite.whenComplete { result in
+            switch result {
+            case .success: channel.read()
+            case .failure: channel.close(promise: nil)
+            }
+        }
+    }
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if case ChannelEvent.inputClosed = event {
+            peer.close(mode: .output, promise: nil)
+        } else {
+            context.fireUserInboundEventTriggered(event)
+        }
+    }
+    func channelInactive(context: ChannelHandlerContext) {
+        peer.close(promise: nil)
+        context.fireChannelInactive()
+    }
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        context.close(promise: nil)
+    }
+}
+
+/// 远程转发通道传递 SSH 数据帧，本地 TCP 管线只接收字节。
+private final class ForwardCodec: ChannelDuplexHandler, @unchecked Sendable {
+    typealias InboundIn = SSHChannelData
+    typealias InboundOut = ByteBuffer
+    typealias OutboundIn = ByteBuffer
+    typealias OutboundOut = SSHChannelData
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let frame = unwrapInboundIn(data)
+        guard frame.type == .channel, case .byteBuffer(let bytes) = frame.data else {
+            context.close(promise: nil)
+            return
+        }
+        context.fireChannelRead(wrapInboundOut(bytes))
+    }
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        let frame = SSHChannelData(type: .channel, data: .byteBuffer(unwrapOutboundIn(data)))
+        context.write(wrapOutboundOut(frame), promise: promise)
+    }
 }

@@ -20,6 +20,8 @@ final class FileBrowserModel: ObservableObject {
         let name: String
         let direction: Direction
         let total: UInt64?
+        var canResume = false
+        var paused = false
         var done: UInt64 = 0
         var task: Task<Void, Never>?
         /// 失败原因。失败的传输留在列表里等用户重试或移除,不能一闪就没了——
@@ -69,11 +71,11 @@ final class FileBrowserModel: ObservableObject {
     /// 成功类的一次性提示(比如「已发送到 B」)。传输行成功后就消失了,不留一句话用户不知道去哪找。
     @Published var statusMessage: String?
     @Published var showHidden = false
+    @Published var editingFile: RemoteFileEntry?
     @Published var previewURL: URL?
     @Published var exportURL: URL?
     @Published var pendingUpload: UploadBatch?
 
-    private var service: RemoteFileService?
     /// 每次发起加载自增;结果回来时对不上号就丢掉——用户已经点进别的目录了。
     private var loadGeneration = 0
     private let downloadDirectory: URL
@@ -116,21 +118,26 @@ final class FileBrowserModel: ObservableObject {
     // MARK: - 连接
 
     private func fileService() async throws -> RemoteFileService {
-        if let service { return service }
-        let live = appState.database.host(id: host.id) ?? host
+        guard let live = appState.database.host(id: host.id),
+              SSHSessionManager.sameEndpoint(live, host) else {
+            throw RemoteFileError.operationFailed("连接设置已变化，请关闭后重新打开文件管理。")
+        }
         guard let secret = appState.hostSecret(for: live) else {
             throw RemoteFileError.operationFailed("主机「\(live.name)」缺少凭据,请先在连接设置里保存密码或私钥。")
         }
-        let made = await appState.sshSessions.fileService(for: live, secret: secret)
-        service = made
-        return made
+        // 会话复用由管理器负责，避免在面板里长期持有改密前的实例。
+        return await appState.sshSessions.fileService(for: live, secret: secret)
     }
 
-    /// 连接断了要换一个 service:会话管理器可能已经因为改密码等原因换掉了实例。
+    func browserService() async throws -> BrowserFileService {
+        guard let service = try await fileService() as? BrowserFileService else {
+            throw RemoteFileError.operationFailed("当前连接不支持远程编辑。")
+        }
+        return service
+    }
+
     private func handle(_ error: Error) {
         if error is CancellationError { return }
-        if case RemoteFileError.connectionLost = error { service = nil }
-        if error is SSHServiceError { service = nil }
         errorMessage = error.localizedDescription
     }
 
@@ -232,7 +239,7 @@ final class FileBrowserModel: ObservableObject {
     // MARK: - 下载
 
     func download(_ entry: RemoteFileEntry, intent: DownloadIntent) {
-        fetch(entry) { [weak self] url in
+        fetch(entry, retryIntent: intent) { [weak self] url in
             guard let url else { return }
             switch intent {
             case .preview: self?.previewURL = url
@@ -249,17 +256,34 @@ final class FileBrowserModel: ObservableObject {
         }
     }
 
-    private func fetch(_ entry: RemoteFileEntry, then: @escaping @MainActor (URL?) -> Void) {
-        let destination = downloadDirectory
+    private func fetch(
+        _ entry: RemoteFileEntry, retryIntent: DownloadIntent = .preview,
+        destination: URL? = nil, checkpoint: FileCheckpoint = FileCheckpoint(),
+        then: @escaping @MainActor (URL?) -> Void
+    ) {
+        let destination = destination ?? downloadDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
             .appendingPathComponent(entry.name)
-        let transfer = Transfer(name: entry.name, direction: .download, total: entry.size)
-        // 重试是用户在失败之后才点的,原来的回调方(比如一次拖拽)早已结束,所以重试改走预览。
-        run(transfer, retry: { [weak self] in self?.download(entry, intent: .preview) }) { service, progress in
+        let transfer = Transfer(name: entry.name, direction: .download, total: entry.size,
+                                canResume: entry.kind == .file)
+        // 拖出到访达的回调只能恢复一次，重试改走预览。普通下载保留原来的导出意图。
+        run(transfer, retry: { [weak self] in
+            self?.fetch(entry, retryIntent: retryIntent, destination: destination, checkpoint: checkpoint) { url in
+                guard let url else { return }
+                switch retryIntent {
+                case .preview: self?.previewURL = url
+                case .export: self?.exportURL = url
+                }
+            }
+        }) { service, progress in
             try FileManager.default.createDirectory(
                 at: destination.deletingLastPathComponent(), withIntermediateDirectories: true
             )
-            try await service.download(entry.path, to: destination, progress: progress)
+            if entry.kind == .file, let browser = service as? BrowserFileService {
+                try await browser.resumeDownload(entry.path, to: destination, checkpoint: checkpoint, progress: progress)
+            } else {
+                try await service.download(entry.path, to: destination, progress: progress)
+            }
         } onEnd: { succeeded in
             then(succeeded ? destination : nil)
         }
@@ -278,21 +302,25 @@ final class FileBrowserModel: ObservableObject {
         transfer.task = Task { [weak self] in
             guard let self else { return }
             let background = PlatformBackgroundTask(name: "sshfox-transfer") { [weak self] in
-                self?.transfers.first { $0.id == id }?.task?.cancel()
+                if initial.canResume { self?.pause(id) } else { self?.cancel(id) }
             }
             defer { background.end() }
             do {
                 let service = try await self.fileService()
-                try await work(service) { bytes in
+                try await work(service) { [weak self] bytes in
                     Task { @MainActor [weak self] in self?.updateProgress(id, bytes) }
                 }
                 self.finishTransfer(id)
                 onEnd(true)
-            } catch is CancellationError {
-                self.finishTransfer(id)
-                onEnd(false)
             } catch {
-                self.failTransfer(id, error)
+                if let index = self.transfers.firstIndex(where: { $0.id == id }), self.transfers[index].paused {
+                    self.transfers[index].failure = "已暂停 · " + RemotePath.formatBytes(self.transfers[index].done)
+                    self.transfers[index].task = nil
+                } else if Task.isCancelled || error is CancellationError {
+                    self.finishTransfer(id)
+                } else {
+                    self.failTransfer(id, error)
+                }
                 onEnd(false)
             }
         }
@@ -348,24 +376,34 @@ final class FileBrowserModel: ObservableObject {
         }
     }
 
-    private func startUpload(_ url: URL, to remotePath: String, overwrite: Bool) {
+    private func startUpload(_ url: URL, to remotePath: String, overwrite: Bool, checkpoint: FileCheckpoint = FileCheckpoint()) {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { UInt64($0) }
         let transfer = Transfer(
-            name: (remotePath as NSString).lastPathComponent, direction: .upload, total: size
+            name: (remotePath as NSString).lastPathComponent, direction: .upload, total: size, canResume: !overwrite
         )
         run(transfer, retry: { [weak self] in
-            // 整份重传。新文件走临时名再改名,上一次失败不会在目标位置留下半截;
-            // 覆盖写入则从头截断重写。
-            self?.startUpload(url, to: remotePath, overwrite: overwrite)
+            self?.startUpload(url, to: remotePath, overwrite: overwrite, checkpoint: checkpoint)
         }) { service, progress in
             // 从「文件」App 选回来的是安全作用域 URL,读之前必须声明访问,传完再释放。
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            try await service.upload(from: url, to: remotePath, overwrite: overwrite, progress: progress)
+            if !overwrite, let browser = service as? BrowserFileService {
+                try await browser.resumeUpload(from: url, to: remotePath, checkpoint: checkpoint, progress: progress)
+            } else {
+                // 覆盖写入保留原文件权限与属主，失败后整份重传。
+                try await service.upload(from: url, to: remotePath, overwrite: overwrite, progress: progress)
+            }
         } onEnd: { [weak self] _ in
             // 失败也刷新:覆盖写入失败时,远端文件可能已经被截断了一部分。
             Task { await self?.refresh(silent: true) }
         }
+    }
+
+    func pause(_ transferID: UUID) {
+        guard let index = transfers.firstIndex(where: { $0.id == transferID }),
+              transfers[index].canResume, transfers[index].failure == nil else { return }
+        transfers[index].paused = true
+        transfers[index].task?.cancel()
     }
 
     /// 进行中的取消;已失败的直接从列表移除。
@@ -374,6 +412,7 @@ final class FileBrowserModel: ObservableObject {
         if transfer.failure != nil {
             finishTransfer(transferID)
         } else {
+            if let index = transfers.firstIndex(where: { $0.id == transferID }) { transfers[index].paused = false }
             transfer.task?.cancel()
         }
     }
@@ -387,8 +426,6 @@ final class FileBrowserModel: ObservableObject {
     }
 
     private func failTransfer(_ id: UUID, _ error: Error) {
-        if case RemoteFileError.connectionLost = error { service = nil }
-        if error is SSHServiceError { service = nil }
         guard let index = transfers.firstIndex(where: { $0.id == id }) else { return }
         transfers[index].failure = error.localizedDescription
         transfers[index].task = nil

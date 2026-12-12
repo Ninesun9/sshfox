@@ -21,6 +21,7 @@ import XCTest
 ///
 /// 所有写操作都在家目录下一个随机命名的目录里进行,结束时删掉。
 final class SFTPIntegrationTests: XCTestCase {
+    private var credentials: SSHRoute.Hop!
     private var service: CitadelSSHService!
     /// 再开一条独立连接用:模拟「另一台服务器」。
     private var makeService: (() -> CitadelSSHService)!
@@ -41,6 +42,7 @@ final class SFTPIntegrationTests: XCTestCase {
         host.port = Int(env["SSHFOX_IT_PORT"] ?? "22") ?? 22
         host.authMethod = .privateKey
         host.hostPublicKeys = [hostKey.trimmingCharacters(in: .whitespacesAndNewlines)]
+        credentials = SSHRoute.Hop(host: host, secret: key)
         service = CitadelSSHService(host: host, secret: key)
         makeService = { CitadelSSHService(host: host, secret: key) }
 
@@ -85,6 +87,73 @@ final class SFTPIntegrationTests: XCTestCase {
 
     // MARK: - 用例
 
+    func testJumpAndPinnedTarget() async throws {
+        let gateway = try XCTUnwrap(credentials)
+        guard gateway.host.hostname == "127.0.0.1" else { throw XCTSkip("只测本机临时服务器") }
+        var target = gateway.host
+        target.id = UUID()
+        target.jumpHostID = gateway.host.id
+        let nested = CitadelSSHService(host: target, secret: gateway.secret, jumpResolver: { _ in [gateway] })
+        addTeardownBlock { await nested.disconnect() }
+        let result = try await nested.run("printf jump-ok", cwd: nil, timeout: 10)
+        XCTAssertEqual(result.output.trimmingCharacters(in: .whitespacesAndNewlines), "jump-ok")
+        let path = try await nested.realPath(base)
+        XCTAssertTrue(path.hasSuffix(String(base.dropFirst())))
+    }
+
+    func testLoopbackForwardRoundTrip() async throws {
+        try await checkForward(reverse: false)
+    }
+
+    func testReverseForwardRoundTrip() async throws {
+        try await checkForward(reverse: true)
+    }
+
+    private func checkForward(reverse: Bool) async throws {
+        let endpoint = try XCTUnwrap(credentials)
+        guard endpoint.host.hostname == "127.0.0.1" else { throw XCTSkip("只测本机临时服务器") }
+        let listenerPort = Int.random(in: 32000...47000)
+        let rule = ForwardRule(hostID: endpoint.host.id, reverse: reverse, listenPort: listenerPort,
+                               destination: "127.0.0.1", targetPort: endpoint.host.port)
+        let forwarder = CitadelSSHService(host: endpoint.host, secret: endpoint.secret)
+        let ready = expectation(description: "端口监听成功")
+        let active = Task {
+            try await forwarder.forward(rule) { ready.fulfill() }
+        }
+        defer { active.cancel() }
+        await fulfillment(of: [ready], timeout: 8)
+        var host = endpoint.host
+        host.port = listenerPort
+        let through = CitadelSSHService(host: host, secret: endpoint.secret)
+        addTeardownBlock { await through.disconnect(); await forwarder.disconnect() }
+        let payload = randomBytes(524_289)
+        let destination = base + "/forward.bin"
+        try await through.upload(from: localFile(payload), to: destination, overwrite: false) { _ in }
+        let copy = try localFile(Data())
+        try await through.download(destination, to: copy) { _ in }
+        XCTAssertEqual(try Data(contentsOf: copy), payload)
+        await through.disconnect()
+        active.cancel()
+        _ = await active.result
+        await forwarder.disconnect()
+        // 停止规则后同一回环端口可以立即重新绑定。
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return XCTFail("无法创建本机套接字") }
+        defer { close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(listenerPort).bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let result = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(result, 0)
+    }
+
     func testRoundTripLargeFileWithProgress() async throws {
         // 跨越多个 256KB 块,且不是块大小的整数倍。
         let original = randomBytes(3 * 1024 * 1024 + 12_345)
@@ -110,6 +179,71 @@ final class SFTPIntegrationTests: XCTestCase {
         try await service.download(remote, to: target) { down.append($0) }
         XCTAssertEqual(try Data(contentsOf: target), original)
         XCTAssertEqual(down.all.last, UInt64(original.count))
+    }
+
+    func testResumingBothDirectionsUsesVerifiedOffset() async throws {
+        let bytes = Data((0..<850_123).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+        let source = try localFile(bytes)
+        let remote = try await service.realPath(base) + "/resume.bin"
+        let service = self.service!
+        let up = FileCheckpoint()
+        let uploading = Task {
+            try await service.resumeUpload(from: source, to: remote, checkpoint: up) { count in
+                if count > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do {
+            try await uploading.value
+            XCTFail("首块后应停止")
+        } catch is CancellationError {}
+        let files = try await names(in: base)
+        XCTAssertEqual(files, [".sshfox-part-" + up.nonce])
+        let upLog = ProgressLog()
+        await service.disconnect()
+        try await service.resumeUpload(from: source, to: remote, checkpoint: up) { upLog.append($0) }
+        XCTAssertGreaterThan(upLog.all.first ?? 0, 0)
+        let final = try await names(in: base)
+        XCTAssertEqual(final, ["resume.bin"])
+
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: output) }
+        let down = FileCheckpoint()
+        let downloading = Task {
+            try await service.resumeDownload(remote, to: output, checkpoint: down) { count in
+                if count > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do {
+            try await downloading.value
+            XCTFail("首块后应停止")
+        } catch is CancellationError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        await service.disconnect()
+        let downLog = ProgressLog()
+        try await service.resumeDownload(remote, to: output, checkpoint: down) { downLog.append($0) }
+        XCTAssertGreaterThan(downLog.all.first ?? 0, 0)
+        XCTAssertEqual(try Data(contentsOf: output), bytes)
+    }
+
+    func testTextEditorRejectsConflictAndCanShortenFile() async throws {
+        let path = try await service.realPath(base) + "/notes.txt"
+        let source = Data("原始内容".utf8)
+        let changed = Data("其它修改".utf8)
+        try await service.upload(from: try localFile(source), to: path, overwrite: false) { _ in }
+        let initial = try await service.readEditableFile(path)
+        XCTAssertEqual(initial, source)
+        try await service.upload(from: try localFile(changed), to: path, overwrite: true) { _ in }
+        do {
+            try await service.saveEditableFile(path, original: source, replacement: Data())
+            XCTFail("不能覆盖并发修改")
+        } catch RemoteFileError.operationFailed {}
+        let untouched = try await service.readEditableFile(path)
+        XCTAssertEqual(untouched, changed)
+        try await service.saveEditableFile(path, original: changed, replacement: Data())
+        let empty = try await service.readEditableFile(path)
+        XCTAssertEqual(empty, Data())
+        let files = try await names(in: base)
+        XCTAssertEqual(files, ["notes.txt"])
     }
 
     func testEmptyFileRoundTrip() async throws {
@@ -260,6 +394,23 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// 附件目录不存在时先建(0700)并放 `*` 的 .gitignore;同名不覆盖、自动改名,预留名字也要避开;
     /// 返回的相对路径能被 PathGuard 在工作区里解析回刚传的文件。
+    func testMailBatchRollbackPreservesExistingFile() async throws {
+        let root = try await service.realPath(base)
+        let scratch = FileManager.default.temporaryDirectory
+        let first = try localFile(Data("原件".utf8))
+        let missing = scratch.appendingPathComponent(UUID().uuidString)
+        let original = try await TaskMailCourier.uploadBatch([(first, "同名.txt")],
+            workspace: root, destination: service, scratch: scratch)
+        do {
+            _ = try await TaskMailCourier.uploadBatch([(first, "同名.txt"), (missing, "失败.txt")],
+                workspace: root, destination: service, scratch: scratch)
+            XCTFail("缺失文件必须触发回滚")
+        } catch {}
+        let names = try await service.listDirectory(root + "/sshfox-attachments").map(\.name)
+        XCTAssertEqual(names.filter { $0.hasSuffix(".txt") }, ["同名.txt"])
+        XCTAssertEqual(original, ["sshfox-attachments/同名.txt"])
+    }
+
     func testAttachmentUploadGoesIntoWorkspaceAndNeverOverwrites() async throws {
         try await service.createDirectory(base + "/ws")
         let workspace = try await service.realPath(base + "/ws")
@@ -368,4 +519,31 @@ private final class ProgressFlag: @unchecked Sendable {
     private var flag = false
     var value: Bool { lock.withLock { flag } }
     func set() { lock.withLock { flag = true } }
+}
+
+extension SFTPIntegrationTests {
+    private final class RelaySSH: SSHService {
+        let home: String
+        let ssh: SSHService
+        init(home: String, ssh: SSHService) { self.home = home; self.ssh = ssh }
+        func run(_ command: String, cwd: String?, timeout: TimeInterval) async throws -> CommandResult {
+            try await ssh.run("export HOME=\(shellQuoted(home)) && (\n\(command)\n)", cwd: cwd, timeout: timeout)
+        }
+        func runTerminal(inputs: AsyncStream<TerminalInput>, onOutput: @escaping @Sendable (Data) async -> Void) async throws {}
+        func disconnect() async {}
+    }
+
+    func testControlCheckpointOverSSH() async throws {
+        let relay = RelaySSH(home: try await service.realPath(base), ssh: service)
+        let store = ControlStore(ssh: relay, channel: String(repeating: "ab", count: 32))
+        let id = UUID(), run = UUID(), rev = UUID()
+        let bytes = Data(repeating: 42, count: 72000)
+        try await store.claim(id, previous: nil, run: run, revision: rev, bytes: bytes)
+        let entry = try await store.read(id)
+        XCTAssertEqual(entry?.bytes, bytes)
+        XCTAssertEqual(entry?.active, true)
+        try await store.publish(id, run: run, revision: UUID(), bytes: Data("完成".utf8), release: true)
+        let end = try await store.read(id)
+        XCTAssertEqual(end?.active, false)
+    }
 }

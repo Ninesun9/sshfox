@@ -12,6 +12,8 @@ struct SettingsView: View {
     @AppStorage("sshfox.priceOutPerM") private var priceOutPerM: Double = 0
     @AppStorage(TerminalPreferences.allowRemoteClipboardKey)
     private var allowRemoteClipboard: Bool = false
+    /// 默认开,与 `TaskNotifier.isEnabled` 的缺省值一致。
+    @AppStorage(TaskNotifier.enabledKey) private var taskNotifications = true
 
     var body: some View {
         NavigationStack {
@@ -95,6 +97,19 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle(isOn: $taskNotifications) {
+                        Label("任务需要我时通知", systemImage: "bell.badge")
+                    }
+                    .onChange(of: taskNotifications) { _, enabled in
+                        if enabled { appState.notifier.requestAuthorizationIfNeeded() }
+                    }
+                } header: {
+                    Text("通知")
+                } footer: {
+                    Text("AI 任务等你批准、完成、失败或暂停,而你没在看这个任务时提醒你。通知里不包含命令和代码内容。\n\n只在 App 还在运行时有效:切到后台约 30 秒后系统会挂起 App,正在跑的任务会被暂停并通知你一次,之后的事要回到 App 才知道。")
+                }
+
+                Section {
                     Toggle(isOn: $appLock.requireUnlock) {
                         Label("解锁需要 Face ID", systemImage: "faceid")
                     }
@@ -105,6 +120,16 @@ struct SettingsView: View {
                     Text("安全")
                 } footer: {
                     Text("离开前台时,App 切换器里的内容始终会被遮挡。\n\n剪贴板开关对应终端的 OSC 52(tmux、vim 的「复制到系统剪贴板」)。它由远程主机单方面发起、不会提示你,所以默认关闭。")
+                }
+
+                Section {
+                    NavigationLink {
+                        BackupView()
+                    } label: {
+                        Label("备份与恢复", systemImage: "externaldrive.badge.icloud")
+                    }
+                } footer: {
+                    Text("把服务器、凭据、模型配置和 Skills 导出成一个用口令加密的文件,换设备时导入即可。")
                 }
 
 #if DEBUG
@@ -143,7 +168,7 @@ struct SettingsView: View {
 
                 Section("关于") {
                     LabeledContent("版本", value: "0.1 (骨架)")
-                    Text("凭据只存在本机 Keychain。任务记录默认只在本机,可按主机开启同步。")
+                    Text("凭据只存在本机 Keychain,除非你主动导出加密备份。任务记录默认只在本机,可按主机开启同步。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

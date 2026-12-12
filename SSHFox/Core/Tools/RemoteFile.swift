@@ -155,10 +155,10 @@ enum RemoteFile {
         try await write(data: Data(text.utf8), to: path, ssh: ssh)
     }
 
-    static func write(data: Data, to path: String, ssh: SSHService) async throws {
+    static func write(data: Data, to path: String, ssh: SSHService, scratch: String = "/tmp") async throws {
         let token = UUID().uuidString
-        let b64Path = "/tmp/sshfox-upload-\(token).b64"
-        let binPath = "/tmp/sshfox-upload-\(token).bin"
+        let b64Path = "\(scratch)/sshfox-upload-\(token).b64"
+        let binPath = "\(scratch)/sshfox-upload-\(token).bin"
         let b64 = data.base64EncodedString()
 
         func cleanup() async {
@@ -212,5 +212,28 @@ enum RemoteFile {
             throw WriteError.step("远端 base64 解码", output)
         }
         throw WriteError.step("写入目标文件", output)
+    }
+}
+
+extension RemoteFile {
+    /// 任务快照可达 2 MB，超过单次 exec 输出上限。每块单独解码再拼接，避免截断多字节字符。
+    static func readInChunks(path: String, expectedCount: Int, ssh: SSHService) async throws -> Data {
+        let chunk = 96 * 1024
+        let file = shellQuoted(path)
+        var data = Data()
+        while data.count < expectedCount {
+            try Task.checkCancellation()
+            let command = "dd if=\(file) bs=\(chunk) skip=\(data.count / chunk) count=1 2>/dev/null | base64"
+            let result = try await ssh.run(command, cwd: nil, timeout: 30)
+            let body = result.output.filter { !$0.isWhitespace }
+            guard result.succeeded, let block = Data(base64Encoded: body) else {
+                throw WriteError.step("读取服务器记录", "数据不完整")
+            }
+            guard block.count == min(expectedCount - data.count, chunk) else {
+                throw WriteError.sizeMismatch(expected: expectedCount, actual: data.count + block.count)
+            }
+            data.append(block)
+        }
+        return data
     }
 }

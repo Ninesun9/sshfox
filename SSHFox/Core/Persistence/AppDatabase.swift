@@ -14,6 +14,12 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var localSkills: [LocalSkill] = []
     /// 远端后台 Job 的本地登记。新增文件,老用户读不到就是空数组,不涉及迁移。
     @Published private(set) var jobs: [JobRecord] = []
+    /// 每台主机最后一次采集到的运行态(「运行中」看板用)。**最后已知**,不是实时的。
+    @Published private(set) var probes: [UUID: ProbeSnapshot] = [:]
+    /// 任务间邮件(`mail.json`)。新增文件,老用户读不到就是空数组。
+    @Published private(set) var mails: [TaskMail] = []
+    /// 总管的设置与用量(`coordinator.json`)。
+    @Published private(set) var coordinator = CoordinatorState()
 
     /// 有数据文件损坏并被隔离时的提示文案(设置页展示,避免用户以为数据凭空消失)。
     @Published private(set) var storageWarning: String?
@@ -42,6 +48,14 @@ final class AppDatabase: ObservableObject {
         jobs = Self.loadOrWarn(
             [JobRecord].self, "jobs.json", label: "后台任务", into: &corrupted
         ) ?? []
+        mails = Self.loadOrWarn([TaskMail].self, "mail.json", label: "任务邮件", into: &corrupted) ?? []
+        coordinator = Self.loadOrWarn(
+            CoordinatorState.self, "coordinator.json", label: "总管设置", into: &corrupted
+        ) ?? CoordinatorState()
+        // 快照只是缓存,坏了重采一次就有,不进 storageWarning 去吓用户。
+        if case .value(let stored) = JSONStore.loadResult([HostProbeRecord].self, from: "probes.json") {
+            probes = Dictionary(stored.map { ($0.hostID, $0.snapshot) }, uniquingKeysWith: { $1 })
+        }
 
         if !corrupted.isEmpty {
             storageWarning = "以下数据无法读取,系统已尝试隔离原文件并禁止覆盖未成功隔离的数据:"
@@ -120,7 +134,19 @@ final class AppDatabase: ObservableObject {
 
     // MARK: - Hosts
 
+    /// 能建工作区、跑 AI 任务的主机。Mac 上「本机」排第一(它不在 `hosts` 里,见 `SSHHost.local`)。
+    /// 新建任务、看板、总管、任务邮件的收件人用它;服务器管理、备份、文件面板仍只用 `hosts`。
+    var agentHosts: [SSHHost] {
+        #if os(macOS)
+        return [.local] + hosts
+        #else
+        return hosts
+        #endif
+    }
+
     func upsertHost(_ host: SSHHost) {
+        // 本机是虚拟的,写进 hosts.json 就会在服务器列表里多出一台「本机」,而且删不掉对应的真身。
+        guard !host.isLocal else { return }
         if let idx = hosts.firstIndex(where: { $0.id == host.id }) {
             hosts[idx] = host
         } else {
@@ -131,15 +157,27 @@ final class AppDatabase: ObservableObject {
 
     /// 删除主机会连带删除其工作区、任务转录,以及 Keychain 里的登录凭据。
     func deleteHost(_ host: SSHHost) {
+        guard !host.isLocal else { return }
+        ControlPair.revoke(hostID: host.id, keychain: keychain)
         hosts.removeAll { $0.id == host.id }
         let orphaned = workspaces.filter { $0.hostID == host.id }
         for ws in orphaned { deleteWorkspace(ws) }
         keychain.delete(key: SecretKey.host(host.id))
         JSONStore.save(hosts, to: "hosts.json")
+        if probes.removeValue(forKey: host.id) != nil { saveProbes() }
+    }
+
+    /// 某台主机下挂了多少工作区与任务。删除确认框要把后果说成具体数字(同硬约束 4g)。
+    func dependents(ofHostID hostID: UUID) -> (workspaces: Int, tasks: Int) {
+        let ids = Set(workspaces.filter { $0.hostID == hostID }.map(\.id))
+        return (ids.count, tasks.filter { ids.contains($0.workspaceID) }.count)
     }
 
     func host(id: UUID?) -> SSHHost? {
-        hosts.first { $0.id == id }
+        #if os(macOS)
+        if id == SSHHost.localID { return .local }
+        #endif
+        return hosts.first { $0.id == id }
     }
 
     /// TOFU:记录首次连接捕获的**全部**主机公钥与指纹。
@@ -198,8 +236,10 @@ final class AppDatabase: ObservableObject {
         for task in tasks where task.workspaceID == ws.id {
             JSONStore.delete(filename: "transcript-\(task.id.uuidString).json")
         }
+        let removedTaskIDs = Set(tasks.filter { $0.workspaceID == ws.id }.map(\.id))
         tasks.removeAll { $0.workspaceID == ws.id }
         jobs.removeAll { $0.workspaceID == ws.id }
+        removeMails(to: removedTaskIDs)
         JSONStore.save(workspaces, to: "workspaces.json")
         JSONStore.save(tasks, to: "tasks.json")
         JSONStore.save(jobs, to: "jobs.json")
@@ -224,6 +264,7 @@ final class AppDatabase: ObservableObject {
 
     func deleteTask(_ task: TaskRecord) {
         tasks.removeAll { $0.id == task.id }
+        removeMails(to: [task.id])
         JSONStore.delete(filename: "transcript-\(task.id.uuidString).json")
         JSONStore.save(tasks, to: "tasks.json")
         // 只删本地登记,不去远端杀进程:删任务是整理列表,不该顺手掐掉
@@ -248,6 +289,53 @@ final class AppDatabase: ObservableObject {
         guard var task = tasks.first(where: { $0.id == taskID }) else { return }
         change(&task)
         upsertTask(task)
+    }
+
+    // MARK: - 任务间邮件
+
+    /// 收件箱里还没处理的信,旧的在前(先来先处理)。
+    func pendingMails(for taskID: UUID) -> [TaskMail] {
+        mails.filter { $0.toTaskID == taskID && $0.isPending }.sorted { $0.sentAt < $1.sentAt }
+    }
+
+    func mail(id: UUID) -> TaskMail? {
+        mails.first { $0.id == id }
+    }
+
+    func deliverMail(_ mail: TaskMail) {
+        mails.append(mail)
+        JSONStore.save(mails, to: "mail.json")
+    }
+
+    /// 交给 AI(`dismissed == false`)或忽略。`automatic`:自动转交,没经过用户的手。
+    func markMailHandled(_ id: UUID, dismissed: Bool, automatic: Bool = false) {
+        guard let index = mails.firstIndex(where: { $0.id == id }), mails[index].isPending else { return }
+        mails[index].handledAt = Date()
+        mails[index].dismissed = dismissed
+        if automatic { mails[index].autoDelivered = true }
+        JSONStore.save(mails, to: "mail.json")
+    }
+
+    /// 收件任务没了,信跟着删。**发出去**的信不删:它属于收件方,发信任务删了对方照样要看。
+    private func removeMails(to taskIDs: Set<UUID>) {
+        guard mails.contains(where: { taskIDs.contains($0.toTaskID) }) else { return }
+        mails.removeAll { taskIDs.contains($0.toTaskID) }
+        JSONStore.save(mails, to: "mail.json")
+    }
+
+    // MARK: - 总管
+
+    func updateCoordinator(_ change: (inout CoordinatorState) -> Void) {
+        change(&coordinator)
+        JSONStore.save(coordinator, to: "coordinator.json")
+    }
+
+    /// 总管实际用的模型:选过且还在就用它,否则跟随默认模型。
+    var coordinatorModelConfig: ModelConfiguration? {
+        if let id = coordinator.modelConfigID, let config = modelConfigs.first(where: { $0.id == id }) {
+            return config
+        }
+        return defaultModelConfig
     }
 
     // MARK: - Transcripts(任务对话转录,断线/杀进程后可恢复)
@@ -292,6 +380,38 @@ final class AppDatabase: ObservableObject {
             changed = true
         }
         if changed { JSONStore.save(jobs, to: "jobs.json") }
+    }
+
+    // MARK: - 运行态快照
+
+    /// 记下一次采集结果,并顺手把这台主机上已登记 Job 的状态更新掉(同一份数据,不必再查一次)。
+    ///
+    /// ⚠️ 只有**完整**的快照才能把「没提到的 Job」判成 `.gone`:输出被截断时,
+    /// 没提到只说明没读到,不说明不存在。
+    func recordProbe(_ snapshot: ProbeSnapshot, hostID: UUID) {
+        probes[hostID] = snapshot
+        saveProbes()
+
+        let states = Dictionary(
+            snapshot.jobs.map { ($0.id, (state: $0.state, exitCode: $0.exitCode)) },
+            uniquingKeysWith: { $1 }
+        )
+        let scope = Self.probeJobScope(snapshot, onHost: Set(jobs(hostID: hostID).map(\.id)))
+        if !scope.isEmpty {
+            updateJobStates(states, onHostJobIDs: scope)
+        }
+    }
+
+    /// 这次快照有资格更新哪些 Job 的状态。不完整的快照只能更新它提到的那些,
+    /// 不能把没读到的判成「记录已清理」。
+    nonisolated static func probeJobScope(_ snapshot: ProbeSnapshot, onHost: Set<String>) -> Set<String> {
+        snapshot.complete ? onHost : onHost.intersection(snapshot.jobs.map(\.id))
+    }
+
+    private func saveProbes() {
+        let records = probes.map { HostProbeRecord(hostID: $0.key, snapshot: $0.value) }
+            .sorted { $0.hostID.uuidString < $1.hostID.uuidString }
+        JSONStore.save(records, to: "probes.json")
     }
 
     func deleteJob(_ job: JobRecord) {
