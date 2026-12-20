@@ -195,3 +195,28 @@ extension TaskNotifier: UNUserNotificationCenterDelegate {
         Task { @MainActor in self.onOpenTask?(taskID) }
     }
 }
+
+enum RenewalNotice {
+    static func cancel(_ id: UUID) {
+        let ids = ["renewal-" + id.uuidString]
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+    }
+
+    static func schedule(_ profile: ResourceProfile, id: UUID) async throws {
+        let center = UNUserNotificationCenter.current()
+        guard let expiry = profile.expiry, let date = profile.reminder(now: Date()) else { return }
+        guard try await center.requestAuthorization(options: [.alert, .sound]) else {
+            throw NoticeError.denied
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "服务器续费提醒"
+        content.body = "有服务器将于\(expiry.formatted(date: .abbreviated, time: .omitted))到期，请在资源中心核对。"
+        content.sound = .default
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, date.timeIntervalSinceNow), repeats: false)
+        try await center.add(UNNotificationRequest(identifier: "renewal-" + id.uuidString, content: content, trigger: trigger))
+    }
+
+    enum NoticeError: Error { case denied }
+}

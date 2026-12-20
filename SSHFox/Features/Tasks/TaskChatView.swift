@@ -73,14 +73,16 @@ private struct TaskChatContentView: View {
     @State private var showingHandoff = false
     @State private var showingMailSettings = false
     @State private var didSendInitialGoal = false
+    @State private var following = true
     @FocusState private var inputFocused: Bool
     /// 对话附件(传进工作区 sshfox-attachments/,发送时附上相对路径)。见 `ChatAttachmentModel`。
     @StateObject private var attachments = ChatAttachmentModel()
 
     var body: some View {
+        let deliveryVisible = (vm.syncNote != nil || vm.syncedThroughUID != nil) && vm.syncEnabled
         VStack(spacing: 0) {
             skillBanner
-            if let note = vm.syncNote, vm.syncEnabled {
+            if let note = vm.syncNote, deliveryVisible {
                 Button { showingHandoff = true } label: {
                     Label(note, systemImage: "arrow.triangle.2.circlepath").font(.caption)
                 }.padding(.horizontal)
@@ -98,7 +100,7 @@ private struct TaskChatContentView: View {
                                     message: message,
                                     isFirstInGroup: isFirstInGroup,
                                     isLastInGroup: isLastInGroup,
-                                    isDelivered: vm.syncEnabled && isDelivered(message)
+                                    isDelivered: deliveryVisible && vm.deliveredUserIDs.contains(message.uid)
                                 )
                             }
                         }
@@ -187,10 +189,32 @@ private struct TaskChatContentView: View {
                     try? await Task.sleep(for: .milliseconds(50))
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
+                #if os(macOS)
+                // 只有用户滚动时才暂停跟随，流式正文变高本身不算用户上翻。
+                .onScrollPhaseChange { _, phase, context in
+                    let geometry = context.geometry
+                    let distance = geometry.contentSize.height - geometry.visibleRect.maxY
+                    if phase == .interacting || phase == .decelerating { following = false }
+                    if phase == .idle { following = distance < 36 }
+                }
+                .overlay(alignment: .bottom) {
+                    if !following {
+                        Button {
+                            following = true
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        } label: {
+                            Label(vm.pendingApproval == nil ? "回到最新消息" : "查看待批准操作", systemImage: "arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent).padding(.bottom, 12)
+                    }
+                }
+                #endif
                 .onChange(of: vm.transcript.count) {
+                    guard following else { return }
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onChange(of: vm.streamingText) {
+                    guard following else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
                 // 键盘升起时也要重新贴底。
@@ -202,7 +226,7 @@ private struct TaskChatContentView: View {
                 // 等一帧再滚:焦点变化和键盘动画是同时开始的,立刻滚会按**变矮之前**的
                 // 高度算,还是差一截。这里和首次定位是同一类时序问题(见上面那段注释)。
                 .onChange(of: inputFocused) { _, focused in
-                    guard focused else { return }
+                    guard focused && following else { return }
                     Task {
                         try? await Task.sleep(for: .milliseconds(120))
                         withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -213,7 +237,10 @@ private struct TaskChatContentView: View {
                 // 而用户不点这张卡,AgentRuntime 就一直挂在 continuation 上——
                 // 表现成"任务卡死",但其实只是按钮在键盘后面。
                 .onChange(of: vm.pendingApproval?.id) { _, newValue in
-                    if newValue != nil { inputFocused = false }
+                    if newValue != nil {
+                        inputFocused = false
+                        if following { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
                 }
             }
 
@@ -351,19 +378,11 @@ private struct TaskChatContentView: View {
         .buttonStyle(.plain)
     }
 
-    /// 这条用户消息是否已经确认同步到了服务器。
-    ///
-    /// `syncedThroughUID` 记录的是"最后一次成功推送覆盖到哪条消息",转录只会追加、
-    /// 不会重排,所以拿它在数组里的位置和当前消息比较序号就够了——不需要维护一个集合。
-    private func isDelivered(_ message: ProviderMessage) -> Bool {
-        guard message.role == "user", let throughUID = vm.syncedThroughUID else { return false }
-        guard let throughIndex = vm.transcript.firstIndex(where: { $0.uid == throughUID }),
-              let messageIndex = vm.transcript.firstIndex(where: { $0.uid == message.uid })
-        else { return false }
-        return messageIndex <= throughIndex
-    }
-
     private func sendInitialGoalIfNeeded() {
+        #if os(macOS)
+        // 首页启动的对话已由运行控制器发送，不把截短的标题再次当作指令。
+        guard vm.task.lockedConnection == nil else { return }
+        #endif
         // 收信建出来的任务不自动开跑:标题只是来信的主题,要不要做由用户在收件箱里决定。
         guard vm.task.parentTaskID == nil,
               appState.database.pendingMails(for: vm.task.id).isEmpty
@@ -400,6 +419,7 @@ private struct TaskChatContentView: View {
             //
             // 只在键盘真的升起时出现:键盘没起的时候摆一个"收起键盘"没有意义,
             // 还白占一块输入宽度。
+            #if !os(macOS)
             if inputFocused {
                 Button {
                     inputFocused = false
@@ -413,6 +433,7 @@ private struct TaskChatContentView: View {
                 .transition(.scale.combined(with: .opacity))
             }
 
+            #endif
             ChatAttachmentButton(model: attachments)
 
             TextField("描述你的开发任务…", text: $input, axis: .vertical)
@@ -432,6 +453,7 @@ private struct TaskChatContentView: View {
                 }
             } else {
                 Button {
+                    following = true
                     vm.send(ChatAttachmentModel.compose(
                         text: input, references: attachments.takeReadyReferences()
                     ))
@@ -445,7 +467,7 @@ private struct TaskChatContentView: View {
                 }
                 // 附件还在传时不让发:发出去的消息里会少一个引用,用户却以为带上了。
                 .disabled(
-                    (input.trimmingCharacters(in: .whitespaces).isEmpty && attachments.readyReferences.isEmpty)
+                    (input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.readyReferences.isEmpty)
                         || attachments.hasUploading
                 )
             }

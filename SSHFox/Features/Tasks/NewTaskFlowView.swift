@@ -60,6 +60,7 @@ private struct HostPickList: View {
     @EnvironmentObject private var db: AppDatabase
     @Binding var path: [NewTaskFlowView.Step]
     let onCancel: () -> Void
+    @State private var resourcesOpen = false
 
     var body: some View {
         List {
@@ -70,6 +71,10 @@ private struct HostPickList: View {
                     Text("先添加一台服务器,才能在上面开任务。")
                 }
             } else {
+                Button { resourcesOpen = true } label: { Label("按资源选机", systemImage: "cpu") }
+                    .sheet(isPresented: $resourcesOpen) {
+                        ResourceCenter { id in path.append(.workspaces(hostID: id)) }
+                    }
                 ForEach(db.agentHosts) { host in
                     Button {
                         path.append(.workspaces(hostID: host.id))

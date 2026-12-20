@@ -71,6 +71,7 @@ final class FileBrowserModel: ObservableObject {
     /// 成功类的一次性提示(比如「已发送到 B」)。传输行成功后就消失了,不留一句话用户不知道去哪找。
     @Published var statusMessage: String?
     @Published var showHidden = false
+    @Published var exchange: FileExchange?
     @Published var editingFile: RemoteFileEntry?
     @Published var previewURL: URL?
     @Published var exportURL: URL?
@@ -504,16 +505,68 @@ extension FileBrowserModel {
         CacheFolder.sendTargets(from: appState.database.hosts, excluding: host.id)
     }
 
+    func store(_ entry: RemoteFileEntry, on target: SSHHost) {
+        guard entry.kind == .file, let size = entry.size,
+              FileExchange.eligible(appState.database.resources[target.id] ?? ResourceProfile(), bytes: size, now: Date()) else {
+            errorMessage = "目标条件已变化，请重新选择存储。"
+            return
+        }
+        send(entry, to: target, destination: .cacheFolder, automatic: true)
+    }
+
+    /// 从其他主机缓存取回。重试沿用原目标目录，重新检查两端配置与源文件。
+    func collect(_ entry: RemoteFileEntry, from peer: SSHHost, into directory: String) {
+        guard entry.kind == .file, !entry.isHidden, !entry.name.contains("/"),
+              peer.id != host.id, let live = appState.database.host(id: peer.id),
+              SSHSessionManager.sameEndpoint(live, peer), live.cacheFolder == peer.cacheFolder,
+              let secret = appState.hostSecret(for: live) else {
+            errorMessage = "来源已变化或缺少凭据，请重新打开跨服务器文件。"
+            return
+        }
+        let sessions = appState.sshSessions
+        let scratch = downloadDirectory
+        let transfer = Transfer(name: "\(live.name) → \(entry.name)", direction: .download,
+                                total: Self.relayTotal(entry.size))
+        run(transfer, retry: { [weak self] in
+            self?.collect(entry, from: peer, into: directory)
+        }) { [weak self] destination, progress in
+            let source = await sessions.fileService(for: live, secret: secret)
+            guard try await source.listDirectory(live.cacheFolder).contains(entry) else {
+                throw RemoteFileError.operationFailed("缓存文件已变化，请重新选择。")
+            }
+            let name = try await Self.relay(entry, from: source, to: destination, directory: directory,
+                                            createWith: nil, scratch: scratch) { uploading, bytes in
+                progress(Self.relayProgress(entry.size, uploading, bytes))
+            }
+            self?.statusMessage = "已从「\(live.name)」取回到 \(RemoteFileEntry.join(directory, name))"
+            if self?.path == directory { await self?.refresh(silent: true) }
+        } onEnd: { _ in }
+    }
+
+    nonisolated static func relayTotal(_ size: UInt64?) -> UInt64? {
+        guard let size, size <= UInt64.max / 2 else { return nil }
+        return size * 2
+    }
+
+    nonisolated static func relayProgress(_ size: UInt64?, _ uploading: Bool, _ bytes: UInt64) -> UInt64 {
+        guard uploading, let size, size <= UInt64.max - bytes else { return bytes }
+        return size + bytes
+    }
+
     /// 把一个文件发到另一台服务器。
     ///
     /// 由 App 中转(先下到本机临时目录,再传上去),两台服务器之间不建任何连接、不交换凭据。
     /// 同名自动改名,**永不覆盖**——对方目录里的东西不是这边能做主的。
-    func send(_ entry: RemoteFileEntry, to target: SSHHost, destination: SendDestination) {
+    func send(_ entry: RemoteFileEntry, to target: SSHHost, destination: SendDestination, automatic: Bool = false) {
         guard entry.kind == .file || entry.kind == .symlink else {
             errorMessage = "只能发送文件。目录可以先在终端里压缩成一个文件再发。"
             return
         }
-        let live = appState.database.host(id: target.id) ?? target
+        guard let live = appState.database.host(id: target.id), SSHSessionManager.sameEndpoint(live, target),
+              destination != .cacheFolder || live.cacheFolder == target.cacheFolder else {
+            errorMessage = "目标主机或缓存目录已变化，请重新选择。"
+            return
+        }
         guard let secret = appState.hostSecret(for: live) else {
             errorMessage = "「\(live.name)」缺少凭据,请先在连接设置里保存密码或私钥。"
             return
@@ -529,10 +582,11 @@ extension FileBrowserModel {
         let scratch = downloadDirectory
         let size = entry.size
         let transfer = Transfer(
-            name: "\(entry.name) → \(live.name)", direction: .upload, total: size.map { $0 * 2 }
+            name: "\(entry.name) → \(live.name)", direction: .upload, total: Self.relayTotal(size)
         )
         run(transfer, retry: { [weak self] in
-            self?.send(entry, to: live, destination: destination)
+            if automatic { self?.store(entry, on: live) }
+            else { self?.send(entry, to: live, destination: destination) }
         }) { [weak self] source, progress in
             let service = await sessions.fileService(for: live, secret: secret)
             let name = try await Self.relay(
@@ -540,7 +594,7 @@ extension FileBrowserModel {
                 createWith: permissions, scratch: scratch
             ) { uploading, bytes in
                 // 进度条一半是下载、一半是上传。
-                progress(uploading ? (size ?? 0) + bytes : bytes)
+                progress(Self.relayProgress(size, uploading, bytes))
             }
             await MainActor.run {
                 self?.statusMessage = "已发送到「\(live.name)」的\(label):\(name)"
@@ -562,9 +616,13 @@ extension FileBrowserModel {
         let folder = scratch.appendingPathComponent("relay-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let local = folder.appendingPathComponent(RemoteUpload.sanitizedName(entry.name))
+        let local = folder.appendingPathComponent("payload")
         try await source.download(entry.path, to: local) { progress(false, $0) }
         try Task.checkCancellation()
+        if entry.kind == .file, let expected = entry.size,
+           try local.resourceValues(forKeys: [.fileSizeKey]).fileSize.map({ UInt64($0) }) != expected {
+            throw RemoteFileError.operationFailed("文件大小已变化，请刷新后重试。")
+        }
         return try await RemoteUpload.uploadUnique(
             local, name: entry.name, into: directory, service: destination, createWith: permissions
         ) { progress(true, $0) }

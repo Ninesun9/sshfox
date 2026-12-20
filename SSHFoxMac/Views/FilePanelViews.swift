@@ -213,6 +213,7 @@ private struct PanelSendMenu: View {
     var body: some View {
         SendToMenu(
             targets: model.sendTargets,
+            chooseStorage: entry.kind == .file && entry.size != nil ? { model.exchange = .store(entry) } : nil,
             send: { target, destination in model.send(entry, to: target, destination: destination) },
             chooseDirectory: { target in choosing = PendingSendChoice(entry: entry, target: target) }
         )
@@ -226,7 +227,9 @@ private struct SendDirectorySheet: ViewModifier {
     @EnvironmentObject private var appState: AppState
 
     func body(content: Content) -> some View {
-        content.sheet(item: $model.editingFile) { entry in
+        content.sheet(item: $model.exchange) { action in
+            FileExchangeSheet(model: model, action: action)
+        }.sheet(item: $model.editingFile) { entry in
             RemoteTextEditor(model: model, entry: entry)
         }.sheet(item: $choosing) { choice in
             SendDirectoryPicker(host: choice.target, appState: appState, fileName: choice.entry.name) { path in
@@ -326,6 +329,8 @@ struct RemoteTreeSection: View {
                         get: { model.showHidden },
                         set: { model.showHidden = $0; Task { await reload() } }
                     ))
+                    Button("从其他主机取回…") { if let path = model.path { model.exchange = .collect(path) } }
+                        .disabled(model.path == nil)
                     Button("回到家目录") { Task { await reroot(".") } }
                     if let path = model.path {
                         Button("复制当前路径") { PlatformClipboard.copy(path) }
@@ -502,6 +507,8 @@ struct CacheFolderPanelSection: View {
                         showingNewFolder = true
                     }
                     .disabled(model.path == nil)
+                    Button("从其他主机取回…") { if let path = model.path { model.exchange = .collect(path) } }
+                        .disabled(model.path == nil)
                     Button("复制位置(\(host.cacheFolder))") { PlatformClipboard.copy(host.cacheFolder) }
                     Button("在文件管理中打开") { onBrowseFiles(.cache) }
                 } label: { Image(systemName: "ellipsis") }

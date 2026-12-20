@@ -38,6 +38,7 @@ struct CoordinatorSnapshot: Sendable {
         let jobs: [String]
         let agents: [String]
         let sessionCount: Int
+        var resource: ResourceProfile? = nil
     }
 
     let now: Date
@@ -119,7 +120,7 @@ struct CoordinatorToolbox: AgentToolbox {
             ],
             [
                 "name": "run_board",
-                "description": "各台服务器上最后一次采集到的运行态:后台 Job、tmux 里的外部 agent(Claude Code、Codex 等)、tmux 会话数。是最后已知状态,附采集时间,不会触发新的采集。",
+                "description": "服务器资源、到期日、带宽、选机限制及最后一次采集到的运行态:后台 Job、tmux 里的外部 agent(Claude Code、Codex 等)、tmux 会话数。是最后已知状态,附采集时间,不会触发新的采集。",
                 "parameters": empty,
             ],
         ]
@@ -197,6 +198,7 @@ enum CoordinatorTools {
         guard !snapshot.hosts.isEmpty else { return "还没有服务器。" }
         return snapshot.hosts.map { host in
             var lines = ["## \(host.name)"]
+            if let resource = host.resource { lines.append("资源：" + resource.description(now: snapshot.now)) }
             guard let checkedAt = host.checkedAt else {
                 lines.append("还没采集过(用户可以在「运行中」看板下拉刷新)。")
                 return lines.joined(separator: "\n")
@@ -253,6 +255,7 @@ enum CoordinatorTools {
         规则:
         1. 你不能批准或拒绝任何操作,也不能运行命令、读写服务器上的文件。需要批准的事,告诉用户去哪个任务批。
         2. run_board 是最后一次采集的结果,要说明采集时间,不要把它当成实时状态。外部 agent 的状态是猜的。
+        选机、规划下载或归档、查询续费时先调用 run_board。只推荐有新鲜资源数据且未排除、未到期的主机；缺少数据时请用户到资源中心刷新。下载看手填下行带宽、剩余流量和磁盘，计算比较逻辑核数减负载并核对内存，归档看可用空间。说明数据缺口、跨机传输成本与临近到期风险。仅提供建议，不声称已经调度。
         3. task_summary 只有对话摘录,没有工具输出;不确定的事不要编,说明需要用户点进任务确认。
         4. 回答简洁,先给结论,再按任务列要点;提到任务时写出标题与「服务器 · 工作区」。用中文回答。
         """
@@ -312,7 +315,7 @@ extension CoordinatorSnapshot {
             return HostInfo(
                 name: host.name, checkedAt: probe?.checkedAt, complete: probe?.complete ?? false,
                 tmuxAvailable: probe?.tmuxAvailable ?? false, jobs: jobs, agents: agents,
-                sessionCount: probe?.sessions.count ?? 0
+                sessionCount: probe?.sessions.count ?? 0, resource: db.resources[host.id]
             )
         }
         return CoordinatorSnapshot(now: now, tasks: tasks, hosts: hosts)

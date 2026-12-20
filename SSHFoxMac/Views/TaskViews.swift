@@ -77,7 +77,10 @@ struct TaskPaneView: View {
 
     var body: some View {
         Group {
-            if taskID == CoordinatorState.id {
+            if let page = DeskPage.find(taskID) {
+                DeskView(page: page, workspace: workspace)
+                    .environment(\.colorScheme, .dark)
+            } else if taskID == CoordinatorState.id {
                 NavigationStack { CoordinatorView() }
             } else if taskID == RunBoard.paneID {
                 NavigationStack {
@@ -93,7 +96,19 @@ struct TaskPaneView: View {
                 })
             } else if let task = db.tasks.first(where: { $0.id == taskID }) {
                 NavigationStack {
-                    TaskChatView(task: task)
+                    VStack(spacing: 0) {
+                        if let target = task.lockedConnection {
+                            HStack {
+                                Image(systemName: "lock.fill").foregroundStyle(.mint)
+                                Text(target.name).fontWeight(.medium)
+                                Text(target.username + "@" + target.hostname + ":" + String(target.port))
+                                    .foregroundStyle(.secondary).lineLimit(1)
+                                Spacer()
+                                Button("新对话") { workspace.openTask(DeskPage.chat.id) }
+                            }.font(.caption).padding(.horizontal, 14).padding(.vertical, 7).background(Palette.chrome)
+                        }
+                        TaskChatView(task: task)
+                    }
                 }
                 .environment(\.openWorkspaceTerminal, OpenWorkspaceTerminalAction { hostID, workspaceID in
                     workspace.openWorkspaceTerminal(hostID: hostID, workspaceID: workspaceID)

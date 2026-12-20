@@ -150,6 +150,10 @@ struct TaskRecord: Codable, Identifiable, Hashable {
     var mailAutoDeliver: Bool?
     /// 本任务的 AI 写信不弹审批卡片。默认关。
     var mailAutoApprove: Bool?
+    #if os(macOS)
+    /// 对话启动时的连接信息，不含钥匙串中的登录凭据。
+    var lockedConnection: SSHHost?
+    #endif
 }
 
 // MARK: - 任务间邮件
@@ -225,6 +229,10 @@ enum JobState: String, Codable {
 /// 这里存的状态是**最后一次已知**的,不是实时的:真实状态在服务器上,
 /// 要连上去才知道。列表页照样不发 SSH,进到有连接的页面再刷新(见 AGENTS.md 硬约束 4c)。
 struct JobRecord: Codable, Identifiable, Hashable {
+    #if os(macOS)
+    /// 只用于本机任务列表，旧作业回退到工作区名称。
+    var dispatchTitle: String?
+    #endif
     /// 远端目录名,同时是模型看到的 job_id。
     var id: String
     var taskID: UUID

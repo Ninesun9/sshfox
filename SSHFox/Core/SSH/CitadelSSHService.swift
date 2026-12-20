@@ -1397,7 +1397,16 @@ extension CitadelSSHService {
             }
             try? await listener.close()
         } onCancel: {
-            Task { await self.disconnect() }
+            // 反向监听由 sshd 持有。先让 Citadel 的取消处理发出取消请求并等服务器确认，
+            // 否则先关连接会让上层误以为监听端口已释放。无响应时再关闭这条独立连接。
+            if rule.reverse, let retiring = self.lock.withLock({ self.execClient }) {
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    if retiring.isConnected { try? await retiring.close() }
+                }
+            } else {
+                Task { await self.disconnect() }
+            }
         }
     }
 }

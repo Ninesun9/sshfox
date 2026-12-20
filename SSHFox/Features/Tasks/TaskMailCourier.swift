@@ -26,6 +26,21 @@ enum TaskMailCourier {
             send: { @Sendable request in
                 try await deliver(request, from: senderTaskID, appState: appState)
             },
+            recommend: { @Sendable use, size in
+                await MainActor.run {
+                    let db = appState.database
+                    guard let sender = db.tasks.first(where: { $0.id == senderTaskID }),
+                          let workspace = db.workspace(id: sender.workspaceID),
+                          let source = db.host(id: workspace.hostID) else { return "当前任务已不存在。" }
+                    #if os(macOS)
+                    let candidates = [SSHHost.local] + db.fleetHosts
+                    #else
+                    let candidates = db.agentHosts
+                    #endif
+                    return recommendation(from: source, hosts: candidates, workspaces: db.workspaces,
+                                          profiles: db.resources, use: use, size: size, now: Date())
+                }
+            },
             autoApprove: { @Sendable in
                 await MainActor.run {
                     appState.database.tasks.first { $0.id == senderTaskID }?.mailAutoApprove == true
@@ -35,6 +50,29 @@ enum TaskMailCourier {
     }
 
     // MARK: - 纯逻辑(可测)
+
+    static func recommendation(from source: SSHHost, hosts: [SSHHost], workspaces: [Workspace],
+                               profiles: [UUID: ResourceProfile], use: ResourceUse, size: Int, now: Date) -> String {
+        var best: (host: SSHHost, workspace: Workspace, score: Double, reason: String)?
+        for host in FileExchange.peers(of: source, among: hosts) {
+            guard let profile = profiles[host.id] else { continue }
+            let spaces = workspaces.filter { $0.hostID == host.id }
+            let destination = profile.inboxWorkspaceID ?? (spaces.count == 1 ? spaces.first?.id : nil)
+            guard let workspace = spaces.first(where: { $0.id == destination }) else { continue }
+            let assessment = profile.assessment(use, size: size, now: now)
+            guard let score = assessment.score, score > (best?.score ?? -1) else { continue }
+            best = (host, workspace, score, assessment.reason)
+        }
+        guard let best else {
+            return "暂无合适的跨主机工作区。请先在资源中心刷新快照，多工作区主机请指定收件工作区，下载还需填写下行带宽。不要自行改派。"
+        }
+        let renewal = profiles[best.host.id]?.renewal(now: now) ?? "未记录租期"
+        return """
+        推荐\(use.rawValue)：\(best.host.name) · \(best.workspace.name)，\(best.reason)，\(renewal)。
+        工作区 id: \(best.workspace.id.uuidString)
+        容量来自采集目录，执行前需核实工作区实际空间。尚未发送；用 send_mail 发给此工作区会新建收件任务，不能据此认定已执行。
+        """
+    }
 
     /// 收件人:除自己以外最近的任务 + 全部工作区。
     static func recipients(

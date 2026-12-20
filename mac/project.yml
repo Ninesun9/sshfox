@@ -55,6 +55,7 @@ targets:
       - path: ../SSHFox/Features/Coordinator/CoordinatorTools.swift
       - path: ../SSHFox/Features/Coordinator/CoordinatorViewModel.swift
       - path: ../SSHFox/Features/Coordinator/CoordinatorView.swift
+      - path: ../SSHFox/Features/Tasks/ResourceCenter.swift
       - path: ../SSHFox/Features/Tasks/RunBoardView.swift
       - path: ../SSHFox/Features/Tasks/JobRowView.swift
       - path: ../SSHFox/Features/Tasks/NewTaskFlowView.swift

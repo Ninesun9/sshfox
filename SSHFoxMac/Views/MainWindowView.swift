@@ -18,6 +18,12 @@ struct MainWindowView: View {
 
     /// 右侧面板默认展开(用户 2026-11-17 要求);顶栏按钮仍可收起。
     @State private var showsToolPanel = true
+    @State private var deskTools = false
+    private var panel: Binding<Bool> {
+        if let tab = workspace.selectedTab, let id = workspace.taskID(ofPane: tab.focusedPaneID),
+           DeskPage.find(id) != nil { return $deskTools }
+        return $showsToolPanel
+    }
     @State private var showsSidebar = true
     @State private var toolPanelTab: ToolPanelTab = .clipboard
     @State private var memoHostOverride: UUID?
@@ -47,7 +53,7 @@ struct MainWindowView: View {
                         onShowMemos: { hostID in
                             memoHostOverride = hostID
                             toolPanelTab = .memos
-                            showsToolPanel = true
+                            panel.wrappedValue = true
                         },
                         onBrowseFiles: { host, start in
                             browsingFiles = FileBrowseTarget(host: host, start: start)
@@ -66,9 +72,9 @@ struct MainWindowView: View {
                         height: barHeight,
                         leadingInset: showsSidebar ? 0 : MacStyle.trafficLightWidth,
                         showsSidebar: showsSidebar,
-                        showsToolPanel: showsToolPanel,
+                        showsToolPanel: panel.wrappedValue,
                         onToggleSidebar: toggleSidebar,
-                        onToggleToolPanel: { withAnimation(.easeOut(duration: 0.18)) { showsToolPanel.toggle() } },
+                        onToggleToolPanel: { withAnimation(.easeOut(duration: 0.18)) { panel.wrappedValue.toggle() } },
                         onNewTask: { showsNewTask = true }
                     )
                     Hairline()
@@ -77,7 +83,7 @@ struct MainWindowView: View {
                 .frame(maxWidth: .infinity)
                 .background(Palette.canvas)
 
-                if showsToolPanel {
+                if panel.wrappedValue {
                     Hairline(axis: .vertical)
                     ToolPanelView(
                         workspace: workspace,
@@ -101,11 +107,11 @@ struct MainWindowView: View {
         .navigationTitle(windowTitle.title)
         .focusedSceneObject(workspace)
         .focusedSceneValue(\.toolPanel, ToolPanelControl(
-            isShown: $showsToolPanel, tab: $toolPanelTab, isSidebarShown: $showsSidebar
+            isShown: panel, tab: $toolPanelTab, isSidebarShown: $showsSidebar
         ))
         .onAppear {
-            // 第一个窗口打开时直接给一个本机终端,和 Terminal.app 一样不让人面对空白。
-            if workspace.tabs.isEmpty { workspace.openLocalTab() }
+            // 首屏直接输入任务，终端仍可从节点或标签栏打开。
+            if workspace.tabs.isEmpty { workspace.openTask(DeskPage.chat.id) }
         }
         .onDisappear { workspace.closeAll() }
         .sheet(item: $editingHost) { target in
@@ -207,6 +213,7 @@ struct MainWindowView: View {
         guard let tab = workspace.selectedTab else { return ("SSHFox", "") }
         if let custom = tab.customTitle { return (custom, "") }
         if let taskID = workspace.taskID(ofPane: tab.focusedPaneID) {
+            if let page = DeskPage.find(taskID) { return (page.rawValue, "SSHFox") }
             if taskID == CoordinatorState.id { return (db.coordinator.displayName, "全部任务") }
             if taskID == RunBoard.paneID { return ("运行中", "各台服务器的最后已知状态") }
             guard let task = db.tasks.first(where: { $0.id == taskID }) else { return ("AI 任务", "") }

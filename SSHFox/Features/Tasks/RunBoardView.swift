@@ -30,6 +30,7 @@ struct RunBoardView: View {
     /// 状态必须在页面上用 @StateObject 持有(硬约束 5、4c):放进视图 @State 或当参数传,
     /// 刷新状态不会触发重绘,「刷新中」会卡住不动。
     @StateObject private var model: RunBoardModel
+    @State private var resourcesOpen = false
     @State private var terminal: TerminalTarget?
     @State private var expandedAgents: Set<String> = []
 
@@ -52,6 +53,8 @@ struct RunBoardView: View {
 
     var body: some View {
         List {
+            Button { resourcesOpen = true } label: { Label("资源中心", systemImage: "cpu") }
+                .sheet(isPresented: $resourcesOpen) { ResourceCenter() }
             // 嵌在 Mac 标签页里时没有下拉刷新这个手势,给一个显式的「全部刷新」。
             if openTask != nil, !db.agentHosts.isEmpty {
                 Section {

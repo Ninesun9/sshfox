@@ -221,8 +221,14 @@ struct ToolRouter {
             ],
             [
                 "name": "list_mail_recipients",
-                "description": "列出可以写信的对象:用户在 SSHFox 里的其他任务(可能在别的项目、别的服务器上),以及可以新建任务的工作区。只读。",
-                "parameters": ["type": "object", "properties": [:] as [String: Any]] as [String: Any],
+                "description": "只读。用户要其他机器承担工作时，指定 purpose 自动推荐一个其他主机的工作区，然后用 send_mail 发请求。大文件下载优先发送公开来源和要求，让对方下载，不传凭据。无参数则列全部收件人。",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "purpose": ["type": "string", "enum": ResourceUse.allCases.map(\.rawValue)],
+                        "size_gib": ["type": "integer", "minimum": 0, "description": "预计所需空间，GiB 向上取整。未知填 0。"],
+                    ] as [String: Any],
+                ] as [String: Any],
             ],
             [
                 "name": "send_mail",
@@ -289,7 +295,7 @@ struct ToolRouter {
         case "load_skill":
             return try await SkillTools.loadSkill(args: args, context: context)
         case "list_mail_recipients":
-            return await MailTools.listRecipients(context: context)
+            return await MailTools.listRecipients(context: context, args: args)
         case "send_mail":
             return try await MailTools.send(args: args, context: context)
         default:
