@@ -14,12 +14,12 @@ final class AppDatabase: ObservableObject {
     func saveResource(_ profile: ResourceProfile, id: UUID) {
         guard host(id: id) != nil else { return }
         resources[id] = profile
-        JSONStore.save(resources, to: "resources.json")
+        persist(resources, to: "resources.json")
     }
 
     private func removeResource(_ id: UUID) {
         RenewalNotice.cancel(id)
-        if resources.removeValue(forKey: id) != nil { JSONStore.save(resources, to: "resources.json") }
+        if resources.removeValue(forKey: id) != nil { persist(resources, to: "resources.json") }
     }
 
     func sampleCapacity(_ id: UUID, app: AppState) async {
@@ -97,7 +97,7 @@ final class AppDatabase: ObservableObject {
         if !corrupted.isEmpty {
             storageWarning = "以下数据无法读取,系统已尝试隔离原文件并禁止覆盖未成功隔离的数据:"
                 + corrupted.joined(separator: "、")
-                + "。成功生成的备份保存在 App 文档目录中，以 .corrupt- 命名。"
+                + "。隔离的备份位于本机 sshfox-db 数据目录，文件名含 .corrupt-。"
         }
 
         seedBuiltinSkillsIfNeeded()
@@ -133,8 +133,9 @@ final class AppDatabase: ObservableObject {
         }
 
         guard changed else { return }
-        defaults.set(Array(seeded), forKey: Self.seededBuiltinKey)
-        JSONStore.save(localSkills, to: "skills.json")
+        if persist(localSkills, to: "skills.json") {
+            defaults.set(Array(seeded), forKey: Self.seededBuiltinKey)
+        }
     }
 
     /// 解码失败时不会返回空数组冒充"没有数据",而是记入警告,让上层知道这次加载不可信。
@@ -161,8 +162,22 @@ final class AppDatabase: ObservableObject {
             changed = true
         }
         if changed {
-            JSONStore.save(tasks, to: "tasks.json")
+            persist(tasks, to: "tasks.json")
         }
+    }
+
+    private func warnStorage(_ message: String) {
+        if storageWarning?.contains(message) == true { return }
+        storageWarning = [storageWarning, message].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    @discardableResult
+    private func persist<T: Codable>(_ value: T, to file: String) -> Bool {
+        guard JSONStore.save(value, to: file) else {
+            warnStorage("本机数据保存失败，部分更改可能丢失。请检查可用空间和数据目录权限。")
+            return false
+        }
+        return true
     }
 
     func dismissStorageWarning() {
@@ -195,7 +210,7 @@ final class AppDatabase: ObservableObject {
         } else {
             hosts.append(host)
         }
-        JSONStore.save(hosts, to: "hosts.json")
+        persist(hosts, to: "hosts.json")
     }
 
     /// 删除主机会连带删除其工作区、任务转录,以及 Keychain 里的登录凭据。
@@ -207,7 +222,7 @@ final class AppDatabase: ObservableObject {
         let orphaned = workspaces.filter { $0.hostID == host.id }
         for ws in orphaned { deleteWorkspace(ws) }
         keychain.delete(key: SecretKey.host(host.id))
-        JSONStore.save(hosts, to: "hosts.json")
+        persist(hosts, to: "hosts.json")
         if probes.removeValue(forKey: host.id) != nil { saveProbes() }
     }
 
@@ -272,21 +287,21 @@ final class AppDatabase: ObservableObject {
         } else {
             workspaces.append(ws)
         }
-        JSONStore.save(workspaces, to: "workspaces.json")
+        persist(workspaces, to: "workspaces.json")
     }
 
     func deleteWorkspace(_ ws: Workspace) {
         workspaces.removeAll { $0.id == ws.id }
         for task in tasks where task.workspaceID == ws.id {
-            JSONStore.delete(filename: "transcript-\(task.id.uuidString).json")
+            deleteTranscript(task.id)
         }
         let removedTaskIDs = Set(tasks.filter { $0.workspaceID == ws.id }.map(\.id))
         tasks.removeAll { $0.workspaceID == ws.id }
         jobs.removeAll { $0.workspaceID == ws.id }
         removeMails(to: removedTaskIDs)
-        JSONStore.save(workspaces, to: "workspaces.json")
-        JSONStore.save(tasks, to: "tasks.json")
-        JSONStore.save(jobs, to: "jobs.json")
+        persist(workspaces, to: "workspaces.json")
+        persist(tasks, to: "tasks.json")
+        persist(jobs, to: "jobs.json")
     }
 
     func workspace(id: UUID?) -> Workspace? {
@@ -303,19 +318,19 @@ final class AppDatabase: ObservableObject {
         } else {
             tasks.append(task)
         }
-        JSONStore.save(tasks, to: "tasks.json")
+        persist(tasks, to: "tasks.json")
     }
 
     func deleteTask(_ task: TaskRecord) {
         tasks.removeAll { $0.id == task.id }
         removeMails(to: [task.id])
-        JSONStore.delete(filename: "transcript-\(task.id.uuidString).json")
-        JSONStore.save(tasks, to: "tasks.json")
+        deleteTranscript(task.id)
+        persist(tasks, to: "tasks.json")
         // 只删本地登记,不去远端杀进程:删任务是整理列表,不该顺手掐掉
         // 一个可能正跑到一半的构建。要停就显式点「终止」。
         if jobs.contains(where: { $0.taskID == task.id }) {
             jobs.removeAll { $0.taskID == task.id }
-            JSONStore.save(jobs, to: "jobs.json")
+            persist(jobs, to: "jobs.json")
         }
     }
 
@@ -348,7 +363,7 @@ final class AppDatabase: ObservableObject {
 
     func deliverMail(_ mail: TaskMail) {
         mails.append(mail)
-        JSONStore.save(mails, to: "mail.json")
+        persist(mails, to: "mail.json")
     }
 
     /// 交给 AI(`dismissed == false`)或忽略。`automatic`:自动转交,没经过用户的手。
@@ -357,21 +372,21 @@ final class AppDatabase: ObservableObject {
         mails[index].handledAt = Date()
         mails[index].dismissed = dismissed
         if automatic { mails[index].autoDelivered = true }
-        JSONStore.save(mails, to: "mail.json")
+        persist(mails, to: "mail.json")
     }
 
     /// 收件任务没了,信跟着删。**发出去**的信不删:它属于收件方,发信任务删了对方照样要看。
     private func removeMails(to taskIDs: Set<UUID>) {
         guard mails.contains(where: { taskIDs.contains($0.toTaskID) }) else { return }
         mails.removeAll { taskIDs.contains($0.toTaskID) }
-        JSONStore.save(mails, to: "mail.json")
+        persist(mails, to: "mail.json")
     }
 
     // MARK: - 总管
 
     func updateCoordinator(_ change: (inout CoordinatorState) -> Void) {
         change(&coordinator)
-        JSONStore.save(coordinator, to: "coordinator.json")
+        persist(coordinator, to: "coordinator.json")
     }
 
     /// 总管实际用的模型:选过且还在就用它,否则跟随默认模型。
@@ -384,15 +399,36 @@ final class AppDatabase: ObservableObject {
 
     // MARK: - Transcripts(任务对话转录,断线/杀进程后可恢复)
 
+    private func deleteTranscript(_ id: UUID) {
+        if !JSONStore.delete(filename: "transcript-\(id.uuidString).json") {
+            warnStorage("部分对话文件未能删除，请检查本机数据目录权限。")
+        }
+    }
+
     func loadTranscript(taskID: UUID) -> [ProviderMessage] {
-        JSONStore.load([ProviderMessage].self, from: "transcript-\(taskID.uuidString).json") ?? []
+        switch JSONStore.loadResult([ProviderMessage].self, from: "transcript-\(taskID.uuidString).json") {
+        case .value(let messages): return messages
+        case .missing: return []
+        case .corrupted(let backup):
+            warnStorage(backup == nil ? "对话记录无法读取，原件已禁止覆盖。" : "对话记录无法解码，原件已隔离到本机数据目录。")
+            return []
+        }
     }
 
     func saveTranscript(_ messages: [ProviderMessage], taskID: UUID) {
-        JSONStore.save(messages, to: "transcript-\(taskID.uuidString).json")
+        persist(messages, to: "transcript-\(taskID.uuidString).json")
     }
 
     // MARK: - 后台 Job
+
+    /// 远端启动前必须先持久化编号。失败时不发布不存在的作业。
+    func reserveJob(_ job: JobRecord) -> Bool {
+        guard !jobs.contains(where: { $0.id == job.id }) else { return false }
+        let next = jobs + [job]
+        guard persist(next, to: "jobs.json") else { return false }
+        jobs = next
+        return true
+    }
 
     /// 登记一个刚启动的 Job。
     func recordJob(_ job: JobRecord) {
@@ -401,7 +437,7 @@ final class AppDatabase: ObservableObject {
         } else {
             jobs.append(job)
         }
-        JSONStore.save(jobs, to: "jobs.json")
+        persist(jobs, to: "jobs.json")
     }
 
     /// 用一次远端查询的结果批量更新状态。
@@ -423,7 +459,7 @@ final class AppDatabase: ObservableObject {
         }
         if changed {
             jobs = next
-            JSONStore.save(next, to: "jobs.json")
+            persist(next, to: "jobs.json")
         }
     }
 
@@ -456,12 +492,12 @@ final class AppDatabase: ObservableObject {
     private func saveProbes() {
         let records = probes.map { HostProbeRecord(hostID: $0.key, snapshot: $0.value) }
             .sorted { $0.hostID.uuidString < $1.hostID.uuidString }
-        JSONStore.save(records, to: "probes.json")
+        persist(records, to: "probes.json")
     }
 
     func deleteJob(_ job: JobRecord) {
         jobs.removeAll { $0.id == job.id }
-        JSONStore.save(jobs, to: "jobs.json")
+        persist(jobs, to: "jobs.json")
     }
 
     func jobs(taskID: UUID) -> [JobRecord] {
@@ -497,7 +533,7 @@ final class AppDatabase: ObservableObject {
                 ?? modelConfigs.firstIndex(where: { $0.id == config.id })
             if let fallback { modelConfigs[fallback].isDefault = true }
         }
-        JSONStore.save(modelConfigs, to: "models.json")
+        persist(modelConfigs, to: "models.json")
     }
 
     /// 删除模型配置会一并清掉 Keychain 里的 API Key。
@@ -507,7 +543,7 @@ final class AppDatabase: ObservableObject {
         if modelConfigs.first(where: { $0.isDefault }) == nil, !modelConfigs.isEmpty {
             modelConfigs[0].isDefault = true
         }
-        JSONStore.save(modelConfigs, to: "models.json")
+        persist(modelConfigs, to: "models.json")
     }
 
     var defaultModelConfig: ModelConfiguration? {
@@ -524,12 +560,12 @@ final class AppDatabase: ObservableObject {
         } else {
             localSkills.append(skill)
         }
-        JSONStore.save(localSkills, to: "skills.json")
+        persist(localSkills, to: "skills.json")
     }
 
     func deleteLocalSkill(_ skill: LocalSkill) {
         localSkills.removeAll { $0.id == skill.id }
-        JSONStore.save(localSkills, to: "skills.json")
+        persist(localSkills, to: "skills.json")
     }
 
     func localSkill(id: UUID) -> LocalSkill? {

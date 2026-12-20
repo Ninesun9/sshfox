@@ -442,6 +442,10 @@ private struct ClipboardPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let warning = clipboard.storageWarning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange).padding(10)
+            }
             PanelSearchField(text: $query, placeholder: "搜索剪贴板")
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
@@ -565,6 +569,10 @@ private struct SnippetPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let warning = snippets.storageWarning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange).padding(10)
+            }
             if snippets.snippets.isEmpty {
                 PanelEmptyState(
                     symbol: "text.badge.plus",

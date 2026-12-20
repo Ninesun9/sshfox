@@ -26,6 +26,9 @@ final class ClipboardHistory: ObservableObject {
     /// 暂停记录(比如要复制一串密码的时候)。
     @Published var isPaused = false
 
+    @Published private(set) var storageWarning: String?
+    private var saveBlocked = false
+
     static let maxEntries = 200
     /// 单条上限。整份日志复制进来没必要全留着,也会让列表卡顿。
     static let maxLength = 100_000
@@ -43,7 +46,15 @@ final class ClipboardHistory: ObservableObject {
 
     init() {
         lastChangeCount = NSPasteboard.general.changeCount
-        entries = JSONStore.load([ClipboardEntry].self, from: Self.pinnedFilename) ?? []
+        switch JSONStore.loadResult([ClipboardEntry].self, from: Self.pinnedFilename) {
+        case .value(let saved): entries = saved
+        case .missing: break
+        case .corrupted(let backup):
+            saveBlocked = true
+            storageWarning = backup == nil
+                ? "置顶记录无法读取，原件已禁止覆盖。"
+                : "置顶记录原件已隔离，本次运行中的修改不会保存。"
+        }
     }
 
     /// 开始监听。NSPasteboard 没有变更通知,只能轮询 changeCount——半秒一次,开销可以忽略。
@@ -126,7 +137,9 @@ final class ClipboardHistory: ObservableObject {
     }
 
     private func savePinned() {
-        JSONStore.save(entries.filter(\.pinned), to: Self.pinnedFilename)
+        guard !saveBlocked else { return }
+        storageWarning = JSONStore.save(entries.filter(\.pinned), to: Self.pinnedFilename)
+            ? nil : "置顶记录保存失败，请检查磁盘空间和目录权限。"
     }
 }
 
@@ -154,7 +167,9 @@ final class SnippetStore: ObservableObject {
         case .missing: snippets = []
         case .corrupted(let backup):
             saveBlocked = true
-            storageWarning = "常用片段文件无法读取,已备份到 \(backup?.path ?? "数据目录")。本次运行中的修改不会保存。"
+            storageWarning = backup == nil
+                ? "常用片段无法读取，原件已禁止覆盖。"
+                : "常用片段原件已隔离，本次运行中的修改不会保存。"
         }
     }
 
@@ -179,6 +194,7 @@ final class SnippetStore: ObservableObject {
 
     private func save() {
         guard !saveBlocked else { return }
-        JSONStore.save(snippets, to: Self.filename)
+        storageWarning = JSONStore.save(snippets, to: Self.filename)
+            ? nil : "常用片段保存失败，请检查磁盘空间和目录权限。"
     }
 }

@@ -37,7 +37,9 @@ final class MemoStore: ObservableObject {
         case .corrupted(let backup):
             // 解码失败绝不当成"没有数据",否则下一次保存会把用户的备忘整体覆盖。
             saveBlocked = true
-            storageWarning = "备忘录文件无法读取,已备份到 \(backup?.path ?? "数据目录")。本次运行中的修改不会保存。"
+            storageWarning = backup == nil
+                ? "备忘录无法读取，原件已禁止覆盖。"
+                : "备忘录原件已隔离，本次运行中的修改不会保存。"
         }
     }
 
@@ -98,6 +100,7 @@ final class MemoStore: ObservableObject {
 
     private func save() {
         guard !saveBlocked else { return }
-        JSONStore.save(memos, to: Self.filename)
+        storageWarning = JSONStore.save(memos, to: Self.filename)
+            ? nil : "备忘录保存失败，请检查磁盘空间和目录权限。"
     }
 }
