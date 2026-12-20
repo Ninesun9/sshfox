@@ -157,7 +157,9 @@ final class CodexDispatchModel: ObservableObject {
                 var record = JobRecord(id: approved.jobID, taskID: approved.id, workspaceID: node.workspace.id,
                                        command: approved.access.invocation, cwd: cwd, state: .unknown)
                 record.dispatchTitle = String(approved.prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
-                db.recordJob(record)
+                guard db.reserveJob(record) else {
+                    throw Failure("无法登记本地作业，未发送启动命令。请检查存储和作业记录。")
+                }
                 attemptedLaunch = true
                 let response = try await ssh.run(command, cwd: nil, timeout: 30)
                 let line = response.output.trimmingCharacters(in: .whitespacesAndNewlines)

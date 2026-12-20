@@ -115,9 +115,12 @@ final class FlowControl: ObservableObject {
         }
     }
     func clear() {
+        guard !busy, JSONStore.delete(filename: filename) else {
+            note = "无法清除编排，请检查当前任务和本机存储。"
+            return
+        }
         if let flow { stages = flow.slots.map(\.stage); parallel = flow.parallel }
         flow = nil
-        JSONStore.delete(filename: filename)
         logs = [:]
         note = ""
     }
@@ -133,7 +136,11 @@ final class FlowControl: ObservableObject {
         flow = CodexFlow.match(draft, nodes: Array(engine.nodes.values), profiles: app.database.resources,
                                parallel: parallel, now: Date())
         if let flow {
-            JSONStore.save(flow, to: filename)
+            guard JSONStore.save(flow, to: filename) else {
+                self.flow = nil
+                note = "无法保存编排，请检查本机存储。"
+                return
+            }
             note = "已匹配不同服务器，请核对每一步后批准。"
         } else {
             note = "无法匹配 \(draft.count) 台不同服务器。已检测到 \(engine.nodes.count) 个工作区，请检查容量、占用和下载带宽配置。"
@@ -185,18 +192,27 @@ final class FlowControl: ObservableObject {
                     note = "正在中转 " + current.slots[i-1].stage.output
                     current.slots[i].input = try await relay(current.slots[i-1], to: slot, app: app)
                     flow = current
-                    JSONStore.save(current, to: filename)
+                    guard JSONStore.save(current, to: filename) else {
+                        note = "文件已中转，但记录保存失败。已停止派发，请先核对目标目录。"
+                        return
+                    }
                 }
                 let plan = RemoteCodex.Plan(node: node, prompt: slot.stage.prompt(input: current.slots[i].input),
                     access: slot.stage.access, reason: slot.reason, use: slot.stage.use, size: slot.stage.space, automatic: true)
                 current.slots[i].job = plan.jobID
+                guard JSONStore.save(current, to: filename) else {
+                    note = "无法保存本步作业编号，已停止后续派发。"
+                    return
+                }
                 flow = current
-                JSONStore.save(current, to: filename)
                 await engine.submit(plan, app: app)
                 if !engine.attemptedLaunch { current.slots[i].job = nil }
                 messages.append(engine.message)
                 flow = current
-                JSONStore.save(current, to: filename)
+                guard JSONStore.save(current, to: filename) else {
+                    note = messages.joined(separator: "  ") + " 编排状态保存失败，请先核对作业记录。"
+                    return
+                }
             } catch { messages.append(slot.host.name + " · " + error.localizedDescription) }
         }
         note = messages.joined(separator: "  ")

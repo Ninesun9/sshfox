@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// 极简 JSON 文件存储。V0.1 骨架用它代替 SwiftData,把编译风险降到零;
 /// 后续可平滑迁移到 SwiftData/SQLite(见 README_DEV)。
@@ -18,12 +19,12 @@ enum JSONStore {
     private static let schemaVersionKey = "sshfox.schemaVersion"
     /// 隔离失败的数据文件绝不能再写入，否则会把尚未备份的原始数据覆盖。
     private static let protectionLock = NSLock()
-    private static var writeProtectedFilenames: Set<String> = []
+    private static var protectedURLs: Set<URL> = []
 
     enum LoadResult<T> {
         case value(T)
         case missing
-        /// 解码失败,原文件已隔离备份到 `backupURL`。
+        /// 读取或解码失败。备份地址为空时原件留在原位并禁止覆盖。
         case corrupted(backupURL: URL?)
 
         var value: T? {
@@ -124,15 +125,24 @@ enum JSONStore {
         UserDefaults.standard.set(schemaVersion, forKey: schemaVersionKey)
     }
 
+    // 不让系统根据磁盘状态推断目录并添加尾斜杠，否则移走同名目录会改变写保护键。
+    private static func fileURL(_ filename: String) -> URL {
+        baseDirectory.appendingPathComponent(filename, isDirectory: false)
+    }
+
     /// 带失败区分的加载。
     static func loadResult<T: Codable>(_ type: T.Type, from filename: String) -> LoadResult<T> {
-        let url = baseDirectory.appendingPathComponent(filename)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url)
-        else { return .missing }
-
-        // 空文件视为不存在(上一次写入被中断)。
-        if data.isEmpty { return .missing }
+        let url = fileURL(filename)
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return .missing
+        } catch {
+            // 权限、锁屏和磁盘错误不代表文件损坏。保留原件，本次运行禁止覆盖。
+            _ = protectionLock.withLock { protectedURLs.insert(url) }
+            return .corrupted(backupURL: nil)
+        }
 
         do {
             return .value(try JSONDecoder().decode(T.self, from: data))
@@ -159,32 +169,33 @@ enum JSONStore {
         } catch {
             // Set.insert 返回 (inserted:memberAfterInsert:),不丢掉的话 withLock 的返回值会告警。
             protectionLock.withLock {
-                _ = writeProtectedFilenames.insert(url.lastPathComponent)
+                _ = protectedURLs.insert(url)
             }
             return nil
         }
     }
 
-    static func save<T: Codable>(_ value: T, to filename: String) {
-        let isWriteProtected = protectionLock.withLock {
-            writeProtectedFilenames.contains(filename)
-        }
-        guard !isWriteProtected else {
-            // 原文件仍在原位且没有可靠备份。宁可拒绝本次保存，也不能覆盖用户数据。
-            return
-        }
-        let url = baseDirectory.appendingPathComponent(filename)
+    @discardableResult
+    static func save<T: Codable>(_ value: T, to filename: String) -> Bool {
+        let url = fileURL(filename)
+        guard !protectionLock.withLock({ protectedURLs.contains(url) }) else { return false }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(value) else { return }
+        guard let data = try? encoder.encode(value) else { return false }
         // 文件保护沿用系统默认的 UntilFirstUserAuthentication,刻意不升到 complete:
         // complete 在锁屏后连写入都会失败,而任务转录恰恰可能在用户锁屏时被保存,
         // 静默写失败就是丢对话。这与 Keychain 用 AfterFirstUnlock 是同一个取舍。
-        try? data.write(to: url, options: .atomic)
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch { return false }
     }
 
-    static func delete(filename: String) {
-        let url = baseDirectory.appendingPathComponent(filename)
-        try? FileManager.default.removeItem(at: url)
+    @discardableResult
+    static func delete(filename: String) -> Bool {
+        let url = fileURL(filename)
+        guard !protectionLock.withLock({ protectedURLs.contains(url) }) else { return false }
+        // 仅移除单个文件，绝不递归删除占用同名路径的目录。
+        return unlink(url.path) == 0 || errno == ENOENT
     }
 }
