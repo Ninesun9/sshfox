@@ -7,8 +7,10 @@ import XCTest
 #endif
 
 final class ChatLayoutTests: XCTestCase {
+    // 固定在本地中午，避免深夜执行时「同一天」样本跨过午夜。
+    private let anchor = Calendar.current.date(from: DateComponents(year: 2026, month: 6, day: 10, hour: 12))!
     private func msg(_ role: String, _ minutesFromNow: Double = 0, day dayOffset: Int = 0) -> ProviderMessage {
-        var date = Date().addingTimeInterval(minutesFromNow * 60)
+        var date = anchor.addingTimeInterval(minutesFromNow * 60)
         if dayOffset != 0 {
             date = Calendar.current.date(byAdding: .day, value: dayOffset, to: date) ?? date
         }

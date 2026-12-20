@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UserNotifications
 
 /// 本地数据库:主机、工作区、任务、模型配置 + 每个任务的完整对话转录。
 /// 全部落在 App 沙盒内的 JSON 文件里,符合"本地优先、无自建后端"的原则。
@@ -7,6 +8,41 @@ import Combine
 /// 凭据不在这里:Keychain 只由本类在**删除**时联动清理,读写仍走 AppState。
 @MainActor
 final class AppDatabase: ObservableObject {
+    @Published private(set) var resources: [UUID: ResourceProfile] = [:]
+    @Published private(set) var sampling: Set<UUID> = []
+
+    func saveResource(_ profile: ResourceProfile, id: UUID) {
+        guard host(id: id) != nil else { return }
+        resources[id] = profile
+        JSONStore.save(resources, to: "resources.json")
+    }
+
+    private func removeResource(_ id: UUID) {
+        RenewalNotice.cancel(id)
+        if resources.removeValue(forKey: id) != nil { JSONStore.save(resources, to: "resources.json") }
+    }
+
+    func sampleCapacity(_ id: UUID, app: AppState) async {
+        guard let target = host(id: id), sampling.insert(id).inserted else { return }
+        defer { sampling.remove(id) }
+        let path = resources[id]?.directory ?? "/"
+        var sample: CapacitySample?
+        if let secret = app.hostSecret(for: target), !Task.isCancelled {
+            // 独立短连接，超时不会掐断同一主机上的终端、监控或任务。
+            let lane = UUID()
+            let service = await app.sshSessions.agentService(for: target, secret: secret, taskID: lane)
+            if let result = try? await service.run(CapacitySample.command(path: path), cwd: nil, timeout: 15),
+               result.succeeded { sample = CapacitySample.parse(result.output) }
+            await app.sshSessions.releaseAgentService(taskID: lane)
+        }
+        var profile = resources[id] ?? ResourceProfile()
+        guard !Task.isCancelled, let current = host(id: id), current.sameResourceTarget(target),
+              current.trustedPublicKeys == target.trustedPublicKeys, profile.directory == path else { return }
+        if let sample { profile.sample = sample }
+        profile.failed = sample == nil
+        saveResource(profile, id: id)
+    }
+
     @Published private(set) var hosts: [SSHHost] = []
     @Published private(set) var workspaces: [Workspace] = []
     @Published private(set) var tasks: [TaskRecord] = []
@@ -57,6 +93,7 @@ final class AppDatabase: ObservableObject {
             probes = Dictionary(stored.map { ($0.hostID, $0.snapshot) }, uniquingKeysWith: { $1 })
         }
 
+        resources = Self.loadOrWarn([UUID: ResourceProfile].self, "resources.json", label: "资源与续费", into: &corrupted) ?? [:]
         if !corrupted.isEmpty {
             storageWarning = "以下数据无法读取,系统已尝试隔离原文件并禁止覆盖未成功隔离的数据:"
                 + corrupted.joined(separator: "、")
@@ -148,6 +185,12 @@ final class AppDatabase: ObservableObject {
         // 本机是虚拟的,写进 hosts.json 就会在服务器列表里多出一台「本机」,而且删不掉对应的真身。
         guard !host.isLocal else { return }
         if let idx = hosts.firstIndex(where: { $0.id == host.id }) {
+            if !hosts[idx].sameResourceTarget(host) { removeResource(host.id) }
+            else if hosts[idx].trustedPublicKeys != host.trustedPublicKeys, var profile = resources[host.id] {
+                profile.sample = nil
+                profile.failed = nil
+                saveResource(profile, id: host.id)
+            }
             hosts[idx] = host
         } else {
             hosts.append(host)
@@ -159,6 +202,7 @@ final class AppDatabase: ObservableObject {
     func deleteHost(_ host: SSHHost) {
         guard !host.isLocal else { return }
         ControlPair.revoke(hostID: host.id, keychain: keychain)
+        removeResource(host.id)
         hosts.removeAll { $0.id == host.id }
         let orphaned = workspaces.filter { $0.hostID == host.id }
         for ws in orphaned { deleteWorkspace(ws) }
@@ -365,21 +409,22 @@ final class AppDatabase: ObservableObject {
     /// 查询回来没提到的 Job 说明远端目录已经没了(日志被清理、机器重装),
     /// 标成 `.gone` 而不是留在「运行中」——那会是个谎。
     func updateJobStates(_ states: [String: (state: JobState, exitCode: Int?)], onHostJobIDs: Set<String>) {
+        guard !onHostJobIDs.isEmpty else { return }
+        // 一次快照只发布一次，避免每条作业更新反复通知所有窗口。
+        var next = jobs
         var changed = false
         let now = Date()
-        for index in jobs.indices where onHostJobIDs.contains(jobs[index].id) {
-            let resolved = states[jobs[index].id]
-            let newState = resolved?.state ?? .gone
-            let newExit = resolved?.exitCode
-            if jobs[index].state != newState || jobs[index].exitCode != newExit {
-                jobs[index].state = newState
-                jobs[index].exitCode = newExit
-                changed = true
-            }
-            jobs[index].checkedAt = now
+        for index in next.indices where onHostJobIDs.contains(next[index].id) {
+            let resolved = states[next[index].id]
+            next[index].state = resolved?.state ?? .gone
+            next[index].exitCode = resolved?.exitCode
+            next[index].checkedAt = now
             changed = true
         }
-        if changed { JSONStore.save(jobs, to: "jobs.json") }
+        if changed {
+            jobs = next
+            JSONStore.save(next, to: "jobs.json")
+        }
     }
 
     // MARK: - 运行态快照

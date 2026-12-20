@@ -4,11 +4,16 @@ import SwiftUI
 /// 文件页与 Mac 右侧面板共用。选「选择目录…」时由调用方弹 `SendDirectoryPicker`。
 struct SendToMenu: View {
     let targets: [SSHHost]
+    let chooseStorage: (() -> Void)?
     let send: (SSHHost, SendDestination) -> Void
     let chooseDirectory: (SSHHost) -> Void
 
     var body: some View {
         Menu {
+            if let chooseStorage {
+                Button(action: chooseStorage) { Label("自动选存储…", systemImage: "externaldrive") }
+                Divider()
+            }
             if targets.isEmpty {
                 Text("还没有别的服务器")
             }

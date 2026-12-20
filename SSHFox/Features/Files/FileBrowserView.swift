@@ -151,7 +151,9 @@ struct FileBrowserView: View {
             model.exportURL = nil
         }
         .quickLookPreview($model.previewURL)
-        .sheet(item: $model.editingFile) { entry in
+        .sheet(item: $model.exchange) { action in
+            FileExchangeSheet(model: model, action: action)
+        }.sheet(item: $model.editingFile) { entry in
             RemoteTextEditor(model: model, entry: entry)
         }
         .sheet(item: $choosingSendDirectory) { choice in
@@ -242,6 +244,12 @@ struct FileBrowserView: View {
 
             Divider()
 
+            Button {
+                if let path = model.path { model.exchange = .collect(path) }
+            } label: {
+                Label("从其他主机取回…", systemImage: "tray.and.arrow.down")
+            }
+            .disabled(model.path == nil)
             Button {
                 Task { await model.openCacheFolder() }
             } label: {
@@ -359,6 +367,7 @@ struct FileBrowserView: View {
             }
             SendToMenu(
                 targets: model.sendTargets,
+                chooseStorage: entry.kind == .file && entry.size != nil ? { model.exchange = .store(entry) } : nil,
                 send: { target, destination in model.send(entry, to: target, destination: destination) },
                 chooseDirectory: { target in choosingSendDirectory = PendingSendChoice(entry: entry, target: target) }
             )

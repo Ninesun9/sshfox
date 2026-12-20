@@ -456,6 +456,138 @@ final class SFTPIntegrationTests: XCTestCase {
 
     // MARK: - 发送到另一台服务器(App 中转)
 
+    #if os(macOS)
+    func testChatPrivateWorkspace() async throws {
+        let id = UUID()
+        let path = try await ChatLauncher.createWorkspace(id, ssh: service)
+        let permissions = try await service.run("ls -ld " + shellQuoted(path))
+        XCTAssertTrue(permissions.output.hasPrefix("drwx------"))
+        do {
+            _ = try await ChatLauncher.createWorkspace(id, ssh: service)
+            XCTFail("不能复用意外存在的目录")
+        } catch {}
+        let cleanup = try await service.run("rmdir " + shellQuoted(path))
+        XCTAssertTrue(cleanup.succeeded)
+    }
+
+    func testFlowRelay() async throws {
+        let root = try await service.realPath(base)
+        let other = makeService()
+        let target = root + "/target"
+        try await other.createDirectory(target)
+        let host = credentials.host
+        func slot(_ path: String) -> CodexFlow.Slot {
+            .init(stage: CodexStage(instruction: "交接", output: "report.txt"), host: host,
+                  workspace: Workspace(hostID: host.id, name: "项目", remotePath: path), cwd: path, reason: "")
+        }
+        let payload = Data("接力测试".utf8)
+        try await service.upload(from: try localFile(payload), to: root + "/report.txt", overwrite: false) { _ in }
+        for expected in ["report.txt", "report (1).txt"] {
+            let ref = try await FlowControl.transfer(slot(root), to: slot(target), reader: service, writer: other, from: service, to: other)
+            XCTAssertEqual(ref, "sshfox-attachments/" + expected)
+            let out = try await other.run("cat " + shellQuoted(target + "/" + ref))
+            XCTAssertEqual(out.output.trimmingCharacters(in: .whitespacesAndNewlines), "接力测试")
+        }
+        await other.disconnect()
+    }
+
+    /// 临时 sshd + 隔离的 HOME 和假 CLI；不读取真实 Codex 登录，不请求外部模型。
+    func testRemoteCodexOverSSH() async throws {
+        let home = try await service.realPath(base)
+        let cwd = home + "/项目 ' $work"
+        try await service.createDirectory(cwd)
+        let cli = """
+        #!/bin/sh
+        case "$1" in
+          login) exit 0 ;;
+          --version) echo 'codex-cli fake'; exit 0 ;;
+          exec) if [ "$2" = --help ]; then echo --ephemeral; exit 0; fi ;;
+          *) exit 2 ;;
+        esac
+        echo "$@"
+        pwd -P
+        sleep 2
+        cat
+        exit 17
+        """
+        let setup = "export HOME=\(shellQuoted(home)) PATH=\(shellQuoted(home)):/usr/bin:/bin:/usr/sbin:/sbin\n"
+        let install = try await service.run(setup + "printf '%s\\n' \(shellQuoted(cli)) > \"$HOME/codex\" && chmod 700 \"$HOME/codex\"")
+        XCTAssertTrue(install.succeeded)
+        let ws = Workspace(hostID: credentials.host.id, name: "测试", remotePath: cwd)
+        let marker = RemoteProbe.makeMarker()
+        let scan = setup + RemoteCodex.probe(cwd: cwd, marker: marker)
+        let output = try await service.run(scan)
+        let (node, _) = try RemoteCodex.parse(output.output, marker: marker, host: credentials.host, workspace: ws, cwd: cwd, now: Date())
+        XCTAssertEqual(node.version, "codex-cli fake")
+        XCTAssertFalse(node.busy)
+        let text = "检查 ' 引号 $(touch injected)\n第二行 ; exit 0"
+        let plan = RemoteCodex.Plan(node: node, prompt: text, access: .read, reason: "", use: .compute, size: 0, automatic: true)
+        let launched = try await service.run(setup + RemoteCodex.launch(plan))
+        if !launched.output.contains("SSHFoxStarted|") {
+            let info = try await service.run(setup + "ls -la " + JobTools.remotePath(plan.jobID) + "; cat " + JobTools.remotePath(plan.jobID, "/stdout.log"))
+            XCTFail("启动失败 \(launched.exitCode) \(launched.output.debugDescription) \(info.output.debugDescription)")
+        }
+        await service.disconnect()
+        let fresh = makeService()
+        let running = try await fresh.run(scan)
+        let (busy, _) = try RemoteCodex.parse(running.output, marker: marker, host: credentials.host, workspace: ws, cwd: cwd, now: Date())
+        XCTAssertTrue(busy.busy, "未识别运行中的作业")
+        var finished = false
+        for _ in 0..<30 {
+            let status = try await fresh.run(setup + RemoteCodex.logCommand(plan.jobID))
+            let (state, code, log) = try RemoteCodex.parseLog(status.output)
+            if state == .finished {
+                XCTAssertEqual(code, 17)
+                XCTAssertTrue(log.contains("--sandbox read-only"))
+                XCTAssertTrue(log.contains(cwd))
+                XCTAssertTrue(log.contains(text))
+                finished = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if !finished {
+            let last = try await fresh.run(setup + RemoteCodex.logCommand(plan.jobID))
+            XCTFail("未收到退出码：\(last.output.debugDescription)")
+        }
+        let injected = try await fresh.exists(cwd + "/injected")
+        XCTAssertFalse(injected)
+        let input = try await fresh.exists(home + "/.sshfox/jobs/" + plan.jobID + "/input")
+        XCTAssertFalse(input)
+        await fresh.disconnect()
+    }
+    #endif
+
+    func testExchangeProbesMissingCacheAndCollectsBack() async throws {
+        let other = makeService()
+        let cache = base + "/missing ' $folder/cache"
+        let result = try await other.run(FileExchange.probe(cache), cwd: nil, timeout: 15)
+        XCTAssertGreaterThan(try XCTUnwrap(FileExchange.freeBytes(result.output)), 0)
+        let exists = try await other.exists(cache)
+        XCTAssertFalse(exists)
+        try await other.ensureDirectory(cache, permissions: 0o700)
+        let payload = Data("来自另一台服务器".utf8)
+        try await other.upload(from: try localFile(payload), to: cache + "/report.txt", overwrite: false) { _ in }
+        let entries = try await other.listDirectory(cache)
+        let entry = try XCTUnwrap(FileExchange.visible(entries, query: "report").first)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let name = try await FileBrowserModel.relay(entry, from: other, to: service, directory: base,
+                                                      createWith: nil, scratch: scratch) { _, _ in }
+        let back = scratch.appendingPathComponent("received")
+        try await service.download(base + "/" + name, to: back) { _ in }
+        XCTAssertEqual(try Data(contentsOf: back), payload)
+        try await other.upload(from: try localFile(Data([1])), to: entry.path, overwrite: true) { _ in }
+        do {
+            _ = try await FileBrowserModel.relay(entry, from: other, to: service, directory: base,
+                                                 createWith: nil, scratch: scratch) { _, _ in }
+            XCTFail("源文件长度已变，不应发布")
+        } catch RemoteFileError.operationFailed { }
+        let contents = try FileManager.default.contentsOfDirectory(atPath: scratch.path)
+        XCTAssertEqual(contents, ["received"])
+        await other.disconnect()
+    }
+
     func testRelayToAnotherServerNeverOverwrites() async throws {
         // 「另一台服务器」用一条独立连接模拟;它的缓存文件夹还不存在,中转时会建出来。
         let other = makeService()

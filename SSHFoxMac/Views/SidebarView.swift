@@ -18,6 +18,10 @@ struct SidebarView: View {
     @ObservedObject var workspace: TerminalWorkspace
     /// 展开了「正在运行」下拉的服务器。默认全收起,不跨启动记住。
     @State private var handoffHost: SSHHost?
+    @State private var showingCodex = false
+    @SceneStorage("sshfox.sidebar.nodeMode") private var nodeMode = false
+    @State private var otherConnections = false
+    @State private var selectedJob: JobRecord?
     @State private var forwarding: SSHHost?
     @State private var expandedHosts: Set<UUID> = []
 
@@ -44,134 +48,37 @@ struct SidebarView: View {
             .padding(.trailing, 8)
             .frame(height: barHeight)
 
+            VStack(spacing: 4) {
+                HStack(spacing: 10) {
+                    FoxBrand().frame(width: 30, height: 30)
+                    Text("SSHFox").font(.system(size: 20, weight: .semibold))
+                    Spacer()
+                }.padding(.horizontal, 10).padding(.bottom, 12)
+                Picker("侧栏", selection: $nodeMode) {
+                    Text("任务").tag(false)
+                    Text("节点").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 4).padding(.bottom, 8)
+                if !nodeMode {
+                    Button { workspace.openTask(DeskPage.chat.id) } label: {
+                        Label("新对话", systemImage: "square.and.pencil")
+                            .frame(maxWidth: .infinity).padding(.vertical, 4)
+                    }.buttonStyle(.borderedProminent).padding(.horizontal, 4)
+                }
+                ForEach(nodeMode ? [DeskPage.list, .monitor] : [DeskPage.flow]) { page in
+                    let active = currentItem == .task(page.id)
+                    SidebarRow(isSelected: active, action: { workspace.openTask(page.id) }) {
+                        Image(systemName: page.symbol).frame(width: 24)
+                            .foregroundStyle(active ? Color.cyan : Palette.textSecondary)
+                        Text(page.rawValue).font(.system(size: 14, weight: .medium))
+                        Spacer()
+                        if page == .list { CountBadge(count: db.fleetHosts.count) }
+                    }
+                }
+            }.padding(.horizontal, 10).padding(.vertical, 12)
+            Hairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    SidebarSectionHeader(title: "服务器", count: hosts.hosts.count + 1) {
-                        Menu {
-                            Button("添加服务器…", action: onAddHost)
-                            Button("从 ~/.ssh/config 导入…", action: onImport)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Palette.textSecondary)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .frame(width: 20, height: 20)
-                        .fixedSize()
-                        .help("添加服务器")
-                    }
-
-                    // 本机排第一:单击开本机终端;也能建工作区跑 AI 任务(`SSHHost.local`)。
-                    SidebarRow(isSelected: currentItem == .local, action: { select(.local) }) {
-                        IconTile(symbol: "laptopcomputer", color: Color(white: 0.38))
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("本机")
-                                .font(.system(size: 13, weight: .medium))
-                            Text("这台 Mac")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Palette.textTertiary)
-                        }
-                        Spacer(minLength: 4)
-                        CountBadge(count: count(of: { $0.kind == .local }))
-                        DisclosureChevron(isExpanded: expandedHosts.contains(SSHHost.localID)) {
-                            toggleExpanded(SSHHost.localID)
-                        }
-                    }
-                    .help("单击打开本机终端;右键查看更多")
-                    .contextMenu {
-                        Button("在新标签页打开") { workspace.openLocalTab() }
-                        Button("在右侧分屏打开") { workspace.splitFocused(.horizontal, kind: .local) }
-                        Divider()
-                        Button("在本机新建 AI 任务…", action: onNewTask)
-                    }
-                    if expandedHosts.contains(SSHHost.localID) {
-                        HostRunList(appState: hosts.appState, host: .local, workspace: workspace)
-                    }
-
-                    if hosts.hosts.isEmpty {
-                        EmptySectionCard(
-                            symbol: "server.rack",
-                            message: "还没有服务器",
-                            primary: ("添加服务器", onAddHost),
-                            secondary: ("从 ~/.ssh/config 导入", onImport)
-                        )
-                    }
-                    ForEach(hosts.hosts) { host in
-                        HostRow(
-                            host: host,
-                            panes: panes(of: host.id),
-                            isSelected: currentItem == .host(host.id),
-                            isExpanded: expandedHosts.contains(host.id),
-                            onToggleExpanded: { toggleExpanded(host.id) },
-                            action: { select(.host(host.id)) }
-                        )
-                        .contextMenu { hostMenu(host) }
-                        if expandedHosts.contains(host.id) {
-                            HostRunList(appState: hosts.appState, host: host, workspace: workspace)
-                        }
-                    }
-
-                    SidebarSectionHeader(title: "AI 任务", count: db.tasks.count) {
-                        Button(action: onNewTask) { Image(systemName: "plus") }
-                            .buttonStyle(HoverIconButtonStyle(size: 20))
-                            .help("新建 AI 任务")
-                    }
-
-                    if !db.tasks.isEmpty {
-                        SidebarRow(isSelected: currentItem == .coordinator, action: { select(.coordinator) }) {
-                            IconTile(symbol: "binoculars.fill", color: Color.accentColor.opacity(0.85))
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(db.coordinator.displayName)
-                                    .font(.system(size: 13, weight: .medium))
-                                Text(attentionCount > 0 ? "\(attentionCount) 个任务需要你" : "问问全局进展")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(attentionCount > 0 ? Color.caution : Palette.textTertiary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .help("一个看全部任务的对话:谁在等你、什么卡住了。它不能替你批准,也不运行命令")
-                        .contextMenu {
-                            Button("打开") { workspace.openCoordinator() }
-                            Button("在右侧分屏打开") { workspace.openTask(CoordinatorState.id, splitting: .horizontal) }
-                        }
-                    }
-                    // 本机始终在,所以「运行中」也始终在。
-                    SidebarRow(isSelected: currentItem == .runBoard, action: { select(.runBoard) }) {
-                        IconTile(symbol: "waveform.path.ecg", color: Palette.hostColors[0].opacity(0.85))
-                        Text("运行中")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer(minLength: 4)
-                    }
-                    .help("各台服务器上的后台 Job、tmux 会话与外部 agent(最后一次采集的结果)")
-                    .contextMenu {
-                        Button("打开") { workspace.openRunBoard() }
-                        Button("在右侧分屏打开") { workspace.openTask(RunBoard.paneID, splitting: .horizontal) }
-                    }
-
-                    if db.modelConfigs.isEmpty {
-                        ModelSetupCard()
-                    } else if db.tasks.isEmpty {
-                        EmptySectionCard(
-                            symbol: "sparkles",
-                            message: "让 AI 在服务器上读代码、改文件、跑命令,每一步写入都要你批准。",
-                            primary: ("新建任务", onNewTask),
-                            secondary: nil
-                        )
-                    }
-                    ForEach(sortedTasks) { task in
-                        TaskRow(
-                            task: task,
-                            isSelected: currentItem == .task(task.id),
-                            action: { select(.task(task.id)) }
-                        )
-                        .contextMenu {
-                            Button("打开") { workspace.openTask(task.id) }
-                            Button("在右侧分屏打开") { workspace.openTask(task.id, splitting: .horizontal) }
-                            Divider()
-                            Button("删除…", role: .destructive) { onDeleteTask(task) }
-                        }
-                    }
+                    if nodeMode { nodeList } else { taskList }
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 12)
@@ -182,6 +89,10 @@ struct SidebarView: View {
             SidebarFooter()
         }
         .background(Palette.chrome)
+        .sheet(isPresented: $showingCodex) { CodexDispatchView() }
+        .sheet(item: $selectedJob) { job in
+            CodexDispatchView(initialJobID: job.id)
+        }
         .sheet(item: $forwarding) { host in
             ForwardView(manager: hosts.appState.forwards, hostID: host.id)
                 .frame(width: 480, height: 550)
@@ -191,6 +102,171 @@ struct SidebarView: View {
                 .environmentObject(hosts.appState)
                 .environmentObject(db)
                 .frame(width: 520, height: 520)
+        }
+    }
+
+    @ViewBuilder
+    private var nodeList: some View {
+        let pool = db.fleetHosts
+        let ids = Set(pool.map(\.id))
+        let others = hosts.hosts.filter { !ids.contains($0.id) }
+        SidebarSectionHeader(title: "节点与本机", count: pool.count + 1) {
+            Menu {
+                Button("添加服务器…", action: onAddHost)
+                Button("从 ~/.ssh/config 导入…", action: onImport)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Palette.textSecondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 20, height: 20)
+            .fixedSize()
+            .help("添加服务器")
+        }
+
+        // 本机排第一:单击开本机终端;也能建工作区跑 AI 任务(`SSHHost.local`)。
+        SidebarRow(isSelected: currentItem == .local, action: { select(.local) }) {
+            IconTile(symbol: "laptopcomputer", color: Color(white: 0.38))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("本机")
+                    .font(.system(size: 13, weight: .medium))
+                Text("这台 Mac")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.textTertiary)
+            }
+            Spacer(minLength: 4)
+            CountBadge(count: count(of: { $0.kind == .local }))
+            DisclosureChevron(isExpanded: expandedHosts.contains(SSHHost.localID)) {
+                toggleExpanded(SSHHost.localID)
+            }
+        }
+        .help("单击打开本机终端;右键查看更多")
+        .contextMenu {
+            Button("在新标签页打开") { workspace.openLocalTab() }
+            Button("在右侧分屏打开") { workspace.splitFocused(.horizontal, kind: .local) }
+            Divider()
+            Button("在本机新建 AI 任务…", action: onNewTask)
+        }
+        if expandedHosts.contains(SSHHost.localID) {
+            HostRunList(appState: hosts.appState, host: .local, workspace: workspace)
+        }
+
+        if hosts.hosts.isEmpty {
+            EmptySectionCard(
+                symbol: "server.rack",
+                message: "还没有服务器",
+                primary: ("添加服务器", onAddHost),
+                secondary: ("从 ~/.ssh/config 导入", onImport)
+            )
+        }
+        hostRows(pool)
+        if !others.isEmpty {
+            DisclosureGroup("其他连接 · \(others.count)", isExpanded: $otherConnections) {
+                hostRows(others)
+            }.padding(.horizontal, 6).padding(.top, 10)
+        }
+    }
+
+    @ViewBuilder
+    private func hostRows(_ items: [SSHHost]) -> some View {
+        ForEach(items) { host in
+            HostRow(
+                host: host,
+                panes: panes(of: host.id),
+                isSelected: currentItem == .host(host.id),
+                isExpanded: expandedHosts.contains(host.id),
+                onToggleExpanded: { toggleExpanded(host.id) },
+                action: { select(.host(host.id)) }
+            )
+            .contextMenu { hostMenu(host) }
+            if expandedHosts.contains(host.id) {
+                HostRunList(appState: hosts.appState, host: host, workspace: workspace)
+            }
+        }
+
+    }
+
+    @ViewBuilder
+    private var taskList: some View {
+        Button { showingCodex = true } label: {
+            Label("远端 Codex 作业", systemImage: "terminal")
+        }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 5)
+        let jobs = db.jobs.filter { RemoteCodex.validID($0.id) }.sorted { $0.startedAt > $1.startedAt }
+        if !jobs.isEmpty {
+            SidebarSectionHeader(title: "调度任务", count: jobs.count) { EmptyView() }
+            ForEach(jobs) { job in
+                let ws = db.workspace(id: job.workspaceID)
+                SidebarRow(isSelected: selectedJob?.id == job.id, action: { selectedJob = job }) {
+                    Image(systemName: "terminal").foregroundStyle(job.succeeded == false ? Color.orange : .mint)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(job.dispatchTitle ?? ws?.name ?? "远端 Codex").lineLimit(1)
+                        let name = ws.flatMap { db.host(id: $0.hostID)?.name } ?? "原主机已删除"
+                        let status = job.succeeded.map { $0 ? "成功" : "失败" } ?? job.state.displayName
+                        Text(name + " · " + status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                }
+            }
+        }
+        SidebarSectionHeader(title: "工作区任务", count: db.tasks.count) {
+            Button(action: onNewTask) { Image(systemName: "plus") }
+                .buttonStyle(HoverIconButtonStyle(size: 20)).help("在指定工作区新建任务")
+        }
+        ForEach(sortedTasks) { task in
+            TaskRow(
+                task: task,
+                isSelected: currentItem == .task(task.id),
+                action: { select(.task(task.id)) }
+            )
+            .contextMenu {
+                Button("打开") { workspace.openTask(task.id) }
+                Button("在右侧分屏打开") { workspace.openTask(task.id, splitting: .horizontal) }
+                Divider()
+                Button("删除…", role: .destructive) { onDeleteTask(task) }
+            }
+        }
+        if !db.tasks.isEmpty {
+            SidebarRow(isSelected: currentItem == .coordinator, action: { select(.coordinator) }) {
+                IconTile(symbol: "binoculars.fill", color: Color.accentColor.opacity(0.85))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(db.coordinator.displayName)
+                        .font(.system(size: 13, weight: .medium))
+                    Text(attentionCount > 0 ? "\(attentionCount) 个任务需要你" : "问问全局进展")
+                        .font(.system(size: 11))
+                        .foregroundStyle(attentionCount > 0 ? Color.caution : Palette.textTertiary)
+                        .lineLimit(1)
+                }
+            }
+            .help("一个看全部任务的对话:谁在等你、什么卡住了。它不能替你批准,也不运行命令")
+            .contextMenu {
+                Button("打开") { workspace.openCoordinator() }
+                Button("在右侧分屏打开") { workspace.openTask(CoordinatorState.id, splitting: .horizontal) }
+            }
+        }
+        // 本机始终在,所以「运行中」也始终在。
+        SidebarRow(isSelected: currentItem == .runBoard, action: { select(.runBoard) }) {
+            IconTile(symbol: "waveform.path.ecg", color: Palette.hostColors[0].opacity(0.85))
+            Text("运行中")
+                .font(.system(size: 13, weight: .medium))
+            Spacer(minLength: 4)
+        }
+        .help("各台服务器上的后台 Job、tmux 会话与外部 agent(最后一次采集的结果)")
+        .contextMenu {
+            Button("打开") { workspace.openRunBoard() }
+            Button("在右侧分屏打开") { workspace.openTask(RunBoard.paneID, splitting: .horizontal) }
+        }
+
+        if db.modelConfigs.isEmpty {
+            ModelSetupCard()
+        } else if db.tasks.isEmpty {
+            EmptySectionCard(
+                symbol: "sparkles",
+                message: "让 AI 在服务器上读代码、改文件、跑命令,每一步写入都要你批准。",
+                primary: ("新建任务", onNewTask),
+                secondary: nil
+            )
         }
     }
 
@@ -272,6 +348,11 @@ struct SidebarView: View {
         Button("跨设备接续…") { handoffHost = host }
         Button("端口转发…") { forwarding = host }
         Button("备忘录") { onShowMemos(host.id) }
+        if db.fleetHosts.contains(where: { $0.id == host.id }) {
+            Button("移出 VPS 资源池（保留连接）") { db.setFleetHost(host, enabled: false) }
+        } else {
+            Button("设为此 VPS 的资源池入口") { db.setFleetHost(host, enabled: true) }
+        }
         Button("编辑…") { onEditHost(host) }
         Divider()
         Button("删除…", role: .destructive) { onDeleteHost(host) }

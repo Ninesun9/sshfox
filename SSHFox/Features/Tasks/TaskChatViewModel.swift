@@ -30,7 +30,18 @@ final class TaskChatViewModel: ObservableObject {
     ///
     /// 只在 `push` 真正成功后才推进,不是乐观更新——避免网络失败时用户消息却带着
     /// "已送达"的勾,那是在撒谎。`nil` 表示这台主机没开同步,或者还没同步成功过一次。
-    @Published private(set) var syncedThroughUID: UUID?
+    @Published private(set) var syncedThroughUID: UUID? {
+        didSet { rebuildDeliveryIndex() }
+    }
+    private(set) var deliveredUserIDs = Set<UUID>()
+
+    private func rebuildDeliveryIndex() {
+        guard let id = syncedThroughUID, let end = transcript.firstIndex(where: { $0.uid == id }) else {
+            deliveredUserIDs = []
+            return
+        }
+        deliveredUserIDs = Set(transcript[...end].lazy.filter { $0.role == "user" }.map(\.uid))
+    }
 
     private(set) var task: TaskRecord
     private(set) var workspace: Workspace
@@ -113,6 +124,7 @@ final class TaskChatViewModel: ObservableObject {
     /// 现在把写入收成一个方法,不变式就只有一处可能出错。
     private func setTranscript(_ messages: [ProviderMessage]) {
         transcript = messages
+        rebuildDeliveryIndex()
         // system 消息永远不进聊天流。分组与日期分隔线的计算对**每条消息**都要做一次
         // `Calendar.startOfDay`(很贵),所以这里算一次存下来,绝不能放回视图里当
         // computed property——那会让每个流式 token 都重算一遍,表现为打字卡顿。
@@ -153,6 +165,9 @@ final class TaskChatViewModel: ObservableObject {
     /// 这台主机开没开任务同步。聊天页据此决定要不要显示"已送达"标记——
     /// 没开的主机上显示打钩,等于承诺了一个不存在的能力。
     var syncEnabled: Bool {
+        #if os(macOS)
+        guard targetStillMatches else { return false }
+        #endif
         guard currentHost.syncsTasksToServer else { return false }
         do { return try ControlPair.load(host: currentHost, keychain: appState.keychain) == nil }
         catch { return false }
@@ -160,11 +175,23 @@ final class TaskChatViewModel: ObservableObject {
 
     /// 数据库里这台主机的最新记录。取 SSH 会话时一律用它,不用 init 时的快照 `host`:
     /// 快照里可能还没有首次连接采到的指纹,拿它去取会话会和别处互相顶掉连接。
+    #if os(macOS)
+    private var targetStillMatches: Bool {
+        guard let locked = task.lockedConnection else { return true }
+        guard let live = appState.database.host(id: locked.id),
+              appState.database.workspace(id: workspace.id) == workspace else { return false }
+        return live.sameResourceTarget(locked) && live.trustedPublicKeys == locked.trustedPublicKeys && workspace.hostID == locked.id
+    }
+    #endif
+
     private var currentHost: SSHHost { appState.database.host(id: host.id) ?? host }
 
     // MARK: - Runtime 装配
 
     private func ensureRuntime(initialTranscript: [ProviderMessage]? = nil) async -> AgentRuntime? {
+        #if os(macOS)
+        guard targetStillMatches else { setupError = "已锁定的目标发生变化，请新建对话。"; return nil }
+        #endif
         if let runtime { return runtime }
 
         guard let modelConfig = appState.database.defaultModelConfig else {
@@ -196,6 +223,10 @@ final class TaskChatViewModel: ObservableObject {
         let workspaceID = workspace.id
         let database = appState.database
         let isPro = appState.store.isPro
+        var bridge: MailBridge? = TaskMailCourier.bridge(appState: appState, senderTaskID: taskID)
+        #if os(macOS)
+        if task.lockedConnection != nil { bridge = nil }
+        #endif
         let router = ToolRouter(
             context: ToolContext(
                 ssh: ssh,
@@ -217,7 +248,7 @@ final class TaskChatViewModel: ObservableObject {
                     }
                 },
                 backgroundJobsEnabled: isPro,
-                mail: TaskMailCourier.bridge(appState: appState, senderTaskID: taskID)
+                mail: bridge
             )
         )
         runtimeBuiltWithPro = isPro
@@ -366,6 +397,20 @@ final class TaskChatViewModel: ObservableObject {
     private func prepareSend(_ text: String, mail: TaskMail?, automatic: Bool) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
+        #if os(macOS)
+        if let locked = task.lockedConnection {
+            guard targetStillMatches else {
+                setupError = "目标连接已变更，请新建对话并重新核对。"
+                if mail == nil { unsentDraft = trimmed }
+                return
+            }
+            if mail == nil, trimmed.hasPrefix("@") || trimmed.hasPrefix("＠") {
+                setupError = "当前对话已锁定「" + locked.name + "」。继续操作请去掉 @，切换服务器请新建对话。"
+                unsentDraft = trimmed
+                return
+            }
+        }
+        #endif
         if mail == nil, task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let title = String(trimmed.prefix(60))
             updateTask { $0.title = title }
@@ -558,6 +603,13 @@ final class TaskChatViewModel: ObservableObject {
 
     func resolveApproval(approved: Bool) {
         guard let approval = pendingApproval else { return }
+        #if os(macOS)
+        if approved && !targetStillMatches {
+            setupError = "目标连接已变化，已停止任务。"
+            stop()
+            return
+        }
+        #endif
         pendingApproval = nil
         updateTask { $0.status = .running }
         Task {
@@ -732,6 +784,9 @@ final class TaskChatViewModel: ObservableObject {
     }
 
     func fetchDiff() async -> String {
+        #if os(macOS)
+        guard targetStillMatches else { return "连接已变更，无法读取原工作区的差异。" }
+        #endif
         let host = currentHost
         guard let hostSecret = appState.hostSecret(for: host) else {
             return "找不到主机凭据。"

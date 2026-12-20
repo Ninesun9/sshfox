@@ -121,6 +121,7 @@ final class TerminalWorkspace: ObservableObject {
     }
 
     func focusOrOpenSSH(hostID: UUID) {
+        if hostID == SSHHost.localID { return focusOrOpenLocal() }
         if let pane = firstPane(where: {
             if case .ssh(let id, _) = $0.kind { return id == hostID }
             return false
@@ -337,6 +338,8 @@ final class TerminalWorkspace: ObservableObject {
 
     /// 为这台主机挑一个空闲的 tmux 槽位,见 `TmuxNaming`。
     private func sshKind(for hostID: UUID) -> TerminalPane.Kind {
+        // 本机工作区和 tmux 窗格分屏时直接启动本地 shell。
+        guard hostID != SSHHost.localID else { return .local }
         let used = Set(panes.values.compactMap { pane -> Int? in
             if case .ssh(let id, let slot) = pane.kind, id == hostID { return slot }
             return nil

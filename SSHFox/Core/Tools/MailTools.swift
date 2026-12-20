@@ -53,6 +53,8 @@ struct MailBridge: Sendable {
     let recipients: @Sendable () async -> [MailRecipient]
     /// 用户批准后投递,返回给模型的结果说明。
     let send: @Sendable (MailRequest) async throws -> String
+    /// 只给出一个工作区建议，不创建任务或传输文件。
+    var recommend: (@Sendable (ResourceUse, Int) async -> String)? = nil
     /// 发信任务开了「自动批准写信」。**现查**:用户在对话开着时改开关,下一封就生效。
     var autoApprove: @Sendable () async -> Bool = { false }
 }
@@ -64,8 +66,16 @@ enum MailTools {
     static let maxBodyChars = 6_000
     static let maxSubjectChars = 60
 
-    static func listRecipients(context: ToolContext) async -> String {
+    static func listRecipients(context: ToolContext, args: [String: Any] = [:]) async -> String {
         guard let mail = context.mail else { return "当前环境不支持写信。" }
+        if let raw = args["purpose"] {
+            guard let purpose = raw as? String, let use = ResourceUse(rawValue: purpose),
+                  let size = (args["size_gib"] ?? 0) as? Int, size >= 0 else {
+                return "请指定用途（下载、计算、归档）和非负整数大小（GiB）。"
+            }
+            guard let recommend = mail.recommend else { return "当前任务暂不支持跨主机选机。" }
+            return await recommend(use, size)
+        }
         let all = await mail.recipients()
         let tasks = all.filter { $0.kind == .task }
         let workspaces = all.filter { $0.kind == .workspace }

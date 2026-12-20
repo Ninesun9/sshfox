@@ -19,6 +19,7 @@ final class CoordinatorViewModel: ObservableObject {
     private var runtime: AgentRuntime?
     private var runtimeBuiltWith: (config: ModelConfiguration, apiKey: String)?
     private var eventTask: Task<Void, Never>?
+    private var sendTask: Task<Void, Never>?
     private var pendingDelta = ""
     private var streamFlushTask: Task<Void, Never>?
 
@@ -47,8 +48,11 @@ final class CoordinatorViewModel: ObservableObject {
         setTranscript(transcript + [.user(trimmed)])
         appState.database.saveTranscript(transcript, taskID: CoordinatorState.id)
         isRunning = true
-        Task {
+        streamingText = ""
+        sendTask = Task {
+            guard !Task.isCancelled else { return }
             guard let runtime = await ensureRuntime(initialTranscript: before) else {
+                guard !Task.isCancelled else { return }
                 isRunning = false
                 return
             }
@@ -60,7 +64,7 @@ final class CoordinatorViewModel: ObservableObject {
     }
 
     func stop() {
-        Task { [runtime] in await runtime?.cancel() }
+        discardRuntime()
         flushPendingDelta()
         cancelStreamFlush()
         isRunning = false
@@ -131,9 +135,11 @@ final class CoordinatorViewModel: ObservableObject {
         runtime = newRuntime
         runtimeBuiltWith = (config, apiKey)
         let stream = await newRuntime.events()
+        // 等待事件流期间可能已经停止并开始了下一轮。
+        guard !Task.isCancelled, runtime === newRuntime else { return nil }
         eventTask = Task { [weak self] in
             for await event in stream {
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.handle(event)
             }
         }
@@ -141,6 +147,8 @@ final class CoordinatorViewModel: ObservableObject {
     }
 
     private func discardRuntime() {
+        sendTask?.cancel()
+        sendTask = nil
         let old = runtime
         runtime = nil
         runtimeBuiltWith = nil

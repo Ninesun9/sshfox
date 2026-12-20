@@ -130,6 +130,25 @@ final class SSHConfigParserTests: XCTestCase {
 }
 
 @MainActor
+final class LocalPaneTests: XCTestCase {
+    func testLocalSplitsAndRemoteSlotAllocation() {
+        let workspace = TerminalWorkspace(hosts: HostStore(appState: AppState()))
+        defer { workspace.closeAll() }
+        workspace.openLocalTab()
+        workspace.splitFocused(.horizontal, kind: .workspace(hostID: SSHHost.localID, workspaceID: UUID()))
+        XCTAssertEqual(workspace.focusedPane?.kind, .local)
+        workspace.splitFocused(.vertical, kind: .tmux(hostID: SSHHost.localID, session: "test"))
+        XCTAssertEqual(workspace.focusedPane?.kind, .local)
+        workspace.focusOrOpenSSH(hostID: SSHHost.localID)
+        XCTAssertEqual(workspace.tabs.count, 1)
+        let remote = UUID()
+        workspace.openSSHTab(hostID: remote)
+        workspace.splitFocused(.horizontal)
+        XCTAssertEqual(workspace.focusedPane?.kind, .ssh(hostID: remote, slot: 2))
+    }
+}
+
+@MainActor
 final class TabRenameTests: XCTestCase {
     func testRenameTrimsAndBlankRestoresDefault() throws {
         let workspace = TerminalWorkspace(hosts: HostStore(appState: AppState()))

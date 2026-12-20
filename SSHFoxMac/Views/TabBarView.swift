@@ -287,12 +287,14 @@ private struct TaskTabLabel: View {
 
     /// 总管与「运行中」看板借用任务窗格,标题不在任务库里。
     private var specialTitle: String? {
+        if let page = DeskPage.find(taskID) { return page.rawValue }
         if taskID == CoordinatorState.id { return db.coordinator.displayName }
         if taskID == RunBoard.paneID { return "运行中" }
         return nil
     }
 
     private var symbol: String {
+        if let page = DeskPage.find(taskID) { return page.symbol }
         if taskID == CoordinatorState.id { return "binoculars.fill" }
         if taskID == RunBoard.paneID { return "waveform.path.ecg" }
         return "sparkles"

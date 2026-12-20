@@ -290,12 +290,27 @@ struct ApprovalCardView: View {
             Text(request.reason)
                 .font(.subheadline)
 
+            #if os(macOS)
+            ScrollView(.vertical) {
+                Text(verbatim: request.preview)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .frame(maxHeight: 180)
+            .scrollBounceBehavior(.basedOnSize)
+            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
+            #else
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(request.preview)
                     .font(.callout.monospaced())
                     .padding(8)
                     .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
             }
+
+            #endif
 
             // 写入类工具:把要写的内容摆出来。只看路径就批准等于盲批。
             if let detail = request.detail {
