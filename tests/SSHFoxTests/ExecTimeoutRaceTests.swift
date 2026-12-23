@@ -123,7 +123,7 @@ final class ExecResponseLimitTests: XCTestCase {
             "响应体必须有上限:整条输出是先全量进内存、之后才截断的,没有上限时一条大输出命令就能把手机内存撑爆"
         )
         XCTAssertGreaterThan(
-            CitadelSSHService.maxExecResponseBytes, CitadelSSHService.maxOutputBytes * 8,
+            CitadelSSHService.maxExecResponseBytes, CommandResult.maxOutputBytes * 8,
             "上限要远大于截断阈值,否则原本只是被截断的输出会变成失败"
         )
     }

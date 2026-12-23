@@ -41,21 +41,7 @@ private struct CoordinatorChatContent: View {
                                 MessageBubbleView(message: message, isFirstInGroup: isFirst, isLastInGroup: isLast)
                             }
                         }
-                        if !vm.streamingText.isEmpty {
-                            HStack(alignment: .bottom, spacing: ChatMetrics.avatarSpacing) {
-                                AIAvatar()
-                                Text(vm.streamingText)
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 9)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous)
-                                            .fill(Color(.secondarySystemBackground))
-                                    )
-                                Spacer(minLength: 44)
-                            }
-                        } else if let activity = vm.currentActivity {
-                            ActivityIndicatorBubble(text: activity)
-                        }
+                        ChatProgressBubble(streamingText: vm.streamingText, currentActivity: vm.currentActivity)
                         if let approval = vm.pendingApproval {
                             ApprovalCardView(request: approval) { vm.resolveApproval(approved: $0) }
                                 .padding(.leading, ChatMetrics.avatarColumn)
@@ -200,7 +186,7 @@ struct CoordinatorRow: View {
     @EnvironmentObject private var db: AppDatabase
 
     var body: some View {
-        let attention = tasksNeedingAttention(in: db).count
+        let attention = db.attentionTaskIDs.count
         HStack(spacing: 10) {
             Image(systemName: "binoculars.fill")
                 .font(.system(size: 17))

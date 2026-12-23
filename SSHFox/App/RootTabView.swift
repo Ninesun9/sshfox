@@ -55,12 +55,6 @@ struct RootTabView: View {
             TaskTabView()
                 .tabItem { Label(MainTab.tasks.title, systemImage: MainTab.tasks.systemImage) }
                 // 角标是"需要处理"这件事唯一的被动信号,不在服务器页重复一份。
-                //
-                // 原来两处都有:服务器页顶部一条列表 + 这个角标。撤掉服务器页那条是因为
-                // 两处渲染的是同一份 tasksNeedingAttention()、同一个 TaskLocationRowView,
-                // 而任务页本来就把它们排到最前面、还带着预览——服务器页那条纯属重复维护。
-                // 任务改由 `TaskRunHub` 托管后,waitingApproval 离开页面也会保留,
-                // 这个角标就是「有任务卡着等你点」的被动信号;任务页把它们排在最前。
                 .badge(attentionCount)
                 .tag(MainTab.tasks)
 
@@ -113,5 +107,5 @@ struct RootTabView: View {
         )
     }
 
-    private var attentionCount: Int { tasksNeedingAttention(in: db).count }
+    private var attentionCount: Int { db.attentionTaskIDs.count }
 }

@@ -110,7 +110,6 @@ struct ExternalAgentInfo: Codable, Hashable, Identifiable {
 /// shell 测试才验得到真实形态(两个平台都要跑,见 AGENTS.md「构建与测试」)。
 enum RemoteProbe {
     static let captureLines = 20
-    static let maxPanes = 200
 
     static func command(marker: String) -> String {
         "M=\(marker)\n" + script

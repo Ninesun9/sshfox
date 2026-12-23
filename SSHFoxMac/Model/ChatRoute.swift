@@ -29,10 +29,6 @@ struct ChatRoute {
         }
         return Self(host: target, body: body)
     }
-
-    static func best(_ hosts: [SSHHost], profiles: [UUID:ResourceProfile], use: ResourceUse, now: Date) -> SSHHost? {
-        ChatSelection(use: use, size: 0, now: now).rank(hosts, profiles: profiles).first { $0.score != nil }?.host
-    }
 }
 
 @MainActor

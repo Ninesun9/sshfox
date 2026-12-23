@@ -111,11 +111,10 @@ final class OpenSSHKeyInspectorTests: XCTestCase {
 
     // MARK: - Ed25519 参数
 
-    func testEd25519SeedDerivesPublicKey() throws {
-        let seed = try OpenSSHKeyInspector.ed25519Seed(fromOpenSSH: Keys.ed25519)
-        XCTAssertEqual(seed.count, 32)
-
-        let derived = try Curve25519.Signing.PrivateKey(rawRepresentation: seed).publicKey.rawRepresentation
+    func testEd25519AuthenticationKeyDerivesPublicKey() throws {
+        let key = try PrivateKeyAuthentication.ed25519Key(fromOpenSSH: Keys.ed25519)
+        XCTAssertEqual(key.rawRepresentation.count, 32)
+        let derived = key.publicKey.rawRepresentation
 
         var blob = try SSHBlob(base64: Keys.ed25519PublicBase64)
         XCTAssertEqual(try blob.readString(), "ssh-ed25519")

@@ -159,57 +159,56 @@ struct MessageBubbleView: View {
 
 // MARK: - 执行中反馈(工具在远端跑的时候)
 
-/// 呼应聊天软件"对方正在输入"的效果,只是这里对方在执行一个具体动作。
-/// `text` 直接复用 `AgentRuntime` 给审批卡片用的同一份 preview 文案
-/// (例如"读取 routes/auth.js"、"npm test"),不额外拼语法。
-struct ActivityIndicatorBubble: View {
-    let text: String
+/// 任务和总管共用，流式正文优先于工具执行提示。
+struct ChatProgressBubble: View {
+    let streamingText: String
+    let currentActivity: String?
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: ChatMetrics.avatarSpacing) {
-            AIAvatar()
-            HStack(spacing: 7) {
-                Text(text)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                dots
-            }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous)
-                    .fill(Color(.secondarySystemBackground))
-            )
-            Spacer(minLength: 44)
-        }
-    }
-
-    @ViewBuilder
-    private var dots: some View {
-        if reduceMotion {
-            staticDots
-        } else {
-            TimelineView(.animation) { context in
-                let t = context.date.timeIntervalSinceReferenceDate
-                HStack(spacing: 3) {
-                    ForEach(0..<3, id: \.self) { i in
-                        Circle()
-                            .frame(width: 5, height: 5)
-                            .foregroundStyle(.tertiary)
-                            .offset(y: CGFloat(sin(t * 4 + Double(i) * 0.6)) * -2.5)
+        if !streamingText.isEmpty || currentActivity != nil {
+            HStack(alignment: .bottom, spacing: ChatMetrics.avatarSpacing) {
+                AIAvatar()
+                Group {
+                    if !streamingText.isEmpty {
+                        Text(streamingText)
+                    } else if let activity = currentActivity {
+                        HStack(spacing: 7) {
+                            Text(activity)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if reduceMotion {
+                                dots()
+                            } else {
+                                TimelineView(.animation) { context in
+                                    dots(time: context.date.timeIntervalSinceReferenceDate)
+                                }
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous)
+                        .fill(Color(.secondarySystemBackground))
+                )
+                Spacer(minLength: 44)
             }
         }
     }
 
-    private var staticDots: some View {
+    private func dots(time: TimeInterval? = nil) -> some View {
         HStack(spacing: 3) {
-            ForEach(0..<3, id: \.self) { _ in
-                Circle().frame(width: 5, height: 5).foregroundStyle(.tertiary)
+            ForEach(0..<3, id: \.self) { i in
+                let offset = time.map { sin($0 * 4 + Double(i) * 0.6) * -2.5 } ?? 0
+                Circle()
+                    .frame(width: 5, height: 5)
+                    .foregroundStyle(.tertiary)
+                    .offset(y: CGFloat(offset))
             }
         }
     }

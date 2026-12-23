@@ -27,7 +27,7 @@ final class LocalShellSession: NSObject, PaneSession {
     func start() {
         let process = LocalProcess(delegate: self)
         self.process = process
-        let shell = Self.userShell()
+        let shell = LocalShell.loginShell(requirePOSIX: false)
         // argv[0] 以 `-` 开头是 Unix 约定的「登录 shell」标记:会读 ~/.zprofile 等,
         // PATH 里才有 Homebrew 之类。Terminal.app 也是这样启动的。
         let execName = "-" + (shell as NSString).lastPathComponent
@@ -52,28 +52,12 @@ final class LocalShellSession: NSObject, PaneSession {
 
     // MARK: - 环境
 
-    /// 登录 shell 路径:取账户数据库里登记的那个,而不是环境变量 `$SHELL`
-    /// (从 Xcode 或 launchd 启动时 `$SHELL` 不一定可靠)。
-    nonisolated static func userShell() -> String {
-        if let entry = getpwuid(getuid()), let shell = entry.pointee.pw_shell {
-            let path = String(cString: shell)
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
-        }
-        return "/bin/zsh"
-    }
-
-    /// 子进程环境:继承 App 的环境(保留 `SSH_AUTH_SOCK` 等,ssh/git 才能用钥匙串里的 agent),
-    /// 去掉调试器与 XPC 注入的变量,再覆盖终端相关的几项。
+    /// 仅交互式终端声明颜色与终端类型。
     nonisolated static func environment() -> [String] {
-        var env = ProcessInfo.processInfo.environment
-        for key in env.keys where key.hasPrefix("DYLD_") || key.hasPrefix("__XCODE")
-            || key.hasPrefix("XPC_") || key.hasPrefix("OS_ACTIVITY") || key == "NSUnbufferedIO" {
-            env.removeValue(forKey: key)
-        }
+        var env = LocalShell.environment()
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["TERM_PROGRAM"] = "SSHFox"
-        if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
         return env.map { "\($0.key)=\($0.value)" }
     }
 
@@ -145,10 +129,7 @@ extension LocalShellSession: TerminalViewDelegate {
     /// 拦它没有意义。SSH 窗格不同,见 `SSHTerminalSession`。
     nonisolated func clipboardCopy(source: TerminalView, content: Data) {
         guard let text = String(data: content, encoding: .utf8) else { return }
-        DispatchQueue.main.async {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        }
+        DispatchQueue.main.async { PlatformClipboard.copy(text) }
     }
 
     nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}

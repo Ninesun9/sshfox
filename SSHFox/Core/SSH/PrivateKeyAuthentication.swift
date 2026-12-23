@@ -29,6 +29,9 @@ import _CryptoExtras
 /// 所以这里用 swift-crypto 的 `_RSA.Signing` 重新实现一遍:同一把密钥,改用
 /// PKCS#1 v1.5 + SHA-256 签名,算法名报 `rsa-sha2-256`。
 enum PrivateKeyAuthentication {
+    static func ed25519Key(fromOpenSSH text: String) throws -> Curve25519.Signing.PrivateKey {
+        try Curve25519.Signing.PrivateKey(sshEd25519: Data(text.utf8))
+    }
 
     /// 私钥文本 → 认证方式。失败时抛 `SSHServiceError.invalidPrivateKey`,
     /// 文案要能直接展示给用户,告诉他下一步该干什么。
@@ -45,7 +48,7 @@ enum PrivateKeyAuthentication {
             case .openSSH(.ed25519):
                 // Ed25519 继续走 Citadel:它已经在用了、是被测过的路径,
                 // 而且它的 `sshEd25519` 入口带 `decryptionKey:`,将来支持 passphrase 时能直接用上。
-                let key = try Curve25519.Signing.PrivateKey(sshEd25519: Data(privateKeyText.utf8))
+                let key = try ed25519Key(fromOpenSSH: privateKeyText)
                 return .ed25519(username: username, privateKey: key)
 
             case .openSSH(.rsa):

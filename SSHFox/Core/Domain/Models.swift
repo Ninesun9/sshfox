@@ -144,6 +144,7 @@ struct TaskRecord: Codable, Identifiable, Hashable {
     /// 由另一个任务发邮件到工作区(`send_mail`)而建出来时,发信任务的 id。
     /// 这类任务**不自动开跑**:首封邮件躺在收件箱里,由用户点「交给 AI」才开始。
     var parentTaskID: UUID?
+    var displayTitle: String { title.isEmpty ? "新对话" : title }
     // 邮件主题可能直接成为任务名，所有锁屏通知统一隐藏它。
     var notificationTitle: String { parentTaskID == nil ? title : "邮件任务" }
     /// 收到的信自动交给 AI,不等用户点(有往来轮数与频率上限,见 `MailAutomation`)。默认关。

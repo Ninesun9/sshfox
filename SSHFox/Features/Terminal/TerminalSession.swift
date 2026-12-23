@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// 终端的持久会话:把远端 shell 装进服务器上的 `tmux` 会话里。
 ///
@@ -26,6 +27,43 @@ import Foundation
 /// 和改动之前的行为一致。**刻意不做连接前探测**——那要多一趟往返,
 /// 而这里一个 `if` 就解决了,还不会因为探测失败就误判成"不支持"。
 enum TerminalSession {
+    /// 两端共用 PTY 生命周期。先排队引导命令，后台按顺序接收字节，主线程只负责显示。
+    static func start(
+        service: SSHService,
+        inputs: (stream: AsyncStream<TerminalInput>, continuation: AsyncStream<TerminalInput>.Continuation),
+        bootstrap: String, endMessage: String,
+        onOutput: @escaping @MainActor @Sendable ([UInt8]) -> Void,
+        onDisconnect: @escaping @MainActor @Sendable (String) -> Void
+    ) -> Task<Void, Never> {
+        if !bootstrap.isEmpty { inputs.continuation.yield(.data(Data(bootstrap.utf8))) }
+        return Task {
+            let message: String
+            do {
+                try Task.checkCancellation()
+                // SSH 回调可能来自独立任务，不能只检查回调自身的取消状态。
+                let closed = OSAllocatedUnfairLock(initialState: false)
+                defer { closed.withLock { $0 = true } }
+                try await withTaskCancellationHandler {
+                    try await service.runTerminal(inputs: inputs.stream) { data in
+                        let bytes = [UInt8](data)
+                        await MainActor.run {
+                            if !Task.isCancelled, !closed.withLock({ $0 }) { onOutput(bytes) }
+                        }
+                    }
+                } onCancel: {
+                    closed.withLock { $0 = true }
+                }
+                message = endMessage
+            } catch is CancellationError {
+                return
+            } catch {
+                message = error.localizedDescription
+            }
+            await MainActor.run {
+                if !Task.isCancelled { onDisconnect(message) }
+            }
+        }
+    }
 
     /// 会话名。
     ///
@@ -77,5 +115,20 @@ enum TerminalSession {
             sessionName: name(workspaceID: workspace?.id),
             startDirectory: workspace?.remotePath
         )
+    }
+}
+
+/// SSH 终端输出由远端控制。两端采用相同的链接和 OSC 52 策略，本机终端单独处理。
+enum RemoteTerminalOutput {
+    static func webURL(_ link: String) -> URL? {
+        guard let url = URL(string: link), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        return url
+    }
+
+    static func copy(_ content: Data) {
+        guard TerminalPreferences.allowRemoteClipboardWrite,
+              let text = String(data: content, encoding: .utf8) else { return }
+        DispatchQueue.main.async { PlatformClipboard.copy(text) }
     }
 }

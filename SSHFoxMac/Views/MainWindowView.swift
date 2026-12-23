@@ -154,7 +154,7 @@ struct MainWindowView: View {
             Text(hostDeletionMessage(host))
         }
         .confirmationDialog(
-            "删除任务「\(pendingTaskDeletion.map(taskTitle) ?? "")」?",
+            "删除任务「\(pendingTaskDeletion?.displayTitle ?? "")」?",
             isPresented: Binding(
                 get: { pendingTaskDeletion != nil },
                 set: { if !$0 { pendingTaskDeletion = nil } }
@@ -219,7 +219,7 @@ struct MainWindowView: View {
             guard let task = db.tasks.first(where: { $0.id == taskID }) else { return ("AI 任务", "") }
             let ws = db.workspace(id: task.workspaceID)
             let host = ws.flatMap { db.host(id: $0.hostID) }
-            return (task.title.isEmpty ? "新对话" : task.title,
+            return (task.displayTitle,
                     [host?.name, ws?.remotePath].compactMap { $0 }.joined(separator: " · "))
         }
         guard let pane = workspace.panes[tab.focusedPaneID] else { return ("SSHFox", "") }
@@ -242,16 +242,8 @@ struct MainWindowView: View {
 
     private func hostDeletionMessage(_ host: SSHHost) -> String {
         let (workspaces, tasks) = hosts.dependents(of: host.id)
-        var parts = ["会同时从钥匙串删除保存的密码或私钥。"]
-        if workspaces > 0 || tasks > 0 {
-            parts.append("它的 \(workspaces) 个工作区、\(tasks) 个任务和对话记录会一并删除,不可恢复。")
-        }
-        parts.append("这台服务器的备忘会转为全局备忘。已打开的终端不受影响。")
-        return parts.joined()
-    }
-
-    private func taskTitle(_ task: TaskRecord) -> String {
-        task.title.isEmpty ? "新对话" : task.title
+        return AppState.hostDeletionMessage(workspaces: workspaces, tasks: tasks)
+            + "这台服务器的备忘会转为全局备忘。已打开的终端不受影响。"
     }
 }
 

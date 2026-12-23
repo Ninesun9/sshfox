@@ -17,6 +17,22 @@ final class AgentLaneTests: XCTestCase {
         SSHHost(name: "box", hostname: hostname, username: "dev")
     }
 
+    func testHostAndTaskWithSameIDRemainIndependent() async {
+        let manager = SSHSessionManager()
+        let box = host()
+        let shared = await manager.service(for: box, secret: "pw")
+        let files = await manager.fileService(for: box, secret: "pw")
+        let lane = await manager.agentService(for: box, secret: "pw", taskID: box.id)
+        XCTAssertTrue(shared === files)
+        XCTAssertFalse(shared === lane)
+        await manager.releaseAgentService(taskID: box.id)
+        let retained = await manager.service(for: box, secret: "pw")
+        XCTAssertTrue(retained === shared)
+        await manager.dropSession(hostID: box.id)
+        let cached = await manager.hasSession(hostID: box.id)
+        XCTAssertFalse(cached)
+    }
+
     func testSameTaskReusesItsLane() async {
         let manager = SSHSessionManager()
         let box = host()

@@ -190,8 +190,13 @@ final class ChatAttachmentModel: ObservableObject {
                 let reference = try await Self.upload(
                     source.url, name: initial.name, workspace: workspace, service: service,
                     scratch: self.scratch, reserved: self.reservedNames(excluding: id)
-                ) { bytes in
-                    Task { @MainActor [weak self] in self?.update(id) { $0.state = .uploading(done: bytes, total: size) } }
+                ) { [weak self] bytes in
+                    Task { @MainActor [weak self] in
+                        self?.update(id) { item in
+                            guard case .uploading = item.state else { return }
+                            item.state = .uploading(done: bytes, total: size)
+                        }
+                    }
                 }
                 self.update(id) {
                     $0.state = .ready(reference: reference)

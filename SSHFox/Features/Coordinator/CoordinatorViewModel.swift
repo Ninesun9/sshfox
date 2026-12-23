@@ -20,8 +20,7 @@ final class CoordinatorViewModel: ObservableObject {
     private var runtimeBuiltWith: (config: ModelConfiguration, apiKey: String)?
     private var eventTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
-    private var pendingDelta = ""
-    private var streamFlushTask: Task<Void, Never>?
+    private lazy var streamBuffer = ChatStreamBuffer { [weak self] in self?.streamingText += $0 }
 
     init(appState: AppState) {
         self.appState = appState
@@ -65,8 +64,7 @@ final class CoordinatorViewModel: ObservableObject {
 
     func stop() {
         discardRuntime()
-        flushPendingDelta()
-        cancelStreamFlush()
+        streamBuffer.flushPendingDelta()
         isRunning = false
         pendingApproval = nil
         currentActivity = nil
@@ -160,10 +158,9 @@ final class CoordinatorViewModel: ObservableObject {
     private func handle(_ event: AgentEvent) {
         switch event {
         case .assistantDelta(let chunk):
-            pendingDelta += chunk
-            scheduleStreamFlush()
+            streamBuffer.append(chunk)
         case .assistantMessage:
-            cancelStreamFlush()
+            streamBuffer.discard()
             streamingText = ""
         case .toolStarted(_, _, let preview):
             currentActivity = preview
@@ -180,8 +177,7 @@ final class CoordinatorViewModel: ObservableObject {
                 $0.tokensOut = ($0.tokensOut ?? 0) + completion
             }
         case .runFinished(_, let note):
-            flushPendingDelta()
-            cancelStreamFlush()
+            streamBuffer.flushPendingDelta()
             isRunning = false
             pendingApproval = nil
             currentActivity = nil
@@ -189,30 +185,5 @@ final class CoordinatorViewModel: ObservableObject {
         case .runError(let message):
             lastRunNote = message
         }
-    }
-
-    // MARK: - 流式节流(同 TaskChatViewModel,硬约束 5a)
-
-    private func scheduleStreamFlush() {
-        guard streamFlushTask == nil else { return }
-        streamFlushTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(50))
-            guard let self, !Task.isCancelled else { return }
-            self.streamFlushTask = nil
-            self.flushPendingDelta()
-            if !self.pendingDelta.isEmpty { self.scheduleStreamFlush() }
-        }
-    }
-
-    private func flushPendingDelta() {
-        guard !pendingDelta.isEmpty else { return }
-        streamingText += pendingDelta
-        pendingDelta = ""
-    }
-
-    private func cancelStreamFlush() {
-        streamFlushTask?.cancel()
-        streamFlushTask = nil
-        pendingDelta = ""
     }
 }

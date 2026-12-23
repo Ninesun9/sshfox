@@ -59,16 +59,10 @@ final class TaskRunHub {
 
     // MARK: - 查询
 
-    /// 当前被托管(有页面挂着或仍在跑)的任务。
-    var liveTaskIDs: Set<UUID> { Set(controllers.keys) }
-
     /// 某个任务正在等批准的工具名(给总管说「在等你批什么」,只用来换算动作类别)。
     func pendingApprovalTool(taskID: UUID) -> String? {
         controllers[taskID]?.pendingApproval?.toolName
     }
-
-    /// 正在跑或等审批的任务数。
-    var busyCount: Int { controllers.values.filter(\.isBusy).count }
 
     // MARK: - 内部
 

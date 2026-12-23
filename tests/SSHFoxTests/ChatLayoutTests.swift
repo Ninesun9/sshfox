@@ -7,6 +7,31 @@ import XCTest
 #endif
 
 final class ChatLayoutTests: XCTestCase {
+    @MainActor
+    func testStreamFlushAndDiscard() async {
+        var batches: [String] = []
+        let buffer = ChatStreamBuffer { batches.append($0) }
+        buffer.append("第一")
+        buffer.append("段")
+        XCTAssertTrue(batches.isEmpty)
+        buffer.flushPendingDelta()
+        buffer.flushPendingDelta()
+        buffer.append("已写入转录")
+        buffer.discard()
+        XCTAssertEqual(batches, ["第一段"])
+
+        let published = expectation(description: "独立对话按时刷新")
+        let other = ChatStreamBuffer { text in
+            XCTAssertFalse(Task.isCancelled, "定时刷新不应在已取消的任务中发布")
+            XCTAssertEqual(text, "新消息")
+            published.fulfill()
+        }
+        other.append("新")
+        other.append("消息")
+        await fulfillment(of: [published], timeout: 2)
+        XCTAssertEqual(batches, ["第一段"])
+    }
+
     // 固定在本地中午，避免深夜执行时「同一天」样本跨过午夜。
     private let anchor = Calendar.current.date(from: DateComponents(year: 2026, month: 6, day: 10, hour: 12))!
     private func msg(_ role: String, _ minutesFromNow: Double = 0, day dayOffset: Int = 0) -> ProviderMessage {

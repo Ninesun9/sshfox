@@ -267,7 +267,7 @@ private struct TaskTabLabel: View {
             Image(systemName: symbol)
                 .font(.system(size: 11))
                 .foregroundStyle(Color.accentColor)
-            Text(customTitle ?? specialTitle ?? task.map { $0.title.isEmpty ? "新对话" : $0.title } ?? "已删除的任务")
+            Text(customTitle ?? specialTitle ?? task?.displayTitle ?? "已删除的任务")
                 .lineLimit(1)
                 .truncationMode(.middle)
             // 隐藏标签页里的任务在等批准:不提示的话 AgentRuntime 会一直挂着,看起来像假死。

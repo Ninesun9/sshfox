@@ -86,7 +86,7 @@ final class LocalExecServiceTests: XCTestCase {
 
     func testLongOutputIsTruncated() async throws {
         let result = try await service.run("yes x | head -c 600000", cwd: nil, timeout: 20)
-        XCTAssertLessThan(result.output.utf8.count, LocalExecService.maxOutputBytes)
+        XCTAssertLessThan(result.output.utf8.count, CommandResult.maxOutputBytes)
         XCTAssertTrue(result.output.hasSuffix("[输出过长,已截断]"))
     }
 

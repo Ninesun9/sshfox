@@ -93,7 +93,7 @@ final class MemoStore: ObservableObject {
         if changed { save() }
     }
 
-    static func order(_ a: Memo, _ b: Memo) -> Bool {
+    nonisolated static func order(_ a: Memo, _ b: Memo) -> Bool {
         if a.pinned != b.pinned { return a.pinned }
         return a.updatedAt > b.updatedAt
     }

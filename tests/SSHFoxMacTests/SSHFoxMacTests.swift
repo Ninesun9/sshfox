@@ -225,7 +225,11 @@ final class LocalShellTests: XCTestCase {
     }
 
     func testEnvironmentDropsDebuggerVariablesAndSetsTerm() {
+        let base = LocalShell.environment()
+        for key in ["TERM", "COLORTERM", "TERM_PROGRAM"] { XCTAssertNil(base[key]) }
         let env = LocalShellSession.environment()
+        XCTAssertTrue(env.contains("TERM_PROGRAM=SSHFox"))
+        XCTAssertTrue(env.contains("COLORTERM=truecolor"))
         XCTAssertTrue(env.contains("TERM=xterm-256color"))
         XCTAssertFalse(env.contains { $0.hasPrefix("DYLD_") })
     }
@@ -246,7 +250,7 @@ final class KeychainOnMacTests: XCTestCase {
     }
 
     /// 老版本存在文件式钥匙串里的凭据:第一次读时搬进数据保护钥匙串,老条目随即删掉。
-    func testLegacyItemMigratesOnRead() throws {
+    func testLegacyItemMigratesOnRead() async {
         let service = "dev.ninesun.SSHFoxMac.tests.\(UUID().uuidString)"
         let store = KeychainStore(service: service)
         let key = "migrate-\(UUID().uuidString)"

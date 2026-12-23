@@ -122,6 +122,8 @@ private struct TaskListPage: View {
                 }
             }
 
+            // 删除时沿用显示顺序，避免删除前一项后索引发生偏移。
+            let sortedTasks = db.sortedTasks(attention: db.attentionTaskIDs)
             ForEach(sortedTasks) { task in
                 NavigationLink(value: task.id) {
                     TaskLocationRowView(task: task)
@@ -130,18 +132,6 @@ private struct TaskListPage: View {
             .onDelete { indexSet in
                 for index in indexSet { db.deleteTask(sortedTasks[index]) }
             }
-        }
-    }
-
-    /// 需要处理的排最前,其余按最近更新。
-    /// 「最近改过的」和「出问题的」是用户来这一页的两个理由,后者更急。
-    private var sortedTasks: [TaskRecord] {
-        let attention = Set(tasksNeedingAttention(in: db).map(\.id))
-        return db.tasks.sorted { lhs, rhs in
-            let lhsUrgent = attention.contains(lhs.id)
-            let rhsUrgent = attention.contains(rhs.id)
-            if lhsUrgent != rhsUrgent { return lhsUrgent }
-            return lhs.updatedAt > rhs.updatedAt
         }
     }
 }

@@ -1,6 +1,4 @@
 import SwiftUI
-import QuickLook
-import UniformTypeIdentifiers
 
 /// 服务器文件管理(SFTP):浏览目录、上传下载、新建/重命名/删除。
 ///
@@ -19,12 +17,7 @@ struct FileBrowserView: View {
     @StateObject private var model: FileBrowserModel
     private let start: FileBrowserModel.Start
 
-    @State private var importing = false
-    @State private var showingNewFolder = false
-    @State private var newFolderName = ""
-    @State private var renaming: RemoteFileEntry?
-    @State private var renameText = ""
-    @State private var deleting: RemoteFileEntry?
+    @State private var dialogs = FileDialogState()
     @State private var choosingSendDirectory: PendingSendChoice?
     private let appState: AppState
 
@@ -128,87 +121,9 @@ struct FileBrowserView: View {
             guard phase == .active else { return }
             Task { await model.refresh(silent: true) }
         }
-        .fileImporter(
-            isPresented: $importing,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls): model.upload(urls)
-            case .failure(let error): model.errorMessage = error.localizedDescription
-            }
-        }
-        .fileMover(
-            isPresented: .init(
-                get: { model.exportURL != nil },
-                set: { if !$0 { model.exportURL = nil } }
-            ),
-            file: model.exportURL
-        ) { result in
-            if case .failure(let error) = result {
-                model.errorMessage = "保存失败:\(error.localizedDescription)"
-            }
-            model.exportURL = nil
-        }
-        .quickLookPreview($model.previewURL)
-        .sheet(item: $model.exchange) { action in
-            FileExchangeSheet(model: model, action: action)
-        }.sheet(item: $model.editingFile) { entry in
-            RemoteTextEditor(model: model, entry: entry)
-        }
-        .sheet(item: $choosingSendDirectory) { choice in
-            SendDirectoryPicker(host: choice.target, appState: appState, fileName: choice.entry.name) { path in
-                model.send(choice.entry, to: choice.target, destination: .directory(path))
-            }
-        }
+        .modifier(FileBrowserSheets(model: model, appState: appState, choosing: $choosingSendDirectory))
         .localFileDrop { files in model.upload(files) }
-        .confirmationDialog(
-            uploadConflictTitle,
-            isPresented: .init(
-                get: { model.pendingUpload != nil },
-                set: { if !$0 { model.pendingUpload = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("替换") { model.resolvePendingUpload(.replace) }
-            Button("保留两者(自动改名)") { model.resolvePendingUpload(.keepBoth) }
-            Button("跳过同名文件") { model.resolvePendingUpload(.skip) }
-            Button("取消", role: .cancel) { model.pendingUpload = nil }
-        }
-        .alert("新建文件夹", isPresented: $showingNewFolder) {
-            TextField("名称", text: $newFolderName)
-            Button("创建") {
-                let name = newFolderName
-                Task { await model.createFolder(named: name) }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .alert(
-            "重命名",
-            isPresented: .init(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
-            presenting: renaming
-        ) { entry in
-            TextField("新名称", text: $renameText)
-            Button("确定") {
-                let name = renameText
-                Task { await model.rename(entry, to: name) }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .alert(
-            "删除「\(deleting?.name ?? "")」?",
-            isPresented: .init(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-            presenting: deleting
-        ) { entry in
-            Button("删除", role: .destructive) {
-                Task { await model.delete(entry) }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { entry in
-            Text(entry.isDirectory
-                 ? "只能删除空目录。服务器上的删除无法撤销。"
-                 : "文件会从服务器上直接删除,无法撤销。")
-        }
+        .modifier(FileOperationDialogs(model: model, dialogs: $dialogs))
     }
 
     private var title: String {
@@ -216,27 +131,19 @@ struct FileBrowserView: View {
         return path == "/" ? "/" : (path as NSString).lastPathComponent
     }
 
-    private var uploadConflictTitle: String {
-        guard let batch = model.pendingUpload else { return "" }
-        if batch.conflicts.count == 1 {
-            return "「\(batch.conflicts[0])」已存在"
-        }
-        return "\(batch.conflicts.count) 个文件已存在"
-    }
-
     // MARK: - 组件
 
     private var actionsMenu: some View {
         Menu {
             Button {
-                importing = true
+                dialogs.importing = true
             } label: {
                 Label("上传文件", systemImage: "square.and.arrow.up")
             }
             .disabled(model.path == nil)
             Button {
-                newFolderName = ""
-                showingNewFolder = true
+                dialogs.newFolderName = ""
+                dialogs.showingNewFolder = true
             } label: {
                 Label("新建文件夹", systemImage: "folder.badge.plus")
             }
@@ -328,13 +235,13 @@ struct FileBrowserView: View {
         .contextMenu { entryMenu(entry) }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                deleting = entry
+                dialogs.deleting = entry
             } label: {
                 Label("删除", systemImage: "trash")
             }
             Button {
-                renameText = entry.name
-                renaming = entry
+                dialogs.renameText = entry.name
+                dialogs.renaming = entry
             } label: {
                 Label("重命名", systemImage: "pencil")
             }
@@ -365,12 +272,7 @@ struct FileBrowserView: View {
             } label: {
                 Label("保存到…", systemImage: "square.and.arrow.down")
             }
-            SendToMenu(
-                targets: model.sendTargets,
-                chooseStorage: entry.kind == .file && entry.size != nil ? { model.exchange = .store(entry) } : nil,
-                send: { target, destination in model.send(entry, to: target, destination: destination) },
-                chooseDirectory: { target in choosingSendDirectory = PendingSendChoice(entry: entry, target: target) }
-            )
+            SendToMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
         }
         Button {
             PlatformClipboard.copy(entry.path)
@@ -378,13 +280,13 @@ struct FileBrowserView: View {
             Label("复制路径", systemImage: "doc.on.doc")
         }
         Button {
-            renameText = entry.name
-            renaming = entry
+            dialogs.renameText = entry.name
+            dialogs.renaming = entry
         } label: {
             Label("重命名", systemImage: "pencil")
         }
         Button(role: .destructive) {
-            deleting = entry
+            dialogs.deleting = entry
         } label: {
             Label("删除", systemImage: "trash")
         }
@@ -465,15 +367,18 @@ private struct TransferRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            if transfer.failure != nil {
+            switch transfer.action {
+            case .resume, .retry:
                 Button(transfer.paused ? "继续" : "重试", action: onRetry)
                     .buttonStyle(.borderless)
                     .font(.callout)
-            } else if transfer.canResume {
+            case .pause:
                 Button(action: onPause) { Image(systemName: "pause.circle") }
                     .buttonStyle(.borderless)
                     .disabled(transfer.paused)
                     .accessibilityLabel("暂停传输")
+            case nil:
+                EmptyView()
             }
             Button(action: onCancel) {
                 Image(systemName: "xmark.circle.fill")

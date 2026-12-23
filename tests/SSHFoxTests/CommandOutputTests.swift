@@ -13,6 +13,26 @@ final class CommandOutputTests: XCTestCase {
 
     private let marker = "__SSHFOX_EXIT_abc123:"
 
+    func testMultibyteOutputRespectsByteLimitIncludingNotice() {
+        let source = String(repeating: "中👩‍💻", count: 20_000)
+        let output = CommandResult.captured(source, exitCode: 0).output
+        let notice = "\n…[输出过长,已截断]"
+        XCTAssertLessThanOrEqual(output.utf8.count, CommandResult.maxOutputBytes)
+        XCTAssertTrue(output.hasSuffix(notice))
+        let prefix = String(output.dropLast(notice.count))
+        XCTAssertFalse(prefix.isEmpty)
+        XCTAssertTrue(source.hasPrefix(prefix))
+    }
+
+    func testOutputLimitAppliesAfterRemovingOneNewline() throws {
+        let text = String(repeating: "a", count: CommandResult.maxOutputBytes)
+        XCTAssertEqual(CommandResult.captured(text + "\n", exitCode: 0).output, text)
+        XCTAssertEqual(CommandResult.captured("a\n\n", exitCode: 0).output, "a\n")
+        let remote = try CitadelSSHService.parse(raw: text + "多\n\(marker)2__", marker: marker)
+        XCTAssertEqual(remote.exitCode, 2)
+        XCTAssertEqual(remote.output, String(text.prefix(text.count / 2)) + "\n…[输出过长,已截断]")
+    }
+
     func testParsesExitCodeAndStripsMarker() throws {
         let result = try CitadelSSHService.parse(raw: "hello\n\(marker)0__", marker: marker)
         XCTAssertEqual(result.output, "hello")

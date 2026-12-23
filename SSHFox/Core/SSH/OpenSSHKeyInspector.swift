@@ -143,14 +143,6 @@ enum OpenSSHKeyInspector {
     /// 调用前应当先用 `format(of:)` 确认是 `.openSSH(.rsa)`;传进来别的类型会抛 `.malformed`。
     static func rsaParameters(fromOpenSSH text: String) throws -> RSAParameters {
         var reader = try privateSection(of: text)
-
-        // 私钥段开头是两个 checkint。解密正确时两者相等;明文密钥必然相等。
-        let check1 = try reader.readUInt32()
-        let check2 = try reader.readUInt32()
-        guard check1 == check2 else {
-            throw InspectError.malformed("私钥校验位不匹配(checkint)。")
-        }
-
         let keyType = try reader.readString()
         guard keyType == "ssh-rsa" else {
             throw InspectError.malformed("期望 ssh-rsa,实际是 \(keyType)。")
@@ -175,13 +167,6 @@ enum OpenSSHKeyInspector {
     /// 调用前应当先用 `format(of:)` 确认是 `.openSSH(.ecdsa)`。
     static func ecdsaParameters(fromOpenSSH text: String) throws -> ECDSAParameters {
         var reader = try privateSection(of: text)
-
-        let check1 = try reader.readUInt32()
-        let check2 = try reader.readUInt32()
-        guard check1 == check2 else {
-            throw InspectError.malformed("私钥校验位不匹配(checkint)。")
-        }
-
         let keyType = try reader.readString()
         guard keyType.hasPrefix("ecdsa-sha2-") else {
             throw InspectError.malformed("期望 ecdsa-sha2-*,实际是 \(keyType)。")
@@ -210,32 +195,6 @@ enum OpenSSHKeyInspector {
         return ECDSAParameters(curve: curve, scalar: padded)
     }
 
-    /// 从 OpenSSH 容器里取出 Ed25519 的 32 字节私钥种子。
-    ///
-    /// OpenSSH 把 ed25519 私钥存成 64 字节的 `seed || publicKey`,而 CryptoKit 的
-    /// `Curve25519.Signing.PrivateKey(rawRepresentation:)` 只要前 32 字节的种子。
-    static func ed25519Seed(fromOpenSSH text: String) throws -> Data {
-        var reader = try privateSection(of: text)
-
-        let check1 = try reader.readUInt32()
-        let check2 = try reader.readUInt32()
-        guard check1 == check2 else {
-            throw InspectError.malformed("私钥校验位不匹配(checkint)。")
-        }
-
-        let keyType = try reader.readString()
-        guard keyType == "ssh-ed25519" else {
-            throw InspectError.malformed("期望 ssh-ed25519,实际是 \(keyType)。")
-        }
-
-        _ = try reader.readBytes()           // 公钥,32 字节
-        let secret = try reader.readBytes()  // seed || publicKey,64 字节
-        guard secret.count == 64 else {
-            throw InspectError.malformed("Ed25519 私钥应为 64 字节,实际 \(secret.count)。")
-        }
-        return Data(secret.prefix(32))
-    }
-
     // MARK: - OpenSSH 容器解析
 
     private enum Boundary {
@@ -247,37 +206,28 @@ enum OpenSSHKeyInspector {
 
     private static let magic = Array("openssh-key-v1\0".utf8)
 
-    /// 解出容器,定位到"公钥 blob 之后"的位置,并顺手读出密钥类型。
+    /// 识别类型只需公钥段，无需拆开私钥。
     private static func openSSHKeyType(of text: String) throws -> KeyType {
         var reader = try containerReader(of: text)
-        _ = try reader.readString()          // ciphername,已在 containerReader 里校验过
-        _ = try reader.readString()          // kdfname
-        _ = try reader.readBytes()           // kdfoptions
-        let numberOfKeys = try reader.readUInt32()
-        guard numberOfKeys == 1 else {
-            throw InspectError.malformed("容器里有 \(numberOfKeys) 把密钥,只支持 1 把。")
-        }
-
         // 公钥 blob:自身是一个 string,内部第一个字段就是算法名。
         var publicBlob = ByteReader(try reader.readBytes())
         return mapKeyType(try publicBlob.readString())
     }
 
-    /// 解出容器并返回**已定位到私钥段内部**的 reader。
+    /// 校验私钥段开头的两个 checkint，返回定位到算法名的读取器。
     private static func privateSection(of text: String) throws -> ByteReader {
         var reader = try containerReader(of: text)
-        _ = try reader.readString()          // ciphername
-        _ = try reader.readString()          // kdfname
-        _ = try reader.readBytes()           // kdfoptions
-        let numberOfKeys = try reader.readUInt32()
-        guard numberOfKeys == 1 else {
-            throw InspectError.malformed("容器里有 \(numberOfKeys) 把密钥,只支持 1 把。")
+        _ = try reader.readBytes()  // 跳过公钥
+        var payload = ByteReader(try reader.readBytes())
+        let check1 = try payload.readUInt32()
+        let check2 = try payload.readUInt32()
+        guard check1 == check2 else {
+            throw InspectError.malformed("私钥校验位不匹配(checkint)。")
         }
-        _ = try reader.readBytes()           // 公钥 blob,这里不需要
-        return ByteReader(try reader.readBytes())   // 私钥段
+        return payload
     }
 
-    /// base64 解码 + 校验 magic + 校验未加密。返回定位在 magic 之后的 reader。
+    /// 校验容器头，定位到唯一的公钥段。
     private static func containerReader(of text: String) throws -> ByteReader {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(Boundary.openSSHBegin), trimmed.hasSuffix(Boundary.openSSHEnd) else {
@@ -300,10 +250,15 @@ enum OpenSSHKeyInspector {
         }
 
         // 加密的私钥这里就挡掉。继续往下读只会读到密文,报出来的错会更难懂。
-        var probe = reader
-        let cipher = try probe.readString()
+        let cipher = try reader.readString()
         guard cipher == "none" else {
             throw InspectError.passphraseProtected
+        }
+        _ = try reader.readString()          // kdfname
+        _ = try reader.readBytes()           // kdfoptions
+        let numberOfKeys = try reader.readUInt32()
+        guard numberOfKeys == 1 else {
+            throw InspectError.malformed("容器里有 \(numberOfKeys) 把密钥,只支持 1 把。")
         }
         return reader
     }

@@ -75,17 +75,15 @@ final class TerminalWorkspace: ObservableObject {
     /// 打开某个工作区的终端(AI 任务页里的「打开终端」)。已经开着就直接切过去,
     /// 不再开第二个——它们会接到同一个 tmux 会话,两个窗格显示同一屏只会让人困惑。
     func openWorkspaceTerminal(hostID: UUID, workspaceID: UUID) {
-        let kind = TerminalPane.Kind.workspace(hostID: hostID, workspaceID: workspaceID)
-        if let existing = panes.values.first(where: { $0.kind == kind }) {
-            focus(paneID: existing.id)
-            return
-        }
-        openTab(with: makePane(kind).id)
+        openOrFocus(.workspace(hostID: hostID, workspaceID: workspaceID))
     }
 
     /// 接上服务器上一个已有的 tmux 会话(「运行中」看板)。已经开着就切过去。
     func openTmuxSession(hostID: UUID, session: String) {
-        let kind = TerminalPane.Kind.tmux(hostID: hostID, session: session)
+        openOrFocus(.tmux(hostID: hostID, session: session))
+    }
+
+    private func openOrFocus(_ kind: TerminalPane.Kind) {
         if let existing = panes.values.first(where: { $0.kind == kind }) {
             focus(paneID: existing.id)
             return
