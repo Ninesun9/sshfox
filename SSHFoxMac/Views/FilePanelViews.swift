@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 // 右侧面板的上两段:某台服务器的目录树 + 它的缓存文件夹。
 //
@@ -157,17 +156,23 @@ private struct FileRow: View {
     }
 }
 
-/// 段内的错误条:可关掉,不挡列表。
-private struct PanelErrorBar: View {
+private struct PanelMessageBar: View {
+    enum Kind { case error, status }
+
+    let kind: Kind
     @Binding var message: String?
 
     var body: some View {
         if let text = message {
             HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Text(text)
-                    .fixedSize(horizontal: false, vertical: true)
+                switch kind {
+                case .error:
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(text).fixedSize(horizontal: false, vertical: true)
+                case .status:
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer(minLength: 0)
                 Button { message = nil } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain)
@@ -176,65 +181,6 @@ private struct PanelErrorBar: View {
             .font(.system(size: 11))
             .padding(8)
             .background(Palette.raised)
-        }
-    }
-}
-
-/// 成功类提示(「已发送到 B」),可关掉。
-private struct PanelStatusBar: View {
-    @Binding var message: String?
-
-    var body: some View {
-        if let text = message {
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                Text(text)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                Button { message = nil } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Palette.textTertiary)
-            }
-            .font(.system(size: 11))
-            .padding(8)
-            .background(Palette.raised)
-        }
-    }
-}
-
-/// 面板里的「发送到另一台服务器」:包一层共用的 `SendToMenu`,选目录时交给段自己弹选择器。
-private struct PanelSendMenu: View {
-    @ObservedObject var model: FileBrowserModel
-    let entry: RemoteFileEntry
-    @Binding var choosing: PendingSendChoice?
-
-    var body: some View {
-        SendToMenu(
-            targets: model.sendTargets,
-            chooseStorage: entry.kind == .file && entry.size != nil ? { model.exchange = .store(entry) } : nil,
-            send: { target, destination in model.send(entry, to: target, destination: destination) },
-            chooseDirectory: { target in choosing = PendingSendChoice(entry: entry, target: target) }
-        )
-    }
-}
-
-/// 选目录发送的弹窗,两段共用。
-private struct SendDirectorySheet: ViewModifier {
-    @ObservedObject var model: FileBrowserModel
-    @Binding var choosing: PendingSendChoice?
-    @EnvironmentObject private var appState: AppState
-
-    func body(content: Content) -> some View {
-        content.sheet(item: $model.exchange) { action in
-            FileExchangeSheet(model: model, action: action)
-        }.sheet(item: $model.editingFile) { entry in
-            RemoteTextEditor(model: model, entry: entry)
-        }.sheet(item: $choosing) { choice in
-            SendDirectoryPicker(host: choice.target, appState: appState, fileName: choice.entry.name) { path in
-                model.send(choice.entry, to: choice.target, destination: .directory(path))
-            }
         }
     }
 }
@@ -259,17 +205,20 @@ private struct PanelTransferList: View {
                                 ProgressView(value: transfer.fraction ?? 0).controlSize(.mini)
                             }
                         }
-                        if transfer.failure != nil, transfer.retry != nil {
+                        switch transfer.action {
+                        case .resume, .retry:
                             Button { model.retry(transfer.id) } label: {
                                 Image(systemName: transfer.paused ? "play.fill" : "arrow.clockwise")
                             }
                             .buttonStyle(.hoverIcon)
                             .help(transfer.paused ? "继续" : "重试")
-                        } else if transfer.canResume {
+                        case .pause:
                             Button { model.pause(transfer.id) } label: { Image(systemName: "pause.fill") }
                                 .buttonStyle(.hoverIcon)
                                 .help("暂停传输")
                                 .disabled(transfer.paused)
+                        case nil:
+                            EmptyView()
                         }
                         Button { model.cancel(transfer.id) } label: { Image(systemName: "xmark") }
                             .buttonStyle(.hoverIcon)
@@ -306,6 +255,7 @@ private struct PanelHint: View {
 // MARK: - 目录树
 
 struct RemoteTreeSection: View {
+    @EnvironmentObject private var appState: AppState
     @ObservedObject var model: FileBrowserModel
     let onBrowseFiles: (FileBrowserModel.Start) -> Void
 
@@ -342,8 +292,8 @@ struct RemoteTreeSection: View {
                 .fixedSize()
             }
             Hairline()
-            PanelErrorBar(message: $model.errorMessage)
-            PanelStatusBar(message: $model.statusMessage)
+            PanelMessageBar(kind: .error, message: $model.errorMessage)
+            PanelMessageBar(kind: .status, message: $model.statusMessage)
 
             if model.path == nil {
                 if model.isLoading {
@@ -366,15 +316,7 @@ struct RemoteTreeSection: View {
             PanelTransferList(model: model)
         }
         .task { await model.start(.home) }
-        .modifier(SendDirectorySheet(model: model, choosing: $choosingSendDirectory))
-        .quickLookPreview($model.previewURL)
-        .fileMover(
-            isPresented: .init(get: { model.exportURL != nil }, set: { if !$0 { model.exportURL = nil } }),
-            file: model.exportURL
-        ) { result in
-            if case .failure(let error) = result { model.errorMessage = "保存失败:\(error.localizedDescription)" }
-            model.exportURL = nil
-        }
+        .modifier(FileBrowserSheets(model: model, appState: appState, choosing: $choosingSendDirectory))
     }
 
     private func treeRow(_ entry: RemoteFileEntry, depth: Int) -> some View {
@@ -401,7 +343,7 @@ struct RemoteTreeSection: View {
                 if entry.kind == .file { Button("编辑文本") { model.editingFile = entry } }
                 Button("预览") { model.download(entry, intent: .preview) }
                 Button("下载到…") { model.download(entry, intent: .export) }
-                PanelSendMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
+                SendToMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
             }
             Divider()
             Button("复制路径") { PlatformClipboard.copy(entry.path) }
@@ -475,13 +417,8 @@ struct CacheFolderPanelSection: View {
     let onBrowseFiles: (FileBrowserModel.Start) -> Void
     @EnvironmentObject private var appState: AppState
 
-    @State private var importing = false
     @State private var dropTargeted = false
-    @State private var showingNewFolder = false
-    @State private var newFolderName = ""
-    @State private var renaming: RemoteFileEntry?
-    @State private var renameText = ""
-    @State private var deleting: RemoteFileEntry?
+    @State private var dialogs = FileDialogState()
     @State private var choosingSendDirectory: PendingSendChoice?
 
     private var host: SSHHost { appState.database.host(id: model.host.id) ?? model.host }
@@ -494,7 +431,7 @@ struct CacheFolderPanelSection: View {
                         .buttonStyle(.hoverIcon)
                         .help("上一级")
                 }
-                Button { importing = true } label: { Image(systemName: "square.and.arrow.up") }
+                Button { dialogs.importing = true } label: { Image(systemName: "square.and.arrow.up") }
                     .buttonStyle(.hoverIcon)
                     .disabled(model.path == nil)
                     .help("上传文件(也可以直接拖进来)")
@@ -503,8 +440,8 @@ struct CacheFolderPanelSection: View {
                     .help("刷新")
                 Menu {
                     Button("新建文件夹") {
-                        newFolderName = ""
-                        showingNewFolder = true
+                        dialogs.newFolderName = ""
+                        dialogs.showingNewFolder = true
                     }
                     .disabled(model.path == nil)
                     Button("从其他主机取回…") { if let path = model.path { model.exchange = .collect(path) } }
@@ -517,8 +454,8 @@ struct CacheFolderPanelSection: View {
                 .fixedSize()
             }
             Hairline()
-            PanelErrorBar(message: $model.errorMessage)
-            PanelStatusBar(message: $model.statusMessage)
+            PanelMessageBar(kind: .error, message: $model.errorMessage)
+            PanelMessageBar(kind: .status, message: $model.statusMessage)
             content
             PanelTransferList(model: model)
         }
@@ -532,61 +469,8 @@ struct CacheFolderPanelSection: View {
         }
         .localFileDrop(isTargeted: $dropTargeted) { files in model.upload(files) }
         .task(id: host.cacheFolder) { await model.openCacheFolder() }
-        .modifier(SendDirectorySheet(model: model, choosing: $choosingSendDirectory))
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls): model.upload(urls)
-            case .failure(let error): model.errorMessage = error.localizedDescription
-            }
-        }
-        .quickLookPreview($model.previewURL)
-        .fileMover(
-            isPresented: .init(get: { model.exportURL != nil }, set: { if !$0 { model.exportURL = nil } }),
-            file: model.exportURL
-        ) { result in
-            if case .failure(let error) = result { model.errorMessage = "保存失败:\(error.localizedDescription)" }
-            model.exportURL = nil
-        }
-        .confirmationDialog(
-            conflictTitle,
-            isPresented: .init(get: { model.pendingUpload != nil }, set: { if !$0 { model.pendingUpload = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("替换") { model.resolvePendingUpload(.replace) }
-            Button("保留两者(自动改名)") { model.resolvePendingUpload(.keepBoth) }
-            Button("跳过同名文件") { model.resolvePendingUpload(.skip) }
-            Button("取消", role: .cancel) { model.pendingUpload = nil }
-        }
-        .alert("新建文件夹", isPresented: $showingNewFolder) {
-            TextField("名称", text: $newFolderName)
-            Button("创建") {
-                let name = newFolderName
-                Task { await model.createFolder(named: name) }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .alert(
-            "重命名",
-            isPresented: .init(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
-            presenting: renaming
-        ) { entry in
-            TextField("新名称", text: $renameText)
-            Button("确定") {
-                let name = renameText
-                Task { await model.rename(entry, to: name) }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .alert(
-            "删除「\(deleting?.name ?? "")」?",
-            isPresented: .init(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-            presenting: deleting
-        ) { entry in
-            Button("删除", role: .destructive) { Task { await model.delete(entry) } }
-            Button("取消", role: .cancel) {}
-        } message: { entry in
-            Text(entry.isDirectory ? "只能删除空目录。服务器上的删除无法撤销。" : "文件会从服务器上直接删除,无法撤销。")
-        }
+        .modifier(FileBrowserSheets(model: model, appState: appState, choosing: $choosingSendDirectory))
+        .modifier(FileOperationDialogs(model: model, dialogs: $dialogs))
     }
 
     @ViewBuilder
@@ -625,15 +509,15 @@ struct CacheFolderPanelSection: View {
                     if entry.kind == .file { Button("编辑文本") { model.editingFile = entry } }
                     Button("预览") { model.download(entry, intent: .preview) }
                     Button("下载到…") { model.download(entry, intent: .export) }
-                    PanelSendMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
+                    SendToMenu(model: model, entry: entry, choosing: $choosingSendDirectory)
                 }
                 Button("复制路径") { PlatformClipboard.copy(entry.path) }
                 Divider()
                 Button("重命名…") {
-                    renameText = entry.name
-                    renaming = entry
+                    dialogs.renameText = entry.name
+                    dialogs.renaming = entry
                 }
-                Button("删除…", role: .destructive) { deleting = entry }
+                Button("删除…", role: .destructive) { dialogs.deleting = entry }
             }
             .help(entry.path)
     }
@@ -642,10 +526,5 @@ struct CacheFolderPanelSection: View {
     private var canGoUp: Bool {
         guard let path = model.path, let root = model.cacheRealRoot else { return false }
         return path != root
-    }
-
-    private var conflictTitle: String {
-        guard let batch = model.pendingUpload else { return "" }
-        return batch.conflicts.count == 1 ? "「\(batch.conflicts[0])」已存在" : "\(batch.conflicts.count) 个文件已存在"
     }
 }

@@ -54,7 +54,7 @@ struct HostRunList: View {
                 RunListRow(
                     symbol: task.status == .waitingApproval ? "hand.raised.fill" : "sparkles",
                     tint: task.status.color,
-                    title: task.title.isEmpty ? "新对话" : task.title,
+                    title: task.displayTitle,
                     detail: task.status.displayName
                 ) { workspace.openTask(task.id) }
                 .help("AI 任务 · 单击打开")

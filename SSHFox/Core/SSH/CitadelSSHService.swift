@@ -7,8 +7,7 @@ import Crypto
 
 /// Citadel(SwiftNIO SSH)实现。
 ///
-/// ⚠️ 依赖 API 风险点(见 README_DEV):本文件是全工程唯一 import Citadel/NIOSSH 的地方,
-/// 若版本导致签名不匹配,只需要修这一个文件。
+/// Citadel 与 NIOSSH 的适配集中在此文件和 PrivateKeyAuthentication。
 ///
 /// Host Key 策略(TOFU):
 /// - 首次连接(无已存公钥):接受连接,随后读取远端 /etc/ssh/ssh_host_*.pub,
@@ -61,11 +60,9 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
     private let lock = NSLock()
 
     private static let exitMarkerPrefix = "__SSHFOX_EXIT_"
-    /// 模型能看到的输出上限(超出的部分截断)。
-    static let maxOutputBytes = 200_000
     /// 单次命令响应体的上限。
     ///
-    /// 整条输出是先全量进内存、之后才截断的(`parse` 只留 `maxOutputBytes`),
+    /// 整条输出是先全量进内存、之后才截断的(`parse` 按 `CommandResult.maxOutputBytes` 截断),
     /// 不给上限的话,一条 `cat 大日志` / `find /` 级别的命令就能把手机内存撑爆。
     /// 上限要远大于截断阈值,这样「输出偏大」仍然只是被截断,超过它才直接失败并提示缩小范围。
     static let maxExecResponseBytes = 8_000_000
@@ -588,24 +585,17 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
 
     /// 从合并输出尾部解析退出码。marker 带本次执行的随机 nonce。
     static func parse(raw: String, marker: String) throws -> CommandResult {
-        var output = raw
-        guard let markerRange = output.range(of: marker, options: .backwards) else {
+        guard let markerRange = raw.range(of: marker, options: .backwards) else {
             throw SSHServiceError.invalidCommandResponse(
                 "未收到退出状态，连接可能在命令完成前中断。"
             )
         }
-        let tail = output[markerRange.upperBound...]
+        let tail = raw[markerRange.upperBound...]
         let digits = tail.prefix { $0.isNumber }
         guard !digits.isEmpty, let exitCode = Int(digits) else {
             throw SSHServiceError.invalidCommandResponse("退出状态格式无效。")
         }
-        output = String(output[..<markerRange.lowerBound])
-        if output.hasSuffix("\n") { output.removeLast() }
-        if output.utf8.count > maxOutputBytes {
-            let prefix = String(output.prefix(maxOutputBytes / 2))
-            output = prefix + "\n…[输出过长,已截断]"
-        }
-        return CommandResult(output: output, exitCode: exitCode)
+        return .captured(String(raw[..<markerRange.lowerBound]), exitCode: exitCode)
     }
 
     func disconnect() async {
@@ -927,170 +917,6 @@ final class CitadelSSHService: SSHService, RemoteFileService, @unchecked Sendabl
     }
 }
 
-/// 按主机复用 SSH 连接;主机配置(含已信任公钥)或凭据变化时自动重建会话。
-actor SSHSessionManager {
-    nonisolated let jumpResolver: SSHRoute.Resolver?
-
-    init(jumpResolver: SSHRoute.Resolver? = nil) {
-        self.jumpResolver = jumpResolver
-    }
-
-    private var services: [UUID: CitadelSSHService] = [:]
-    /// 与 services 同步的凭据快照。secret 不在 SSHHost 里,必须单独比较,
-    /// 否则用户改密码后仍会复用持有旧 secret 的连接。
-    private var secrets: [UUID: String] = [:]
-    private var hostKeyHandler: ((UUID, [HostKeyUtil.ParsedKey]) -> Void)?
-    private var hostKeyFailureHandler: ((UUID, String) -> Void)?
-
-    func setHostKeyHandler(_ handler: @escaping (UUID, [HostKeyUtil.ParsedKey]) -> Void) {
-        hostKeyHandler = handler
-    }
-
-    func setHostKeyFailureHandler(_ handler: @escaping (UUID, String) -> Void) {
-        hostKeyFailureHandler = handler
-    }
-
-    #if os(macOS)
-    /// 「本机」(`SSHHost.local`)的执行与文件通道。无状态、不建连接,全 App 共用一个;
-    /// 每条命令各是一个进程,任务之间的超时互不牵连(5e 担心的问题在本机不存在)。
-    private let localService = LocalExecService()
-    #endif
-
-    func service(for host: SSHHost, secret: String) -> SSHService {
-        #if os(macOS)
-        if host.isLocal { return localService }
-        #endif
-        if let existing = services[host.id],
-           Self.sameEndpoint(existing.host, host),
-           secrets[host.id] == secret {
-            return existing
-        }
-        if let stale = services.removeValue(forKey: host.id) {
-            secrets.removeValue(forKey: host.id)
-            Task { await stale.disconnect() }
-        }
-        let failureHandler = hostKeyFailureHandler
-        let service = CitadelSSHService(
-            host: host,
-            secret: secret,
-            jumpResolver: jumpResolver,
-            onHostKeyCaptured: hostKeyHandler,
-            onHostKeyCaptureFailed: failureHandler
-        )
-        services[host.id] = service
-        secrets[host.id] = secret
-        return service
-    }
-
-    /// 两份主机记录是否指向同一个连接端点。
-    ///
-    /// ⚠️ 不能用 `SSHHost` 的整体相等。它是合成的 Hashable,指纹和 `lastConnectedAt`
-    /// 都参与比较,而首次连接采到指纹后数据库里的记录就变了:手里拿着旧快照的调用方
-    /// (指标轮询每 2 秒一次)和拿着新记录的调用方(终端)会来回互相顶掉对方的会话,
-    /// 表现为新主机的终端打开几秒就断。
-    ///
-    /// 指纹变化不需要在这里识别:重置指纹走 `dropSession`,
-    /// TOFU 采到的指纹由 service 自己记住(`capturedTrustedKeys`)。
-    static func sameEndpoint(_ a: SSHHost, _ b: SSHHost) -> Bool {
-        a.hostname == b.hostname
-            && a.port == b.port
-            && a.username == b.username
-            && a.authMethod == b.authMethod
-            && a.jumpHostID == b.jumpHostID
-    }
-
-    /// 当前持有活跃连接的主机。纯内存查询,不发任何网络请求。
-    func connectedHostIDs() -> Set<UUID> {
-        var result: Set<UUID> = []
-        #if os(macOS)
-        result.insert(SSHHost.localID)
-        #endif
-        for (id, service) in services where service.hasLiveConnection {
-            result.insert(id)
-        }
-        for lane in agentLanes.values where lane.service.hasLiveConnection {
-            result.insert(lane.service.host.id)
-        }
-        return result
-    }
-
-    /// 当前是否还缓存着这台主机的会话(按主机共享的那条,或任一任务专属通道)。
-    /// 纯内存查询:用来断言「删主机 / 改凭据之后旧连接确实被丢弃」。
-    func hasSession(hostID: UUID) -> Bool {
-        services[hostID] != nil || agentLanes.values.contains { $0.service.host.id == hostID }
-    }
-
-    // MARK: - 任务专属通道
-
-    /// 每个 AI 任务一条自己的 exec 通道(独立的 service),键是 taskID。
-    ///
-    /// 为什么不和按主机共享的那条合用:命令超时必须 `close()` exec 连接才能解除 NIO 阻塞
-    /// (硬约束 6)。任务能并行之后,A 的一条命令超时会把同主机上 B 正在跑的命令一起掐断,
-    /// B 拿到传输错误再丢一次连接——硬约束 5c 记录过的那种级联。各走各的连接就没有这个问题。
-    /// 见 docs/CONTROL_PLANE.md §2。
-    private struct AgentLane {
-        let service: CitadelSSHService
-        let secret: String
-    }
-    private var agentLanes: [UUID: AgentLane] = [:]
-
-    func agentService(for host: SSHHost, secret: String, taskID: UUID) -> SSHService {
-        #if os(macOS)
-        if host.isLocal { return localService }
-        #endif
-        if let lane = agentLanes[taskID],
-           lane.service.host.id == host.id,
-           Self.sameEndpoint(lane.service.host, host),
-           lane.secret == secret {
-            return lane.service
-        }
-        if let stale = agentLanes.removeValue(forKey: taskID) {
-            Task { await stale.service.disconnect() }
-        }
-        let service = CitadelSSHService(
-            host: host,
-            secret: secret,
-            jumpResolver: jumpResolver,
-            onHostKeyCaptured: hostKeyHandler,
-            onHostKeyCaptureFailed: hostKeyFailureHandler
-        )
-        agentLanes[taskID] = AgentLane(service: service, secret: secret)
-        return service
-    }
-
-    /// 任务控制器回收时调用,关掉它的专属连接。
-    func releaseAgentService(taskID: UUID) async {
-        if let lane = agentLanes.removeValue(forKey: taskID) {
-            await lane.service.disconnect()
-        }
-    }
-
-    /// 文件管理用的服务。与 AI / 终端共用同一个按主机缓存的 service(同样的凭据比对与失效规则),
-    /// 但内部走自己的第三条连接。
-    func fileService(for host: SSHHost, secret: String) -> RemoteFileService {
-        #if os(macOS)
-        if host.isLocal { return localService }
-        #endif
-        // `service(for:)` 只会造出 CitadelSSHService,这里的强转不会失败。
-        return service(for: host, secret: secret) as! CitadelSSHService
-    }
-
-    /// 凭据 / 指纹变更后调用(硬约束 4b)。任务专属通道同样持有旧 secret,一并断开并移出;
-    /// 任务控制器在下一次 send 前发现凭据变了会重建 runtime,经 `agentService` 拿到新通道
-    /// (见 `TaskChatViewModel.send`)。
-    func dropSession(hostID: UUID) async {
-        secrets.removeValue(forKey: hostID)
-        if let service = services.removeValue(forKey: hostID) {
-            await service.disconnect()
-        }
-        let stale = agentLanes.filter { $0.value.service.host.id == hostID }
-        for (taskID, lane) in stale {
-            agentLanes.removeValue(forKey: taskID)
-            await lane.service.disconnect()
-        }
-    }
-}
-
 // MARK: - Citadel 错误类型的协议实现
 
 /// 让 `ExecFailureClassifier` 认得出"命令以非零码退出"。
@@ -1362,6 +1188,7 @@ extension CitadelSSHService {
                 }
                 return
             }
+            let clientID = ObjectIdentifier(client)
             let listener = try await ServerBootstrap(group: client.eventLoop)
                 .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
                 .childChannelOption(ChannelOptions.autoRead, value: false)
@@ -1370,7 +1197,12 @@ extension CitadelSSHService {
                     let promise = local.eventLoop.makePromise(of: Void.self)
                     Task {
                         do {
-                            guard let address = local.remoteAddress else { throw SSHServiceError.notConnected }
+                            // 监听器只接受建立时的连接，不能在断线后自动借用新会话。
+                            guard let address = local.remoteAddress,
+                                  let client = self.lock.withLock({ self.execClient }),
+                                  ObjectIdentifier(client) == clientID else {
+                                throw SSHServiceError.notConnected
+                            }
                             let request = SSHChannelType.DirectTCPIP(targetHost: rule.destination,
                                 targetPort: rule.targetPort, originatorAddress: address)
                             _ = try await client.createDirectTCPIPChannel(using: request) { remote in

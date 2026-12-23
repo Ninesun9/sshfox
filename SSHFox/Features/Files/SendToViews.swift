@@ -3,15 +3,17 @@ import SwiftUI
 /// 右键菜单里的「发送到…」:每台服务器一个子菜单,落点可选缓存文件夹 / 家目录 / 任意目录。
 /// 文件页与 Mac 右侧面板共用。选「选择目录…」时由调用方弹 `SendDirectoryPicker`。
 struct SendToMenu: View {
-    let targets: [SSHHost]
-    let chooseStorage: (() -> Void)?
-    let send: (SSHHost, SendDestination) -> Void
-    let chooseDirectory: (SSHHost) -> Void
+    @ObservedObject var model: FileBrowserModel
+    let entry: RemoteFileEntry
+    @Binding var choosing: PendingSendChoice?
 
     var body: some View {
         Menu {
-            if let chooseStorage {
-                Button(action: chooseStorage) { Label("自动选存储…", systemImage: "externaldrive") }
+            let targets = model.sendTargets
+            if entry.kind == .file, entry.size != nil {
+                Button { model.exchange = .store(entry) } label: {
+                    Label("自动选存储…", systemImage: "externaldrive")
+                }
                 Divider()
             }
             if targets.isEmpty {
@@ -19,9 +21,9 @@ struct SendToMenu: View {
             }
             ForEach(targets) { target in
                 Menu(target.name) {
-                    Button("缓存文件夹") { send(target, .cacheFolder) }
-                    Button("家目录") { send(target, .home) }
-                    Button("选择目录…") { chooseDirectory(target) }
+                    Button("缓存文件夹") { model.send(entry, to: target, destination: .cacheFolder) }
+                    Button("家目录") { model.send(entry, to: target, destination: .home) }
+                    Button("选择目录…") { choosing = PendingSendChoice(entry: entry, target: target) }
                 }
             }
         } label: {

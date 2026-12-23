@@ -105,24 +105,7 @@ private struct TaskChatContentView: View {
                             }
                         }
 
-                        // 流式正文优先于"正在执行 X"——两者按设计不会同时非空
-                        // (文字回复和工具调用是同一轮里先后发生的两个阶段),
-                        // 这里的判断顺序只是个保险,不是真的会二选一。
-                        if !vm.streamingText.isEmpty {
-                            HStack(alignment: .bottom, spacing: ChatMetrics.avatarSpacing) {
-                                AIAvatar()
-                                Text(vm.streamingText)
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 9)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: ChatMetrics.bubbleLargeRadius, style: .continuous)
-                                            .fill(Color(.secondarySystemBackground))
-                                    )
-                                Spacer(minLength: 44)
-                            }
-                        } else if let activity = vm.currentActivity {
-                            ActivityIndicatorBubble(text: activity)
-                        }
+                        ChatProgressBubble(streamingText: vm.streamingText, currentActivity: vm.currentActivity)
 
                         if let approval = vm.pendingApproval {
                             ApprovalCardView(request: approval) { approved in

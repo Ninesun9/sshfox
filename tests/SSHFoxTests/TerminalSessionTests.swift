@@ -12,6 +12,57 @@ import XCTest
 /// 而且只在真机上才看得见。所以这里逐条钉死它的形状。
 final class TerminalSessionTests: XCTestCase {
 
+    @MainActor
+    func testCancelledSessionIgnoresOutputFromIndependentTask() async {
+        let started = AsyncStream<Void>.makeStream()
+        let run = TerminalSession.start(
+            service: EchoTerminal(started: started.continuation), inputs: AsyncStream.makeStream(),
+            bootstrap: "", endMessage: "结束",
+            onOutput: { _ in XCTFail("会话取消后仍收到输出") },
+            onDisconnect: { _ in XCTFail("会话取消后仍收到断线提示") }
+        )
+        var iterator = started.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        run.cancel()
+        await run.value
+    }
+
+    @MainActor
+    func testSharedTerminalQueuesResizeBeforeBootstrapAndReportsExit() async {
+        let inputs = AsyncStream<TerminalInput>.makeStream()
+        inputs.continuation.yield(.resize(columns: 80, rows: 24))
+        var events: [String] = []
+        let run = TerminalSession.start(
+            service: EchoTerminal(), inputs: inputs, bootstrap: "接入", endMessage: "结束",
+            onOutput: { events.append(String(decoding: $0, as: UTF8.self)) },
+            onDisconnect: { events.append($0) }
+        )
+        inputs.continuation.finish()
+        await run.value
+        XCTAssertEqual(events, ["80x24", "接入", "结束"])
+    }
+
+    @MainActor
+    func testTerminalCancellationDoesNotReportDisconnect() async {
+        let inputs = AsyncStream<TerminalInput>.makeStream()
+        let run = TerminalSession.start(
+            service: EchoTerminal(), inputs: inputs, bootstrap: "", endMessage: "结束",
+            onOutput: { _ in XCTFail("不应收到输出") },
+            onDisconnect: { _ in XCTFail("主动停止不应报断线") }
+        )
+        run.cancel()
+        await run.value
+    }
+
+    func testRemoteLinksOnlyAllowWebSchemes() {
+        for link in ["https://example.org", "HTTP://example.org"] {
+            XCTAssertEqual(RemoteTerminalOutput.webURL(link), URL(string: link))
+        }
+        for link in ["file:///tmp/log", "ssh://example.org", "custom:open", "/relative"] {
+            XCTAssertNil(RemoteTerminalOutput.webURL(link))
+        }
+    }
+
     // MARK: - 会话名
 
     func testWorkspaceSessionNameIsShortAndStable() {
@@ -111,4 +162,31 @@ final class TerminalSessionTests: XCTestCase {
             )
         )
     }
+}
+
+private final class EchoTerminal: SSHService {
+    let started: AsyncStream<Void>.Continuation?
+    init(started: AsyncStream<Void>.Continuation? = nil) { self.started = started }
+
+    func run(_ command: String, cwd: String?, timeout: TimeInterval) async throws -> CommandResult {
+        throw SSHServiceError.notConnected
+    }
+
+    func runTerminal(inputs: AsyncStream<TerminalInput>, onOutput: @escaping @Sendable (Data) async -> Void) async throws {
+        if let started {
+            started.yield(())
+            do { try await Task.sleep(for: .seconds(5)) } catch {
+                await Task.detached { await onOutput(Data("迟到".utf8)) }.value
+            }
+            return
+        }
+        for await input in inputs {
+            switch input {
+            case .resize(let columns, let rows): await onOutput(Data("\(columns)x\(rows)".utf8))
+            case .data(let data): await onOutput(data)
+            }
+        }
+    }
+
+    func disconnect() async {}
 }

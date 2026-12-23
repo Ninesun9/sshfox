@@ -2,6 +2,30 @@
 import Foundation
 import Darwin
 
+/// 本机终端与命令通道共用账户和环境设置。只有执行工具命令时才要求 POSIX shell。
+enum LocalShell {
+    static func loginShell(requirePOSIX: Bool) -> String {
+        guard let entry = getpwuid(getuid()), let raw = entry.pointee.pw_shell else { return "/bin/zsh" }
+        let path = String(cString: raw)
+        if requirePOSIX && !["zsh", "bash", "sh", "ksh", "dash"].contains((path as NSString).lastPathComponent) {
+            return "/bin/zsh"
+        }
+        return FileManager.default.isExecutableFile(atPath: path) ? path : "/bin/zsh"
+    }
+
+    /// 保留 SSH_AUTH_SOCK，清除调试器注入和父进程的终端变量。交互终端自行声明能力。
+    static func environment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        for key in env.keys where key.hasPrefix("DYLD_") || key.hasPrefix("__XCODE")
+            || key.hasPrefix("XPC_") || key.hasPrefix("OS_ACTIVITY") || key == "NSUnbufferedIO"
+            || key == "TERM" || key == "TERM_PROGRAM" || key == "COLORTERM" {
+            env.removeValue(forKey: key)
+        }
+        if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
+        return env
+    }
+}
+
 /// 「本机」的执行与文件通道:`SSHService` + `RemoteFileService` 的本地实现,AI 任务在这台 Mac 上跑。
 ///
 /// 只实现协议、不改上层:工具层拼的仍是同一套 shell 命令,`PathGuard` 的 `realpath` 校验、写保护、
@@ -19,8 +43,6 @@ import Darwin
 ///
 /// 这里不碰 Citadel,硬约束 1 说的「只有两个文件能 import Citadel」不受影响。
 final class LocalExecService: SSHService, RemoteFileService, @unchecked Sendable {
-    /// 与 `CitadelSSHService` 相同的截断上限,模型在两种主机上看到的输出规模一致。
-    static let maxOutputBytes = 200_000
     /// 读管道时最多攒这么多,再多的读出来就丢(仍要读,否则写端会阻塞)。
     static let captureLimit = 4_000_000
     static let drainGrace: TimeInterval = 2
@@ -29,9 +51,9 @@ final class LocalExecService: SSHService, RemoteFileService, @unchecked Sendable
 
     func run(_ command: String, cwd: String?, timeout: TimeInterval) async throws -> CommandResult {
         let run = try LocalCommandRun(
-            executable: Self.loginShell(),
+            executable: LocalShell.loginShell(requirePOSIX: true),
             arguments: ["-l", "-c", Self.wrap(command: command, cwd: cwd)],
-            environment: Self.environment(),
+            environment: LocalShell.environment(),
             directory: NSHomeDirectory()
         )
         let outcome = await withTaskCancellationHandler {
@@ -41,12 +63,7 @@ final class LocalExecService: SSHService, RemoteFileService, @unchecked Sendable
         }
         if Task.isCancelled || outcome.cancelled { throw CancellationError() }
         if outcome.timedOut { throw SSHServiceError.commandTimedOut(command) }
-        var output = String(decoding: outcome.output, as: UTF8.self)
-        if output.hasSuffix("\n") { output.removeLast() }
-        if output.utf8.count > Self.maxOutputBytes {
-            output = String(output.prefix(Self.maxOutputBytes / 2)) + "\n…[输出过长,已截断]"
-        }
-        return CommandResult(output: output, exitCode: outcome.exitCode)
+        return .captured(String(decoding: outcome.output, as: UTF8.self), exitCode: outcome.exitCode)
     }
 
     func runTerminal(
@@ -66,32 +83,6 @@ final class LocalExecService: SSHService, RemoteFileService, @unchecked Sendable
             return "cd \(shellQuoted(cwd)) && (\n\(command)\n) 2>&1"
         }
         return "(\n\(command)\n) 2>&1"
-    }
-
-    static let posixShells: Set<String> = ["zsh", "bash", "sh", "ksh", "dash"]
-
-    static func loginShell() -> String {
-        if let entry = getpwuid(getuid()), let raw = entry.pointee.pw_shell {
-            let path = String(cString: raw)
-            let name = (path as NSString).lastPathComponent
-            if posixShells.contains(name), FileManager.default.isExecutableFile(atPath: path) {
-                return path
-            }
-        }
-        return "/bin/zsh"
-    }
-
-    /// 继承 App 环境(保留 `SSH_AUTH_SOCK`,git 走 ssh 才认得钥匙串里的 agent),
-    /// 去掉调试器注入的变量;不设 TERM——和 SSH exec 一样是非终端环境,工具不会输出颜色码。
-    static func environment() -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        for key in env.keys where key.hasPrefix("DYLD_") || key.hasPrefix("__XCODE")
-            || key.hasPrefix("XPC_") || key.hasPrefix("OS_ACTIVITY") || key == "NSUnbufferedIO"
-            || key == "TERM" || key == "TERM_PROGRAM" || key == "COLORTERM" {
-            env.removeValue(forKey: key)
-        }
-        if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
-        return env
     }
 
     // MARK: - 文件

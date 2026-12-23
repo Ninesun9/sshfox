@@ -144,10 +144,9 @@ final class TaskNotifier: NSObject {
     /// 第一次发任务时调用(那时用户一定在前台,系统弹窗才有意义)。已经问过就什么都不做。
     func requestAuthorizationIfNeeded() {
         guard Self.isEnabled else { return }
-        let center = self.center
         center.getNotificationSettings { settings in
             guard settings.authorizationStatus == .notDetermined else { return }
-            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
     }
 

@@ -69,45 +69,32 @@ final class SSHTerminalSession: NSObject, PaneSession {
         )
         self.service = service
 
-        let (stream, continuation) = AsyncStream<TerminalInput>.makeStream()
-        inputs = continuation
+        let channel = AsyncStream<TerminalInput>.makeStream()
+        inputs = channel.continuation
         // 先报当前尺寸再发引导命令:重连时视图尺寸没变,SwiftTerm 不会再回调 sizeChanged,
         // 不主动报一次的话远端会停在默认的 80×24。AsyncStream 会缓冲,不用等 PTY 就绪。
         let terminal = terminalView.getTerminal()
         if terminal.cols > 0, terminal.rows > 0 {
-            continuation.yield(.resize(columns: terminal.cols, rows: terminal.rows))
+            channel.continuation.yield(.resize(columns: terminal.cols, rows: terminal.rows))
         }
         let bootstrap = TerminalSession.bootstrapCommand(sessionName: tmuxSession, startDirectory: startDirectory)
-        continuation.yield(.data(Data(bootstrap.utf8)))
-
         onStatus?(.starting)
         let label = "\(host.username)@\(host.hostname)"
         announcedRunning = false
-        runTask = Task { [weak self] in
-            do {
-                try await service.runTerminal(inputs: stream) { [weak self] data in
-                    let bytes = [UInt8](data)
-                    await MainActor.run {
-                        guard let self else { return }
-                        if !self.announcedRunning {
-                            self.announcedRunning = true
-                            self.onStatus?(.running)
-                            self.hosts.markConnected(hostID: self.hostID)
-                        }
-                        self.terminalView.feed(byteArray: bytes[...])
-                    }
+        runTask = TerminalSession.start(
+            service: service, inputs: channel, bootstrap: bootstrap,
+            endMessage: "与 \(label) 的会话已结束。",
+            onOutput: { [weak self] bytes in
+                guard let self else { return }
+                if !self.announcedRunning {
+                    self.announcedRunning = true
+                    self.onStatus?(.running)
+                    self.hosts.markConnected(hostID: self.hostID)
                 }
-                if !Task.isCancelled {
-                    self?.onStatus?(.ended("与 \(label) 的会话已结束。"))
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                if !Task.isCancelled {
-                    self?.onStatus?(.ended(error.localizedDescription))
-                }
-            }
-        }
+                self.terminalView.feed(byteArray: bytes[...])
+            },
+            onDisconnect: { [weak self] message in self?.onStatus?(.ended(message)) }
+        )
     }
 
     func stop() {
@@ -142,23 +129,14 @@ extension SSHTerminalSession: TerminalViewDelegate {
 
     /// 链接由远端输出决定,只放行 http/https:自定义 scheme 能直接拉起本机其它 App。
     nonisolated func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-        guard let url = URL(string: link),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https"
-        else { return }
+        guard let url = RemoteTerminalOutput.webURL(link) else { return }
         DispatchQueue.main.async { NSWorkspace.shared.open(url) }
     }
 
     /// OSC 52 是远端**单方面**发起的写剪贴板,用户无感知。连到一台被入侵的服务器,
     /// 一句 printf 就能把剪贴板换成恶意命令等你粘贴。默认关闭,与 iPhone 端一致。
     nonisolated func clipboardCopy(source: TerminalView, content: Data) {
-        guard TerminalPreferences.allowRemoteClipboardWrite,
-              let text = String(data: content, encoding: .utf8)
-        else { return }
-        DispatchQueue.main.async {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        }
+        RemoteTerminalOutput.copy(content)
     }
 
     nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}

@@ -96,11 +96,9 @@ final class ClipboardHistory: ObservableObject {
 
     /// 把一条历史放回系统剪贴板。
     func copy(_ entry: ClipboardEntry) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(entry.text, forType: .string)
+        PlatformClipboard.copy(entry.text)
         // 自己写的这次不算新记录,但要把它挪到最前。
-        lastChangeCount = pasteboard.changeCount
+        lastChangeCount = NSPasteboard.general.changeCount
         record(entry.text)
     }
 

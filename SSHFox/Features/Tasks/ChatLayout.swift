@@ -90,3 +90,41 @@ private extension String {
         split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 }
+
+/// 每个对话独立缓冲，最多每 50 毫秒发布一次，避免逐字重绘。
+@MainActor
+final class ChatStreamBuffer {
+    private var pendingDelta = ""
+    private var timer: Task<Void, Never>?
+    private let publish: (String) -> Void
+
+    init(publish: @escaping (String) -> Void) {
+        self.publish = publish
+    }
+
+    func append(_ chunk: String) {
+        pendingDelta += chunk
+        guard timer == nil else { return }
+        timer = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.timer = nil
+            self?.flushPendingDelta()
+        }
+    }
+
+    /// 停止或结束时立即交付尾段。先清空，避免发布回调中追加的文字被覆盖。
+    func flushPendingDelta() {
+        let delta = pendingDelta
+        discard()
+        if !delta.isEmpty { publish(delta) }
+    }
+
+    /// 完整消息已进入转录时，丢弃尚未展示的重复片段。
+    func discard() {
+        timer?.cancel()
+        timer = nil
+        pendingDelta = ""
+    }
+}

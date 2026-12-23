@@ -1,6 +1,5 @@
 import Foundation
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// 文件管理页的状态:当前目录、列表、进行中的传输。
 ///
@@ -12,50 +11,6 @@ final class FileBrowserModel: ObservableObject {
         case home
         case cache
         case path(String)
-    }
-
-    struct Transfer: Identifiable {
-        enum Direction { case upload, download }
-        let id = UUID()
-        let name: String
-        let direction: Direction
-        let total: UInt64?
-        var canResume = false
-        var paused = false
-        var done: UInt64 = 0
-        var task: Task<Void, Never>?
-        /// 失败原因。失败的传输留在列表里等用户重试或移除,不能一闪就没了——
-        /// 用户可能根本没看到那条红字,以为文件已经传上去了。
-        var failure: String?
-        /// 重新发起同一个传输(新开一条,旧的这条移除)。
-        var retry: (@MainActor () -> Void)?
-
-        var fraction: Double? {
-            guard let total, total > 0 else { return nil }
-            return min(1, Double(done) / Double(total))
-        }
-    }
-
-    /// 上传遇到同名文件时,等用户决定怎么办。
-    struct UploadBatch: Identifiable {
-        let id = UUID()
-        let files: [URL]
-        let conflicts: [String]
-        let destination: String
-    }
-
-    enum UploadConflictPolicy {
-        case replace
-        case keepBoth
-        case skip
-    }
-
-    /// 下载完之后做什么。
-    enum DownloadIntent {
-        /// 用 Quick Look 打开(iOS 上预览页自带分享按钮)。
-        case preview
-        /// 存到用户选的位置。
-        case export
     }
 
     let host: SSHHost
@@ -102,8 +57,6 @@ final class FileBrowserModel: ObservableObject {
         guard let path, let cacheRealRoot else { return false }
         return RemotePath.isInside(path, root: cacheRealRoot)
     }
-
-    var hasActiveTransfers: Bool { !transfers.isEmpty }
 
     /// 列某个目录但不切换当前目录——给目录树展开子节点用。失败时记下错误并返回 nil。
     func children(of directory: String) async -> [RemoteFileEntry]? {
@@ -295,7 +248,7 @@ final class FileBrowserModel: ObservableObject {
         _ initial: Transfer,
         retry: @escaping @MainActor () -> Void,
         work: @escaping (RemoteFileService, @escaping @Sendable (UInt64) -> Void) async throws -> Void,
-        onEnd: @escaping @MainActor (_ succeeded: Bool) -> Void
+        onEnd: @escaping @MainActor (_ succeeded: Bool) -> Void = { _ in }
     ) {
         var transfer = initial
         transfer.retry = retry
@@ -402,7 +355,7 @@ final class FileBrowserModel: ObservableObject {
 
     func pause(_ transferID: UUID) {
         guard let index = transfers.firstIndex(where: { $0.id == transferID }),
-              transfers[index].canResume, transfers[index].failure == nil else { return }
+              transfers[index].action == .pause, !transfers[index].paused else { return }
         transfers[index].paused = true
         transfers[index].task?.cancel()
     }
@@ -443,35 +396,31 @@ final class FileBrowserModel: ObservableObject {
 
     // MARK: - 增删改
 
-    func createFolder(named name: String) async {
-        guard let path else { return }
+    private func destination(for name: String, replacing entry: RemoteFileEntry? = nil) -> String? {
+        guard let path else { return nil }
         if let problem = RemotePath.nameProblem(name) {
             errorMessage = problem
-            return
+            return nil
         }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != entry?.name else { return nil }
+        return RemoteFileEntry.join(path, trimmed)
+    }
+
+    func createFolder(named name: String) async {
+        guard let target = destination(for: name) else { return }
         do {
-            try await fileService().createDirectory(RemoteFileEntry.join(path, trimmed))
+            try await fileService().createDirectory(target)
             await refresh()
-        } catch {
-            handle(error)
-        }
+        } catch { handle(error) }
     }
 
     func rename(_ entry: RemoteFileEntry, to newName: String) async {
-        guard let path else { return }
-        if let problem = RemotePath.nameProblem(newName) {
-            errorMessage = problem
-            return
-        }
-        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != entry.name else { return }
+        guard let target = destination(for: newName, replacing: entry) else { return }
         do {
-            try await fileService().rename(entry.path, to: RemoteFileEntry.join(path, trimmed))
+            try await fileService().rename(entry.path, to: target)
             await refresh()
-        } catch {
-            handle(error)
-        }
+        } catch { handle(error) }
     }
 
     func delete(_ entry: RemoteFileEntry) async {
@@ -540,17 +489,7 @@ extension FileBrowserModel {
             }
             self?.statusMessage = "已从「\(live.name)」取回到 \(RemoteFileEntry.join(directory, name))"
             if self?.path == directory { await self?.refresh(silent: true) }
-        } onEnd: { _ in }
-    }
-
-    nonisolated static func relayTotal(_ size: UInt64?) -> UInt64? {
-        guard let size, size <= UInt64.max / 2 else { return nil }
-        return size * 2
-    }
-
-    nonisolated static func relayProgress(_ size: UInt64?, _ uploading: Bool, _ bytes: UInt64) -> UInt64 {
-        guard uploading, let size, size <= UInt64.max - bytes else { return bytes }
-        return size + bytes
+        }
     }
 
     /// 把一个文件发到另一台服务器。
@@ -599,62 +538,6 @@ extension FileBrowserModel {
             await MainActor.run {
                 self?.statusMessage = "已发送到「\(live.name)」的\(label):\(name)"
             }
-        } onEnd: { _ in }
-    }
-
-    /// 中转的纯流程,只依赖两个 `RemoteFileService`,集成测试直接拿真服务器跑。
-    /// 返回对方那边实际用的文件名。本机临时副本无论成败都删掉。
-    nonisolated static func relay(
-        _ entry: RemoteFileEntry,
-        from source: RemoteFileService,
-        to destination: RemoteFileService,
-        directory: String,
-        createWith permissions: UInt32?,
-        scratch: URL,
-        progress: @escaping @Sendable (_ uploading: Bool, _ bytes: UInt64) -> Void
-    ) async throws -> String {
-        let folder = scratch.appendingPathComponent("relay-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let local = folder.appendingPathComponent("payload")
-        try await source.download(entry.path, to: local) { progress(false, $0) }
-        try Task.checkCancellation()
-        if entry.kind == .file, let expected = entry.size,
-           try local.resourceValues(forKeys: [.fileSizeKey]).fileSize.map({ UInt64($0) }) != expected {
-            throw RemoteFileError.operationFailed("文件大小已变化，请刷新后重试。")
         }
-        return try await RemoteUpload.uploadUnique(
-            local, name: entry.name, into: directory, service: destination, createWith: permissions
-        ) { progress(true, $0) }
-    }
-}
-
-// MARK: - 拖出到访达 / 文件
-
-extension FileBrowserModel {
-    /// 拖拽起点。文件在**放下时**才下载(`registerFileRepresentation` 的加载闭包),
-    /// 拖起来的那一刻不发任何请求——用户可能只是拖着看看又放回去。
-    /// 目录不支持拖出(SFTP 没有递归下载,一棵大目录树也不该在一次拖拽里拉下来)。
-    func dragItem(for entry: RemoteFileEntry) -> NSItemProvider {
-        let provider = NSItemProvider()
-        guard entry.kind == .file || entry.kind == .symlink else { return provider }
-        provider.suggestedName = entry.name
-        let type = UTType(filenameExtension: (entry.name as NSString).pathExtension) ?? .data
-        provider.registerFileRepresentation(
-            forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all
-        ) { [weak self] completion in
-            let progress = Progress(totalUnitCount: 1)
-            Task { @MainActor in
-                guard let self, let url = await self.fetch(entry) else {
-                    completion(nil, false, RemoteFileError.operationFailed("下载「\(entry.name)」失败"))
-                    return
-                }
-                progress.completedUnitCount = 1
-                // false = 不是原地打开,系统会把文件拷到放下的位置。
-                completion(url, false, nil)
-            }
-            return progress
-        }
-        return provider
     }
 }

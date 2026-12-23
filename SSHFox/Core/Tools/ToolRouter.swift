@@ -10,7 +10,7 @@ struct ToolContext {
     /// 后台 Job 启动后的回调。
     ///
     /// 工具层不认识数据库,也不该认识——它只知道"起了一个 Job",
-    /// 由构造 ToolContext 的那一层(TaskChatViewModel,它才知道 taskID)负责落库。
+    /// 由构造 ToolContext 的 TaskRuntimeConfiguration 负责落库。
     var onJobStarted: (@Sendable (JobLaunch) -> Void)?
     /// 能否启动新的后台 Job(Pro 权益,见 `Entitlements`)。
     /// 关掉时只撤 `start_background_job`:查询和终止已有 Job 永远可用,

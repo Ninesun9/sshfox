@@ -23,6 +23,51 @@ final class PersistenceTests: XCTestCase {
         AppDatabase(keychain: KeychainStore(service: "dev.ninesun.SSHFox.tests.\(UUID().uuidString)"))
     }
 
+    func testAttentionAndDeletionUseOneListSnapshot() throws {
+        try isolated { _ in
+            let db = database()
+            let workspace = UUID()
+            var first = TaskRecord(workspaceID: workspace, title: "等待审批")
+            first.status = .waitingApproval
+            let second = TaskRecord(workspaceID: workspace, title: "收件箱")
+            let third = TaskRecord(workspaceID: workspace, title: "普通任务")
+            [first, second, third].forEach { db.upsertTask($0) }
+            for id in [first.id, second.id, second.id, UUID()] {
+                db.deliverMail(TaskMail(fromTaskID: third.id, fromLabel: "发件人",
+                                        toTaskID: id, subject: "主题", body: "内容"))
+            }
+            let attention = db.attentionTaskIDs
+            XCTAssertEqual(attention, [first.id, second.id])
+            let rows = db.sortedTasks(attention: attention)
+            XCTAssertEqual(rows.last?.id, third.id)
+            for index in [0, 2] { db.deleteTask(rows[index]) }
+            XCTAssertEqual(db.tasks.map(\.id), [rows[1].id])
+        }
+    }
+
+    func testInboxIndexTracksDeliveryHandlingReloadAndDeletion() throws {
+        try isolated { _ in
+            let db = database()
+            let task = TaskRecord(workspaceID: UUID(), title: "")
+            XCTAssertEqual(task.displayTitle, "新对话")
+            db.upsertTask(task)
+            XCTAssertTrue(db.pendingMails(for: task.id).isEmpty)
+            let newer = TaskMail(fromTaskID: UUID(), fromLabel: "甲", toTaskID: task.id, subject: "新", body: "")
+            let older = TaskMail(fromTaskID: UUID(), fromLabel: "乙", toTaskID: task.id, subject: "旧", body: "",
+                                 sentAt: newer.sentAt.addingTimeInterval(-60))
+            db.deliverMail(newer)
+            XCTAssertEqual(db.attentionTaskIDs, [task.id])
+            db.deliverMail(older)
+            XCTAssertEqual(db.pendingMails(for: task.id), [older, newer])
+            db.markMailHandled(older.id, dismissed: false, automatic: true)
+            XCTAssertEqual(db.pendingMails(for: task.id), [newer])
+            let restored = database()
+            XCTAssertEqual(restored.pendingMails(for: task.id), [newer])
+            restored.deleteTask(task)
+            XCTAssertTrue(restored.pendingMails(for: task.id).isEmpty)
+        }
+    }
+
     func testMissingFileIsWritableAndDeletionIsIdempotent() throws {
         try isolated { _ in
             guard case .missing = JSONStore.loadResult([Int].self, from: "new.json") else { return XCTFail() }

@@ -60,6 +60,15 @@ enum SkillImporter {
         var body: String
         /// true = 经过模型蒸馏(而不是确定性 frontmatter 解析)。
         var distilled: Bool
+
+        init(displayPath: String, sourceURL: String, name: String, summary: String?, body: String, distilled: Bool) {
+            self.displayPath = displayPath
+            self.sourceURL = sourceURL
+            self.name = SkillCatalog.sanitizeWorkspaceMetadata(name, limit: SkillCatalog.maxSkillNameChars)
+            self.summary = SkillCatalog.sanitizeWorkspaceMetadata(summary ?? "", limit: SkillCatalog.maxSkillSummaryChars)
+            self.body = body
+            self.distilled = distilled
+        }
     }
 
     /// 解析用户粘贴的链接(纯逻辑,单测友好)。
@@ -140,14 +149,7 @@ enum SkillImporter {
             if let name = parsed.name, !name.isEmpty {
                 return ([Candidate(
                     displayPath: url.lastPathComponent, sourceURL: sourceURL,
-                    name: SkillCatalog.sanitizeWorkspaceMetadata(
-                        name,
-                        limit: SkillCatalog.maxSkillNameChars
-                    ),
-                    summary: SkillCatalog.sanitizeWorkspaceMetadata(
-                        parsed.summary ?? "",
-                        limit: SkillCatalog.maxSkillSummaryChars
-                    ),
+                    name: name, summary: parsed.summary,
                     body: parsed.body, distilled: false
                 )], [])
             }
@@ -199,14 +201,7 @@ enum SkillImporter {
                 ready.append(Candidate(
                     displayPath: entry.path,
                     sourceURL: "https://github.com/\(owner)/\(repo)/blob/\(branch)/\(entry.path)",
-                    name: SkillCatalog.sanitizeWorkspaceMetadata(
-                        name,
-                        limit: SkillCatalog.maxSkillNameChars
-                    ),
-                    summary: SkillCatalog.sanitizeWorkspaceMetadata(
-                        parsed.summary ?? "",
-                        limit: SkillCatalog.maxSkillSummaryChars
-                    ),
+                    name: name, summary: parsed.summary,
                     body: parsed.body.isEmpty ? text : parsed.body,
                     distilled: false
                 ))
@@ -268,14 +263,7 @@ enum SkillImporter {
         }
         return Candidate(
             displayPath: displayPath, sourceURL: sourceURL,
-            name: SkillCatalog.sanitizeWorkspaceMetadata(
-                name,
-                limit: SkillCatalog.maxSkillNameChars
-            ),
-            summary: SkillCatalog.sanitizeWorkspaceMetadata(
-                parsed.summary ?? "",
-                limit: SkillCatalog.maxSkillSummaryChars
-            ),
+            name: name, summary: parsed.summary,
             body: parsed.body, distilled: true
         )
     }

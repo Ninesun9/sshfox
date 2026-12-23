@@ -46,6 +46,8 @@ targets:
       - path: ../SSHFox/Features/Tasks/TaskChatView.swift
       # TaskChatChrome.swift 刻意不列:它是 iPhone 端的顶部摆放,Mac 的同名实现在 SSHFoxMac/Compat。
       - path: ../SSHFox/Features/Tasks/TaskChatViewModel.swift
+      - path: ../SSHFox/Features/Tasks/TaskRuntimeConfiguration.swift
+      - path: ../SSHFox/Features/Tasks/TaskSkillLoader.swift
       - path: ../SSHFox/Features/Tasks/TaskRunHub.swift
       # 「运行中」看板:内容组装与刷新模型 + 界面(Mac 上作为一个标签页打开)。
       - path: ../SSHFox/Features/Tasks/RunBoard.swift

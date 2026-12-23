@@ -59,7 +59,7 @@ final class SelectableTerminalView: TerminalView {
     @discardableResult
     func copySelectionToPasteboard() -> Bool {
         guard let text = getSelection(), !text.isEmpty else { return false }
-        UIPasteboard.general.string = text
+        PlatformClipboard.copy(text)
         return true
     }
 

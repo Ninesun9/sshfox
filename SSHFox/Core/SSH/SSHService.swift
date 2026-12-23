@@ -4,6 +4,25 @@ struct CommandResult: Sendable {
     let output: String
     let exitCode: Int
     var succeeded: Bool { exitCode == 0 }
+
+    /// 本机与 SSH 命令共用显示规则。传输层各自限制接收量。
+    static let maxOutputBytes = 200_000
+
+    static func captured(_ text: String, exitCode: Int) -> CommandResult {
+        var output = text
+        if output.hasSuffix("\n") { output.removeLast() }
+        if output.utf8.count > maxOutputBytes {
+            let notice = "\n…[输出过长,已截断]"
+            var remaining = maxOutputBytes - notice.utf8.count
+            // 保留原有字符数上限，同时按完整字符扣减 UTF-8 字节预算。
+            let prefix = output.prefix(maxOutputBytes / 2).prefix { character in
+                remaining -= character.utf8.count
+                return remaining >= 0
+            }
+            output = String(prefix) + notice
+        }
+        return CommandResult(output: output, exitCode: exitCode)
+    }
 }
 
 enum TerminalInput: Sendable {

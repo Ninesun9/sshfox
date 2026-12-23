@@ -14,6 +14,24 @@ final class HostDeletionTests: XCTestCase {
     private var originalDirectory: URL!
     private var tempDirectory: URL!
 
+    #if os(macOS)
+    func testSkillCacheDoesNotCrossWorkspaceRoots() async throws {
+        let app = AppState()
+        let loader = TaskSkillLoader()
+        let path = ".agents/skills/demo/SKILL.md"
+        for name in ["first", "second"] {
+            let root = tempDirectory.appendingPathComponent(name)
+            let file = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try name.write(to: file, atomically: true, encoding: .utf8)
+            let workspace = Workspace(hostID: SSHHost.localID, name: name, remotePath: root.path)
+            let result = await loader.load(taskKeys: ["ws:" + path], host: .local, workspace: workspace, appState: app)
+            XCTAssertNil(result.warning)
+            XCTAssertEqual(result.snippets.first?.body, name)
+        }
+    }
+    #endif
+
     override func setUpWithError() throws {
         originalDirectory = JSONStore.baseDirectory
         tempDirectory = URL(fileURLWithPath: NSTemporaryDirectory())

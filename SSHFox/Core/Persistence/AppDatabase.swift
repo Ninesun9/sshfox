@@ -53,7 +53,10 @@ final class AppDatabase: ObservableObject {
     /// 每台主机最后一次采集到的运行态(「运行中」看板用)。**最后已知**,不是实时的。
     @Published private(set) var probes: [UUID: ProbeSnapshot] = [:]
     /// 任务间邮件(`mail.json`)。新增文件,老用户读不到就是空数组。
-    @Published private(set) var mails: [TaskMail] = []
+    @Published private(set) var mails: [TaskMail] = [] {
+        didSet { pendingIndex = nil }
+    }
+    private var pendingIndex: [UUID: [TaskMail]]?
     /// 总管的设置与用量(`coordinator.json`)。
     @Published private(set) var coordinator = CoordinatorState()
 
@@ -282,20 +285,14 @@ final class AppDatabase: ObservableObject {
     // MARK: - Workspaces
 
     func upsertWorkspace(_ ws: Workspace) {
-        if let idx = workspaces.firstIndex(where: { $0.id == ws.id }) {
-            workspaces[idx] = ws
-        } else {
-            workspaces.append(ws)
-        }
+        workspaces.upsert(ws)
         persist(workspaces, to: "workspaces.json")
     }
 
     func deleteWorkspace(_ ws: Workspace) {
         workspaces.removeAll { $0.id == ws.id }
-        for task in tasks where task.workspaceID == ws.id {
-            deleteTranscript(task.id)
-        }
-        let removedTaskIDs = Set(tasks.filter { $0.workspaceID == ws.id }.map(\.id))
+        let removedTaskIDs = Set(tasks.lazy.filter { $0.workspaceID == ws.id }.map(\.id))
+        for id in removedTaskIDs { deleteTranscript(id) }
         tasks.removeAll { $0.workspaceID == ws.id }
         jobs.removeAll { $0.workspaceID == ws.id }
         removeMails(to: removedTaskIDs)
@@ -310,14 +307,26 @@ final class AppDatabase: ObservableObject {
 
     // MARK: - Tasks
 
+    /// 同一个任务即使有多封未读邮件或同时等审批，也只记一次。
+    var attentionTaskIDs: Set<UUID> {
+        let pending = pendingByTask
+        return Set(tasks.lazy.filter {
+            $0.status == .waitingApproval || $0.status == .failed || pending[$0.id] != nil
+        }.map(\.id))
+    }
+
+    func sortedTasks(attention: Set<UUID>) -> [TaskRecord] {
+        tasks.sorted { lhs, rhs in
+            let left = attention.contains(lhs.id)
+            let right = attention.contains(rhs.id)
+            return left != right ? left : lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
     func upsertTask(_ task: TaskRecord) {
         var task = task
         task.updatedAt = Date()
-        if let idx = tasks.firstIndex(where: { $0.id == task.id }) {
-            tasks[idx] = task
-        } else {
-            tasks.append(task)
-        }
+        tasks.upsert(task)
         persist(tasks, to: "tasks.json")
     }
 
@@ -334,10 +343,6 @@ final class AppDatabase: ObservableObject {
         }
     }
 
-    func updateTaskStatus(_ taskID: UUID, status: TaskStatus) {
-        updateTask(taskID) { $0.status = status }
-    }
-
     /// 以数据库里的**最新**记录为底,只改调用方关心的字段。
     ///
     /// 手里攥着任务副本的一方(典型是 `TaskChatViewModel`)不能整条 `upsertTask` 回来:
@@ -352,9 +357,18 @@ final class AppDatabase: ObservableObject {
 
     // MARK: - 任务间邮件
 
-    /// 收件箱里还没处理的信,旧的在前(先来先处理)。
+    /// 任务列表、角标和总管共享收件箱索引。邮件变更后首次查询才重建。
+    private var pendingByTask: [UUID: [TaskMail]] {
+        if let pendingIndex { return pendingIndex }
+        let grouped = Dictionary(grouping: mails.lazy.filter(\.isPending), by: \.toTaskID)
+            .mapValues { $0.sorted { $0.sentAt < $1.sentAt } }
+        pendingIndex = grouped
+        return grouped
+    }
+
+    /// 旧信在前，按到达顺序转交。
     func pendingMails(for taskID: UUID) -> [TaskMail] {
-        mails.filter { $0.toTaskID == taskID && $0.isPending }.sorted { $0.sentAt < $1.sentAt }
+        pendingByTask[taskID] ?? []
     }
 
     func mail(id: UUID) -> TaskMail? {
@@ -369,9 +383,11 @@ final class AppDatabase: ObservableObject {
     /// 交给 AI(`dismissed == false`)或忽略。`automatic`:自动转交,没经过用户的手。
     func markMailHandled(_ id: UUID, dismissed: Bool, automatic: Bool = false) {
         guard let index = mails.firstIndex(where: { $0.id == id }), mails[index].isPending else { return }
-        mails[index].handledAt = Date()
-        mails[index].dismissed = dismissed
-        if automatic { mails[index].autoDelivered = true }
+        var mail = mails[index]
+        mail.handledAt = Date()
+        mail.dismissed = dismissed
+        if automatic { mail.autoDelivered = true }
+        mails[index] = mail
         persist(mails, to: "mail.json")
     }
 
@@ -432,11 +448,7 @@ final class AppDatabase: ObservableObject {
 
     /// 登记一个刚启动的 Job。
     func recordJob(_ job: JobRecord) {
-        if let idx = jobs.firstIndex(where: { $0.id == job.id }) {
-            jobs[idx] = job
-        } else {
-            jobs.append(job)
-        }
+        jobs.upsert(job)
         persist(jobs, to: "jobs.json")
     }
 
@@ -555,11 +567,7 @@ final class AppDatabase: ObservableObject {
     func upsertLocalSkill(_ skill: LocalSkill) {
         var skill = skill
         skill.updatedAt = Date()
-        if let idx = localSkills.firstIndex(where: { $0.id == skill.id }) {
-            localSkills[idx] = skill
-        } else {
-            localSkills.append(skill)
-        }
+        localSkills.upsert(skill)
         persist(localSkills, to: "skills.json")
     }
 
@@ -567,8 +575,14 @@ final class AppDatabase: ObservableObject {
         localSkills.removeAll { $0.id == skill.id }
         persist(localSkills, to: "skills.json")
     }
+}
 
-    func localSkill(id: UUID) -> LocalSkill? {
-        localSkills.first { $0.id == id }
+private extension Array where Element: Identifiable {
+    mutating func upsert(_ item: Element) {
+        if let index = firstIndex(where: { $0.id == item.id }) {
+            self[index] = item
+        } else {
+            append(item)
+        }
     }
 }

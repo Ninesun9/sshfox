@@ -25,15 +25,12 @@ extension View {
 
 /// 对应 iOS 的 `UIKeyboardType`,Mac 上忽略。
 enum UIKeyboardType {
-    case `default`, URL, decimalPad, numberPad, asciiCapable, emailAddress
+    case URL
 }
 
 /// 对应 iOS 的 `TextInputAutocapitalization`。Mac 的文本框本来就不自动大写。
 struct TextInputAutocapitalization {
     static let never = TextInputAutocapitalization()
-    static let words = TextInputAutocapitalization()
-    static let sentences = TextInputAutocapitalization()
-    static let characters = TextInputAutocapitalization()
 }
 
 extension View {
@@ -58,12 +55,9 @@ extension NSColor {
 /// Mac 版暂不设门槛(`PurchaseManager.isPro` 在 macOS 上恒为 true),这个页面理论上不会出现。
 /// 留一个占位而不是把 iOS 的付费墙搬过来:Mac 版还没有内购商品,买了也没有东西可给。
 struct PaywallView: View {
-    var trigger: ProFeature?
     @Environment(\.dismiss) private var dismiss
 
-    init(trigger: ProFeature? = nil) {
-        self.trigger = trigger
-    }
+    init(trigger _: ProFeature? = nil) {}
 
     var body: some View {
         VStack(spacing: 12) {

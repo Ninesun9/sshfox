@@ -214,7 +214,8 @@ struct SidebarView: View {
             Button(action: onNewTask) { Image(systemName: "plus") }
                 .buttonStyle(HoverIconButtonStyle(size: 20)).help("在指定工作区新建任务")
         }
-        ForEach(sortedTasks) { task in
+        let attention = db.attentionTaskIDs
+        ForEach(db.sortedTasks(attention: attention)) { task in
             TaskRow(
                 task: task,
                 isSelected: currentItem == .task(task.id),
@@ -233,9 +234,9 @@ struct SidebarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(db.coordinator.displayName)
                         .font(.system(size: 13, weight: .medium))
-                    Text(attentionCount > 0 ? "\(attentionCount) 个任务需要你" : "问问全局进展")
+                    Text(attention.count > 0 ? "\(attention.count) 个任务需要你" : "问问全局进展")
                         .font(.system(size: 11))
-                        .foregroundStyle(attentionCount > 0 ? Color.caution : Palette.textTertiary)
+                        .foregroundStyle(attention.count > 0 ? Color.caution : Palette.textTertiary)
                         .lineLimit(1)
                 }
             }
@@ -309,19 +310,6 @@ struct SidebarView: View {
     }
 
     // MARK: - 数据
-
-    /// 需要处理的(等待批准 / 失败 / 收件箱有信)排在最前,其余按最近活动。与 iPhone 任务页一致。
-    private var sortedTasks: [TaskRecord] {
-        let urgent = Set(tasksNeedingAttention(in: db).map(\.id))
-        return db.tasks.sorted { a, b in
-            let aUrgent = urgent.contains(a.id)
-            let bUrgent = urgent.contains(b.id)
-            if aUrgent != bUrgent { return aUrgent }
-            return a.updatedAt > b.updatedAt
-        }
-    }
-
-    private var attentionCount: Int { tasksNeedingAttention(in: db).count }
 
     private func panes(of hostID: UUID) -> [TerminalPane] {
         workspace.panes.values.filter { $0.kind.hostID == hostID }
@@ -607,7 +595,7 @@ private struct TaskRow: View {
             IconTile(symbol: icon, color: tileColor)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
-                    Text(task.title.isEmpty ? "新对话" : task.title)
+                    Text(task.displayTitle)
                         .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -629,7 +617,7 @@ private struct TaskRow: View {
                             .help("收件箱里有 \(mail) 封信等你处理")
                         Text("·").foregroundStyle(Palette.textTertiary)
                     }
-                    Text(location)
+                    Text(taskLocationText(task, in: db))
                         .foregroundStyle(Palette.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -646,12 +634,6 @@ private struct TaskRow: View {
     /// 平时是中性的紫;需要关注时换成状态色,一眼能从列表里跳出来。
     private var tileColor: Color {
         isUrgentOrActive ? task.status.color : Palette.hostColors[2].opacity(0.85)
-    }
-
-    private var location: String {
-        guard let workspace = db.workspace(id: task.workspaceID) else { return "工作区已删除" }
-        let host = db.host(id: workspace.hostID)?.name ?? "未知服务器"
-        return "\(host) · \(workspace.name)"
     }
 
     private var icon: String {

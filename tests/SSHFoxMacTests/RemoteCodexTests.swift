@@ -163,10 +163,11 @@ extension RemoteCodexTests {
         var h = node.host
         h.hostPublicKeys = ["sample"]
         let profile = ResourceProfile(sample: node.sample)
-        XCTAssertEqual(ChatRoute.best([h],profiles:[h.id:profile],use:.compute,now:now),h)
+        let selection = ChatSelection(use: .compute, size: 0, now: now)
+        XCTAssertEqual(selection.rank([h], profiles: [h.id: profile]).first { $0.score != nil }?.host, h)
         var excluded = profile
         excluded.excluded = true
-        XCTAssertNil(ChatRoute.best([h],profiles:[h.id:excluded],use:.compute,now:now))
+        XCTAssertNil(selection.rank([h], profiles: [h.id: excluded]).first { $0.score != nil })
         var task = TaskRecord(workspaceID: node.workspace.id,title:"检查")
         task.lockedConnection = h
         let saved = try JSONEncoder().encode(task)

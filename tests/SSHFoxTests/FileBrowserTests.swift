@@ -7,6 +7,19 @@ import XCTest
 #endif
 
 final class FileBrowserTests: XCTestCase {
+    func testTransferActionsFollowState() {
+        var transfer = FileBrowserModel.Transfer(name: "文件", direction: .download, total: 10)
+        XCTAssertNil(transfer.action)
+        transfer.canResume = true
+        XCTAssertEqual(transfer.action, .pause)
+        transfer.failure = "传输失败"
+        XCTAssertNil(transfer.action)
+        transfer.retry = {}
+        XCTAssertEqual(transfer.action, .retry)
+        transfer.paused = true
+        XCTAssertEqual(transfer.action, .resume)
+    }
+
     func testEditorRejectsOversizedAndBinaryData() throws {
         XCTAssertThrowsError(try EditableFile.decode(Data(repeating: 65, count: EditableFile.limit + 1)))
         XCTAssertThrowsError(try EditableFile.decode(Data([0xff])))

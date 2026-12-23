@@ -104,7 +104,7 @@ private struct PairExchange: View {
                     if let invite {
                         Text(invite.code).font(.caption.monospaced()).textSelection(.enabled)
                         Button(copied ? "已复制本机公钥码" : "复制本机公钥码") {
-                            Self.copy(invite.code)
+                            PlatformClipboard.copy(invite.code)
                             copied = true
                         }.buttonStyle(.bordered)
                         Divider()
@@ -186,15 +186,6 @@ private struct PairExchange: View {
         guard !code.isEmpty else { return }
         do { candidate = try invite?.match(code) }
         catch { failure = error.localizedDescription }
-    }
-
-    private static func copy(_ text: String) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #else
-        UIPasteboard.general.string = text
-        #endif
     }
 
     #if os(iOS)

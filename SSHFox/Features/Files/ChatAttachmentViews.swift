@@ -44,7 +44,7 @@ struct ChatAttachmentButton: View {
             }
         }
         .photosPicker(isPresented: $pickingPhotos, selection: $photoSelection, maxSelectionCount: 10, matching: .images)
-        .onChange(of: photoSelection) { selection in
+        .onChange(of: photoSelection) { _, selection in
             guard !selection.isEmpty else { return }
             model.add(photos: selection)
             photoSelection = []
