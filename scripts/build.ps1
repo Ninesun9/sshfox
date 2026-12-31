@@ -21,6 +21,10 @@ try {
     New-Item -ItemType Directory -Path 'build' -Force | Out-Null
     New-Item -ItemType Directory -Path 'frontend\dist' -Force | Out-Null
     New-Item -ItemType File -Path 'frontend\dist\.gitkeep' -Force | Out-Null
+    # Wails only generates the native icon when the cached ICO is absent.
+    if (Test-Path -LiteralPath 'build\windows\icon.ico') {
+        Remove-Item -LiteralPath 'build\windows\icon.ico' -Force
+    }
     Copy-Item -LiteralPath 'resources\appicon.png' -Destination 'build\appicon.png' -Force
     if ($Dev) {
         & go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.4 dev

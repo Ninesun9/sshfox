@@ -6,6 +6,7 @@
 |---|---|
 | `SSHFoxMac/Views/MacStyle.swift` 的 Palette | `frontend/src/design.css`：canvas `#10141A`、chrome `#171B22`、raised `#222833`、7% 白色分隔线、低透明度选中态 |
 | `MacStyle.sidebarWidth` / `toolPanelWidth` | 248px 侧栏、300px 文件面板，窄窗面板收至 270px |
+| `AppIcon-Mac.appiconset` | Windows EXE、标题栏和任务栏使用 `resources/appicon.png` 的蓝色终端图标，页面内保留橙色线框狐狸。|
 | `DeskView.swift` 的 FoxBrand | `frontend/src/icons.js` 中按相同几何路径绘制的橙色线框狐狸 |
 | `SidebarView.swift` | 分段分类、紧凑导航、稳定主机配色、虚线空状态卡片、底部设置入口 |
 | `ChatHome.swift` | 居中品牌标识和标题、18px 圆角抬起卡片、卡片底部选择器及圆形操作按钮；输入区使用自然语言，底部默认自动选机，可切换模型或指定节点。命令与目录输入移入手动作业 |
