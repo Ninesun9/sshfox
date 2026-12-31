@@ -28,3 +28,21 @@ TestResults/
 coverage/
 *.coverage
 *.trx
+
+# Go / Wails / web
+build/
+frontend/node_modules/
+frontend/dist/*
+!frontend/dist/.gitkeep
+frontend/wailsjs/
+*.exe
+*.test
+
+# 本机身份、项目数据与构建工具状态
+hosts*.json
+*.dpapi
+*.pem
+*.key
+.env
+.env.*
+frontend/package.json.md5

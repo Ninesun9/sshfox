@@ -1,125 +1,57 @@
-# SSHFox Windows 路线图
+# Windows 开发路线图
 
-> M0 已经完成（仓库 + 文档骨架）。M1 开始动键盘。
+先读[产品设计与验收基准](PRODUCT.md)。优先验证单个企业项目的交付，再按需增加共享能力。
 
-## M0：基础设施就绪 ✅
+## 企业与项目
+- [x] 个人空间、企业多项目、企业专属与跨企业共享授权。
+- [x] 项目任务候选、手动作业、只读工具、日志和监控按范围过滤。
+- [x] 同一共享节点按项目目录保存作业，窗口内切换项目分别保留对话。
+- [x] 项目文件目录、多节点单向版本副本、仅导出授权、独立校验与恢复。
+- [x] 家庭 SSH 服务经单级中继接入，本机回环验证，真实网络待验收。
+- [ ] 自动快照、保留策略、独立索引恢复、断点续传。
+- [ ] 数据源和工具能力目录。按项目授权读取、处理、传输和交付，记录审批。
+- [ ] 本机执行器、持久化项目材料、来源与交付物，支持无服务器业务任务。
+- [ ] 用 GEO 周报验证公开资料复用、企业独立分析、来源审核和成本记录。
+- [ ] 用 FDE 项目验证客户环境内处理、受控导出和交付验收。
 
-- [x] `D:\code\SSHFOX\sshfoxwin\` 独立 git 仓库
-- [x] 目录结构（`src/SSHFox.Core`、`App`、`Tests`、`samples/shell`、`docs`）
-- [x] `.gitignore`
-- [x] `README.md` 装环境指南
-- [x] `docs/FEASIBILITY.md`（可行性调研）
-- [x] `docs/HARDWARE.md`（硬约束 C# 映射表，**每天写代码时翻**）
-- [x] `docs/ROADMAP.md`（本文件）
+## 当前基础
 
-## M1：SSH 试水（1 周）
+已有 Go + Wails 客户端、SSH 终端、SFTP、同密钥批量连接和多节点监控曲线。后台节点与终端分离，已接入 Windows 用户级自动接入授权和远端作业列表。待验收项目保留未勾选状态。
 
-**目标**：建空解决方案 + 写 `SshRunnerImpl` + 跑通真实 SSH 连接。
+## M1 一次接入，长期在线的资源池
 
-### 第 1-2 天：环境
+- [ ] 优先交付[新服务器接入向导](PRODUCT.md#新服务器接入体验)。输入地址、端口、账号与初始凭据，一次核对授权后自动部署公钥、独立验证、安装所需组件、登记节点和检测能力。
+- [ ] 新机接入后可直接运行测试任务。断网可续装，重试不重复写入，保留原登录方式，可撤销本次接入。
 
-- [ ] **用户**：装 VS 2022 Community 17.10+
-  - 工作负载：".NET 桌面开发" + "Windows App SDK C# 模板"
-- [ ] **用户**：装 .NET 8 SDK（`winget install Microsoft.DotNet.SDK.8`）
-- [ ] AI：建 `SSHFox.sln` + `src/SSHFox.Core`（`net8.0` class library）+ `src/SSHFox.Tests`（`net8.0` xUnit）
-- [ ] AI：在 `Directory.Build.props` 配 `LangVersion=latest`、`Nullable=enable`
-- [ ] AI：跑通空 xUnit（一个永远绿的 `Assert.True(true)`）
+- [x] 节点独立于终端，支持明确授权、安全凭据托管、撤销、后台保活和自动恢复。
+- [ ] 后台持续采样，展示健康状态和调度资格，单节点故障不阻塞其他节点。
+- [ ] 验收时关闭全部终端、离开监控页，确认仍能采集并向指定节点提交工作。
 
-### 第 3-4 天：SSH.NET 试水
+## M2 可接续的远端任务
 
-- [ ] AI：在 `SSHFox.Core` 装 `SSH.NET` 包
-- [ ] AI：建 `src/SSHFox.Core/Ssh/ISshRunner.cs` 接口（对应 iOS `SSHService` 协议）
-- [ ] AI：建 `src/SSHFox.Core/Ssh/SshRunnerImpl.cs` —— 调 SSH.NET 跑通**最简 exec**：
-  - 接收 `SSHHost`（地址/端口/用户名/auth method）+ `secret`（密码或私钥字符串）
-  - 提供 `Task<CommandResult> RunAsync(string command, string? cwd, TimeSpan timeout)`
-  - 处理 host key 校验（**TOFU 首次接受并捕获**）
-- [ ] AI：写一个控制台测试程序 `samples/SshSmoke/Program.cs`，读硬编码配置 → 跑 `echo hello && pwd` → 打 stdout + exitCode
-- [ ] AI：跑通
+- [x] 无需模型即可新建任务，指定节点、目录和命令，审批后启动独立后台作业。
+- [ ] 长期项目、工作区与任务归档。
+- [ ] 多任务看板支持日志、取消、退出码、产物核验和异常恢复。
+- [ ] 验收时退出客户端再重开，原作业继续运行或已经完成，能找回同一作业且没有重复执行。
 
-### 第 5 天：iOS 设计模式移植
+## M3 AI 总管
 
-- [ ] AI：建 `src/SSHFox.Core/Ssh/SshSessionManager.cs`，实现：
-  - **两条独立连接**（exec + terminal）
-  - **in-flight Task 共享**（`SemaphoreSlim` + 缓存 `Task<SshClient>`）
-  - **退出码 nonce 标记**（`__SSHFOX_EXIT_<nonce>:<code>__`）
-- [ ] AI：写 `src/SSHFox.Tests/Ssh/ConnectionSharingTests.cs`，覆盖：
-  - 两个并发 `RunAsync` 共享同一条 SSH 连接
-  - `Disconnect()` 取消 in-flight
-  - 退出码解析不混淆 nonce 不同的命令
+- [x] 任务首页支持本机多模型配置、流式对话、资源推荐、自动选机、手动限定节点与执行审批。
+- [ ] 补齐 @节点、持久工作区和对话历史。
+- [ ] 多个项目并行，按项目归档上下文和材料，报告前核验结果。
 
-### 第 6-7 天：shell 套件复核 + 集成测试
+## M4 自动调度
 
-- [ ] AI：把 iOS 的 `tests/shell/run_tests.sh` 复制到 `samples/shell/`
-- [ ] 用户：在 WSL / Git Bash 里跑 `samples/shell/run_tests.sh` 44 项
-- [ ] AI：写 `src/SSHFox.Tests/Ssh/SshRunnerIntegrationTests.cs`（**只在本机有 SSH 主机时才跑**，CI 跳过）
-- [ ] AI：写**进度报告**到 `docs/M1_REPORT.md`：哪些假设通过、哪些坑真实存在、哪些需要改设计
+- [ ] 按计算、下载、归档需求匹配环境与资源，解释候选，支持排队、预留、依赖和故障恢复。
+- [ ] 在授权范围内分发输入、并行执行并汇总产物。
 
-### M1 通过标准
+## M5 跨设备与长期运行
 
-- [ ] `dotnet test` 跑通（含集成测试）
-- [ ] 控制台 smoke 程序能从真实 SSH 主机拿到 `pwd` 输出 + exit code
-- [ ] iOS `CitadelSSHService.swift` 的 5 个关键设计模式在 C# 端全部有对应测试
+- [ ] 验证 Swift 任务格式兼容与跨设备接续，增加定时任务、通知。
+- [ ] 按实际需求评估轻量 Agent、多节点直传与弱网优化。
 
-**如果 M1 第 3 天卡死**（如 SSH.NET ED25519 私钥解析失败）→ 立即评估替换方案（libssh-net / 直接 P/Invoke libssh），不无限调试。
+每阶段交付可运行产物与[验证记录](VERIFICATION.md)，区分模拟测试和真实节点验收。
 
----
-
-## M2：核心安全逻辑（2 周）
-
-- [ ] PathGuard（C# 重写）+ 25 个 xUnit 测试
-- [ ] RemoteFile（C# 重写）+ 16 个 xUnit 测试
-- [ ] JobTools（C# 重写）+ 17 个 xUnit 测试
-- [ ] PolicyEngine（C# 重写）+ 21 条规则测试
-- [ ] StreamDecoder（C# 重写）+ 10 个 xUnit 测试
-- [ ] Domain Models（SSHHost / TaskRecord / JobRecord / ProviderMessage）
-- [ ] Persistence（JSON 存储 + DPAPI 加密 + 迁移）
-
-**M2 通过标准**：`dotnet test src/SSHFox.Core` 全绿，且**逐条对照 iOS 25+16+17+8+10 个测试**（断言内容相同）。
-
----
-
-## M3：模型层 + Agent（1 周）
-
-- [ ] OpenAI SSE HTTP 客户端
-- [ ] ModelProvider
-- [ ] AgentRuntime（多轮工具循环 + 上下文裁剪 + 修复 dangling tool calls）
-- [ ] SystemPrompt（含 Skills 注入与围栏）
-
----
-
-## M4：UI 骨架 + 4 页（2-3 周）
-
-- [ ] AppShell.xaml（NavigationView + Mica 背景）
-- [ ] ServerListView（首）—— **不发 SSH 请求**
-- [ ] ServerDetailView（含监控 2 秒轮询）
-- [ ] TaskListView + TaskChatView（**流式聊天，ItemsRepeater**）
-- [ ] SettingsView（DPAPI + Windows Hello）
-- [ ] SkillsView + SkillImportView
-- [ ] OnboardingView
-
----
-
-## M5：终端 + Diff（1 周）
-
-- [ ] Terminal 视图（ConPTY + 自渲染 / 用 EasyWindowsTerminalControl.WinUI）
-- [ ] DiffView（DiffPlex 算 + 自渲染）
-
----
-
-## M6：打包 + 打磨（1 周）
-
-- [ ] 自包含 unpackaged 单 exe
-- [ ] Inno Setup 安装器
-- [ ] 错误处理、动画、转场
-- [ ] CI（GitHub Actions：跑 core 测试 + Win 11 集成测试）
-
----
-
-## 不做（V1 之前）
-
-- ❌ 自建后端
-- ❌ 账户系统 / 云同步
-- ❌ 多人协作
-- ❌ 自带更新器
-- ❌ 终端高级功能（vi / tmux / kitty graphics）
-- ❌ ARM64 单独构建
+### 对话编排
+- [x] 在任务对话中选择只读工具、排序依赖、根据实测重新选路并汇报。
+- [ ] 跨窗口重启恢复编排进度、复用工具到更多任务类型。
