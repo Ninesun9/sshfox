@@ -194,7 +194,7 @@ func Start(t testing.TB) *Server {
 									s.fixtureID = id
 									s.mu.Unlock()
 									io.WriteString(channel, id+"\n")
-								case strings.Contains(cmd, "for id in *"):
+								case strings.Contains(cmd, "while IFS= read -r id"):
 									s.mu.Lock()
 									id := s.fixtureID
 									s.mu.Unlock()

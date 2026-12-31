@@ -15,7 +15,10 @@ var validJob = regexp.MustCompile("^[a-zA-Z0-9-]{1,64}$")
 func quoteDir(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 
 func (c *Client) jobRequest(parent context.Context, script, input string) (string, error) {
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	return c.requestWithin(parent, script, input, 15*time.Second)
+}
+func (c *Client) requestWithin(parent context.Context, script, input string, limit time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	type result struct {
 		value string
@@ -52,8 +55,11 @@ func (c *Client) jobRequest(parent context.Context, script, input string) (strin
 func launchScript(id, dir string) string {
 	return `set -eu
 umask 077
-command -v nohup >/dev/null
 cd ` + quoteDir(dir) + `
+if test -f "$HOME/.sshfox/bin/sshfox-node-v1"; then
+ exec "$HOME/.sshfox/bin/sshfox-node-v1" submit "${SSHFOX_SCOPE:-}" "` + id + `"
+fi
+command -v nohup >/dev/null
 d="$HOME/.sshfox/jobs/` + id + `"
 mkdir -p "$HOME/.sshfox/jobs"
 mkdir "$d"
@@ -78,7 +84,7 @@ func (c *Client) LaunchJob(ctx context.Context, project, dir, cmd string) (strin
 		return "", errors.New("需要绝对工作目录和有效的 Shell 命令")
 	}
 	id := domain.NewID()
-	out, e := c.jobRequest(ctx, scopedScript(project, launchScript(id, dir)), cmd+"\n")
+	out, e := c.jobRequest(ctx, scopedScript(project, "SSHFOX_SCOPE="+quoteDir(project)+"\n"+launchScript(id, dir)), cmd+"\n")
 	if e != nil || strings.TrimSpace(out) != id {
 		return "", fmt.Errorf("未确认作业 %s，请核对目录与权限并刷新记录，勿重复提交", id)
 	}
@@ -86,7 +92,7 @@ func (c *Client) LaunchJob(ctx context.Context, project, dir, cmd string) (strin
 }
 
 const listScript = `cd "$HOME/.sshfox/jobs" 2>/dev/null || exit 0
-for id in *; do
+ls -1t | head -n 90 | while IFS= read -r id; do
  test -d "$id" || continue
  case "$id" in *[!A-Za-z0-9-]*) continue;; esac
  d="./$id"
@@ -99,7 +105,7 @@ for id in *; do
   case "$pid" in ''|0|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null && status=running;; esac
  fi
  echo "$id $status"
-done | tail -n 90`
+done`
 
 func (c *Client) ListJobs(ctx context.Context, project string) (map[string]string, error) {
 	out, err := c.jobRequest(ctx, scopedScript(project, listScript), "")

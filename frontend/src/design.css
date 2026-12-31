@@ -82,7 +82,12 @@
 .ledger p{color:var(--secondary);font-size:12px}
 .job-row{width:100%;border:0;border-top:1px solid var(--line);background:none;border-radius:0;text-align:left}
 .job-row code{margin-right:auto;color:var(--secondary)}
-.job-row span{color:#51d7bc}
+#job-filter{margin-right:auto;font-size:11px;padding:3px 6px;width:auto}
+.job-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.job-row span{color:var(--secondary);flex:none}
+.job-row.running span{color:#51d7bc}
+.job-row.failed span{color:#ff837d}
+.job-row.unknown span{color:#efbc68}
 #job-log{width:710px}
 #output,#confirm-text{max-height:52vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 #output{background:var(--canvas);padding:15px;border-radius:8px}
@@ -135,3 +140,16 @@
 .data-check{padding:8px 10px;background:var(--raised);border-radius:6px;margin:0}
 .data-check input{width:auto;margin:0}
 #data-status{color:var(--primary)}
+
+.fleet-switch{display:flex;gap:6px;align-items:center;cursor:pointer}
+.fleet-switch input{accent-color:var(--accent);width:14px;height:14px;margin:0}
+#fleet-panel{width:100%;margin-top:16px;max-height:175px;overflow:auto;flex-shrink:0}
+#fleet-status{font-size:11px;color:var(--secondary);cursor:help}
+#fleet-panel:not([hidden])+.ledger{margin-top:12px}
+.connection-card-footer [hidden],#fleet-panel[hidden]{display:none!important}
+
+.fleet-plan{display:flex;gap:8px;align-items:center;margin:3px 0 8px;flex-wrap:wrap}
+.fleet-plan input,.fleet-plan select,.fleet-plan button{font-size:11px;padding:4px 8px;width:auto}
+.fleet-plan [hidden],#fleet-stop[hidden]{display:none!important}
+#fleet-example{margin-left:auto}
+#fleet-panel{max-height:220px}

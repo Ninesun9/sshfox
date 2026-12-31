@@ -46,3 +46,9 @@ hosts*.json
 .env
 .env.*
 frontend/package.json.md5
+
+# 节点注册和总管本机配置
+controller.id
+*.seed
+model.json
+model.json.before-*

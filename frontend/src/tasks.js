@@ -1,3 +1,5 @@
+import {bindFleet} from './fleet.js';
+import {jobBoard,filters} from './jobBoard.js';
 import {workflow,orchestrate,readOnlyPlan} from './orchestration.js';
 import {supervise,alternatives} from './feedback.js';
 import {models} from './models';
@@ -16,12 +18,13 @@ export const taskHome = `
     <button id="submit-job" class="connect-arrow primary" title="发送需求" aria-label="发送需求">${icon('arrow')}</button>
    </div>
  </div>
- <button id="stop-review" hidden>停止跟踪与重试（远端作业继续）</button><div class="home-meta"><span id="capacity"></span><span>AI 总管 · 执行前核对</span></div>
+ <button id="stop-review" hidden>停止跟踪与重试（远端作业继续）</button><div class="home-meta"><span id="capacity"></span><label class="fleet-switch"><input type="checkbox" id="fleet-mode">常驻总管 · 离线执行</label></div>
  <div class="home-shortcuts"><button id="check-pool">查看可用算力</button><button id="welcome-add">${icon('plus')}添加节点</button><button id="manual">手动作业</button><button id="find-host" hidden>${icon('server')}管理节点</button><button id="show-files">${icon('grid')}资源监控</button></div>
- <div class="ledger"><div class="ledger-head"><strong>远端任务</strong><button id="sync-jobs">刷新状态</button></div><div id="job-list"></div></div>
+ <section id="fleet-panel" hidden><div class="ledger-head"><strong>总管任务</strong><span id="fleet-status"></span><button id="fleet-refresh">刷新</button></div><div class="fleet-plan"><select aria-label="执行频率" id="fleet-frequency"><option value="now">立即执行</option><option value="once">定时一次</option><option value="weekly">每周一次</option></select><input id="fleet-at" type="datetime-local" hidden aria-label="首次执行时间"><button id="fleet-example">GEO 周报示例</button></div><div id="fleet-list"></div></section>
+ <div class="ledger"><div class="ledger-head"><strong>远端任务</strong><select id="job-filter" aria-label="按作业状态筛选"></select><button id="sync-jobs">刷新状态</button></div><div id="job-list"></div></div>
 </div>
 <dialog id="manual-dialog"><h2>手动作业</h2><label>执行节点<select id="manual-node"></select></label><label>工作目录<input id="cwd" placeholder="/srv/project"></label><label>Shell 命令<textarea id="manual-command" rows="4"></textarea></label><p id="manual-error" class="form-error"></p><div class="dialog-actions"><button data-close="manual-dialog">取消</button><button class="primary" id="manual-submit">核对作业</button></div></dialog>
-<dialog id="job-log"><h2 id="log-title"></h2><pre id="output"></pre><div class="dialog-actions"><button id="log-reload">刷新日志</button><button data-close="job-log">关闭</button></div></dialog>`;
+<dialog id="job-log"><h2 id="log-title"></h2><pre id="output"></pre><div class="dialog-actions"><button id="fleet-stop" hidden>取消计划</button><button id="log-reload">刷新日志</button><button data-close="job-log">关闭</button></div></dialog>`;
 
 export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) {
  const api=backend&&{...backend};
@@ -31,7 +34,8 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
  let current;
  function switchProject(){
    if(current!==undefined)conversations.set(current,{turns:history.splice(0),bubbles:[...chat.children],draft:input.value,model:choice.value});
-   current=state.project;
+   current=state.project;fleet.reset();
+   selected='all';
    records=new Map();loading=new Set();logTicket++;reset();
    const saved=conversations.get(current);
    if(saved&&choice.value===saved.model){
@@ -41,9 +45,12 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
  }
  function lock(value){
    busy=value;
-   for(const id of ['project','edit-project','new-project','manual','submit-job','model-choice'])$(id).disabled=value;
+   for(const id of ['project','edit-project','new-project','manual','submit-job','model-choice','fleet-mode','fleet-frequency','fleet-at','fleet-example'])$(id).disabled=value;
  }
- const labels={running:'运行中',done:'已完成 · 0',unknown:'状态待核实'};
+ let selected='all';
+ const filter=$('job-filter');
+ for(const key of Object.keys(filters)) filter.add(new Option(filters[key],key));
+ filter.onchange=()=>{selected=filter.value; render();};
  let busy=false,logTicket=0;
  const target=$('target');
  const online=h=>state.nodes[h.id]?.online;
@@ -60,17 +67,17 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
 
    $('capacity').textContent = hosts.filter(online).length+' / '+hosts.length+' 可执行节点在线';
    const list=$('job-list'); list.replaceChildren();
-   for(const h of hosts){
-     const rec=records.get(h.id);
-     if(!rec) continue;
-     if(rec.error && online(h)) list.append(el('p','form-error',h.name+' · '+rec.error));
-     for(const [id,status] of Object.entries(rec.jobs||{})){
-       const row=el('button','job-row');
-       const text=labels[status]||status.replace('failed-','失败 · ');
-       row.append(el('strong','',h.name),el('code','',id.slice(0,8)),el('span','',online(h)&&!rec.error?text:'待同步 · '+text));
+   const {rows,counts,errors}=jobBoard(hosts,records,online,selected);
+   for(const option of filter.options) option.textContent=filters[option.value]+' · '+counts[option.value];
+   filter.value=selected;
+   for(const message of errors) list.append(el('p','form-error',message));
+   for(const {host:h,id,kind,text} of rows){
+       const row=el('button','job-row '+kind);
+       row.title=h.name+' / '+id;
+       row.append(el('strong','',h.name),el('code','',id.slice(0,8)),el('span','',text));
        row.disabled=!online(h);
        row.onclick=()=>{
-         $('log-title').textContent=h.name+' / '+id.slice(0,8);
+         $('fleet-stop').hidden=true;$('log-title').textContent=h.name+' / '+id.slice(0,8);
          $('log-reload').onclick=async()=>{
            const ticket=++logTicket;
            $('output').textContent='读取日志…';
@@ -82,9 +89,9 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
          $('job-log').showModal(); $('log-reload').click();
        };
        list.append(row);
-     }
    }
-   $('job-count').textContent=list.querySelectorAll('.job-row').length;
+   $('job-count').textContent=counts.all;
+   if(!rows.length && counts.all) list.append(el('p','','暂无符合筛选条件的作业。'));
    if(!list.childElementCount) list.append(el('p','',hosts.some(online)?'暂无作业。提交后可在这里查看日志和退出码。':'接入节点后自动查找远端作业。'));
  }
  async function sync(){
@@ -101,6 +108,7 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
  const manager=models({$,api,toast,confirmAction});
  const history=[];
  const chat=$('conversation'),input=$('command'),choice=$('model-choice');
+ const fleet=bindFleet({$,api,state,el,toast,confirmAction,say,input,lock,target,choice});
  let streaming=null;
  function say(role,text){
    const bubble=el('div','bubble '+role,text);
@@ -151,6 +159,7 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
  $('submit-job').onclick=async()=>{
    if(busy)return;
    const goal=input.value.trim();if(!goal){input.focus();return;}
+   if(fleet.active())return fleet.submit(goal);
    const nodes=candidates({hosts:state.runnable,nodes:state.nodes},target.value);
    const pinned=state.runnable.find(h=>h.id===target.value);
    if(pinned&&!online(pinned)){openConnect(pinned);return;}
