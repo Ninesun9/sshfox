@@ -4,7 +4,7 @@
 
 <h1 align="center">SSHFox</h1>
 
-<p align="center"><strong>把任务交给自己的设备，回来查看结果。</strong></p>
+<p align="center">简体中文 · <a href="README.en.md">English</a></p>
 <p align="center">
   <a href="https://github.com/Ninesun9/sshfox/tree/mac">Mac · iPhone · iPad</a> ·
   <a href="https://github.com/Ninesun9/sshfox/tree/windows">Windows</a>
