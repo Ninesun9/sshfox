@@ -1,85 +1,81 @@
-# SSHFox for Windows
+<p align="center">
+  <img src="resources/appicon.png" width="96" alt="SSHFox">
+</p>
 
-**按企业和项目组织工作，让 AI 在授权范围内调度专属和共享资源。** Windows 版沿用 Swift 工作台设计，采用 Go + Wails + xterm.js。SSH 与 SFTP 提供基础通信能力。
+<h1 align="center">SSHFox</h1>
 
-[产品设计与验收基准](docs/PRODUCT.md) · [开发路线图](docs/ROADMAP.md) · [验证记录](docs/VERIFICATION.md)
+<p align="center"><strong>把任务交给自己的设备，回来查看结果。</strong></p>
+<p align="center">
+  <a href="https://github.com/Ninesun9/sshfox/tree/mac">Mac · iPhone · iPad</a> ·
+  <a href="https://github.com/Ninesun9/sshfox/tree/windows">Windows</a>
+</p>
 
-当前对齐源仓库 `main` 的 `7e32838`（2026-12-21）。Windows 实现在独立仓库中，不修改 Swift 源码。
+SSHFox 把 AI 对话、SSH 终端、文件传输和后台作业放在同一个工作台。你可以只用一台主机，也可以根据任务需要选择计算、网络和存储资源。终端与 SFTP 可以独立使用，AI 功能由你选择模型服务。
 
-## 工作项目
+| 选择版本 | 适合的工作 | 源码 |
+| --- | --- | --- |
+| Mac、iPhone、iPad | 在 Mac 上检查代码和运行测试，出门后用手机接续对话、查看远端进度 | [mac](https://github.com/Ninesun9/sshfox/tree/mac) · SwiftUI |
+| Windows | 按企业项目授权节点，让 AI 比较路径、复核作业结果，给重要文件保存多份副本 | [windows](https://github.com/Ninesun9/sshfox/tree/windows) · Go + Wails |
 
-侧栏「工作项目」旁的加号用于新建项目。可选择已有企业或输入新名称。「资源授权」支持企业专属、共享执行、共享仅监控。未分配的主机归个人空间。撤销全部授权会让节点回到个人空间。授权范围约束 AI 与任务接口，终端、SFTP 和设置仍由本机管理员操作。共享账号不提供操作系统级隔离。
+两个分支独立构建。当前页面介绍 **Windows 版**。跨设备对话接续目前限 Apple 端。
 
-首次保存项目会将 hosts.json 从 v1 升级到 v2。不要用旧客户端同时编辑配置。原作业留在 ~/.sshfox/jobs，重新将节点归入个人空间后可查看。项目作业在 ~/.sshfox/projects/<项目编号>/jobs 中。切换项目保留当前窗口内各自的对话。
+## 从一个项目开始
 
-## 工作数据与家庭节点
+假设你同时为两家企业做品牌研究。两家可以共用公开行业资料，各自的内部文件、作业记录和交付物需要分开。先为每家企业建立项目，再决定哪些资源可以复用。
 
-「数据资源」中登记远端文件、选择目标并手动同步。授权其他项目导出前，请核对所有历史版本和未来版本的分享范围。新增「仅导出」节点权限，无需授予作业执行权限。家庭节点通过已核验的 SSH 中继接入。首次保存中继或数据目录会启用 v3 配置。详见[数据协议与操作说明](docs/DATA_PROTOCOL.md)。
+1. **接入设备。** 在「节点」添加主机，用密码或私钥连接。首次连接通过可信渠道核对指纹。需要长期连接时，可以给密钥登录的节点单独授权自动接入。
+2. **创建工作项目。** 点击「工作项目」旁的「＋」，填写企业和项目名称。一个企业可以有多个项目，未分配节点归个人空间。
+3. **分配资源。** 从「资源授权」设置下表中的权限。切换项目后，任务候选、作业列表和当前窗口内的对话随项目切换。
+4. **安排工作。** 在设置中配置 DeepSeek 或兼容 OpenAI 接口的模型服务，也可以直接使用手动作业、终端和文件面板。
 
-## 从任务开始
+| 授权方式 | 允许的用途 |
+| --- | --- |
+| 企业专属 | 同一企业内明确获准的项目可以调度该节点 |
+| 共享执行 | 不同企业的授权项目可在同一节点提交作业 |
+| 仅监控 | 查看指标，不参与命令执行或双跳测试 |
+| 仅导出 | 导出单独获准共享的已校验副本，不授予作业执行权 |
 
-在「设置 → AI 模型」添加 OpenAI 兼容服务，或在首页点击模型选择器旁的齿轮。可以使用 Swift 版相同的 DeepSeek 预设，也可填写本机运行的服务。填写服务根地址和实际模型 ID，测试成功再保存。服务无鉴权时可留空 API Key。配置只在本机通过 Windows 用户级 DPAPI 保存，换地址不会沿用旧密钥。
+## 在对话框里验证一个方案
 
-首页直接描述目标，例如“比较在线节点，哪台适合编译？”。默认自动选机，可手动限定一台。模型会收到当前对话和匿名资源指标，用户输入的文本会原样发给所选服务，请勿填写口令。聊天仅保留在本次窗口内。模型提出作业时，核对目标、账号、目录和完整命令后才能提交。批准 AI 作业后会将经过过滤的日志片段交给当前模型复核。新建任务会清空当前对话。
+当项目有至少四台在线、可执行且指标有效的节点时，可以试试这条指令。
 
-没有模型时可用「查看可用算力」和「手动作业」。在「节点」中接入已有主机，同一私钥可批量解锁。选择自动接入后，启动会恢复已授权节点。点击已接入节点可单独打开终端与 SFTP。
+> 检查这些服务器的网络，选择两个入口和两个出口，验证轮询分流和模拟故障切换。失败时调整组合，最后汇报结果。只验证，不部署。
 
-作业依赖远端 POSIX sh 和 nohup。命令与日志保存在目标用户的 ~/.sshfox/jobs 下。关闭客户端后由服务器继续运行，受服务器会话清理策略影响。服务器重启不会自动续跑，失联时请先查原作业。
+客户端按项目过滤节点，测量 SSH 命令响应，再由模型选择候选入口和出口。双跳检查向 `example.com` 发送 HTTPS HEAD 请求。模拟切换仅从测试候选集合移除节点，不中断现有服务。结果可用于比较这次采样的路径，不能代表持续带宽或生产故障恢复表现。
 
-## 当前功能
+普通 AI 作业在你核对账号、目录和命令后执行。客户端会读取退出码和过滤后的日志片段，交给所选模型复核。只有批准范围内的只读替代命令可以自动重试，最多两次。超出范围需重新确认。
 
-- 主机添加、编辑、搜索与删除；启动仅恢复用户明确授权的节点。
-- 密码或私钥文件认证，加密私钥支持输入口令。
-- 首次核对 SHA256 主机指纹后连接；已信任算法的指纹变化拒绝连接；可显式重置。
-- 多标签交互式 SSH 终端，支持中文、ANSI、终端尺寸同步与粘贴。
-- 独立 SFTP 连接浏览目录，显示隐藏文件、文件大小、链接与修改时间提示。
-- 单文件上传与下载、进度记录、取消传输。上传同名文件拒绝覆盖。
-- 主机配置保存到 `%LOCALAPPDATA%\SSHFox\hosts.json`。配置损坏提示错误并禁止覆盖。
-- 服务器密码不保存。选择自动接入后，私钥口令由 Windows 当前用户 DPAPI 保护，可在设置中逐台撤销。私钥文件保留在用户选择的位置。
+## 保存资料和回收结果
 
-分屏、本地 PowerShell/ConPTY、SSH config 导入、跳板机、端口转发、目录传输、远端编辑和多项目 AI 编排在后续阶段移植，详见 [路线图](docs/ROADMAP.md)。
+- **后台作业。** 远端需要 POSIX sh 和 nohup。个人作业保存在 `~/.sshfox/jobs`，项目作业保存在 `~/.sshfox/projects/<项目编号>/jobs`。关闭窗口后，远端进程能否持续运行取决于主机策略。重连后先查记录，避免重复提交。
+- **文件副本。** 打开「数据资源」，登记主源普通文件或数据库导出快照，选择目标，点击「同步并校验」。Windows 中转文件，按内容保留历史版本，导出前重新校验。需要保持客户端在线，目前手动触发，不提供实时数据库复制。
+- **家庭节点。** 家庭端先主动建立受限的 OpenSSH 回连，桌面端通过已核验的中继独立验证家庭主机。参阅[数据与中继指南](docs/DATA_PROTOCOL.md)。
 
-## 开发与构建
+## 使用客户数据前
 
-需要 Go 1.26+、Node.js 22.12+ / npm 和 Microsoft Edge WebView2 Runtime。项目锁定 Wails v2.17.4，不混用 v3 API。
+项目授权约束应用内调度。共享 SSH 账号仍可能直接访问其他项目文件。真实客户应使用独立账号、存储权限或隔离环境。本机管理员可管理主机、终端和 SFTP。模型可能收到输入文本、匿名指标和日志片段，请勿粘贴秘密。
+
+配置默认位于 `%LOCALAPPDATA%\SSHFox`。模型密钥和获准托管的私钥口令由 Windows 当前用户的 DPAPI 保护。使用项目或数据目录前请备份 `hosts.json`，较旧的客户端可能不支持新版配置。副本按普通文件保存，重要资料还需独立备份和恢复演练。
+
+## 从源码运行
+
+准备 Go 1.26+、Node.js 22.12+、npm 和 Microsoft Edge WebView2 Runtime。项目构建脚本使用 Wails v2.17.4。请在 Windows PowerShell 中运行。
 
 ```powershell
-# 打包 Windows GUI 应用
-powershell -ExecutionPolicy Bypass -File scripts/build.ps1
-
-# 开发模式
-powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Dev
+git clone --branch windows https://github.com/Ninesun9/sshfox.git sshfox-windows
+Set-Location sshfox-windows
+.\scripts\build.ps1
+.\build\bin\SSHFox.exe
 ```
 
-产物：`build/bin/SSHFox.exe`。运行时依赖 WebView2。
-
-脚本优先使用 PATH 中的 Go；若相邻工作区的 `../.tools/go/bin/go.exe` 存在，也可直接使用。本次开发工具缓存位于工作区 `.tools`，未修改系统安装或系统 PATH。
+开发模式使用 `.\scripts\build.ps1 -Dev`。本地测试使用临时回环 SSH/SFTP 服务，作业脚本测试需要 Git Bash。首次运行 Go 检查前先生成前端资源。
 
 ```powershell
-# 首次检出先构建界面，生成 Go 内嵌资源
 npm --prefix frontend ci
 npm --prefix frontend run build
-go test ./... -timeout 60s
+node --test frontend/src/*.test.js
+go test ./... -timeout 5m
 go vet ./...
 ```
 
-测试自带只监听 `127.0.0.1` 的临时 SSH/SFTP 服务，使用临时主机密钥和内存文件系统，不依赖用户服务器或用户凭据。它验证实际 SSH 握手、PTY、SFTP、信任流程、传输与取消；仍需对 Linux/OpenSSH 服务器进行人工兼容性验收。
-
-## 代码结构
-
-| 路径 | 作用 |
-|---|---|
-| `app.go` | 桌面桥接、会话生命周期、信任确认、文件传输 |
-| `internal/domain` | 主机模型与输入校验 |
-| `internal/store` | 本地配置、指纹持久化与损坏保护 |
-| `internal/transport` | SSH / PTY / SFTP 适配层 |
-| `internal/transfer` | 有界缓冲、进度节流与取消 |
-| `internal/testserver` | 本机协议集成测试服务 |
-| `frontend` | 三栏桌面界面、xterm.js、标签页与传输列表 |
-| `docs/legacy` | 保留的旧 C# 方案，仅作历史参考 |
-
-[架构与技术选择](docs/ARCHITECTURE.md) · [路线图](docs/ROADMAP.md) · [验证记录与待验收项](docs/VERIFICATION.md) · [开发约束](AGENTS.md)
-
-Windows 页面已按 Swift Mac 版重新设计，具体的颜色、组件来源与交互对应见 [页面设计说明](docs/DESIGN.md)。
-
-资源监控的使用方式、指标口径与后续协作协议草案见 [资源监控](docs/MONITOR.md)。
+[产品设计](docs/PRODUCT.md) · [架构](docs/ARCHITECTURE.md) · [资源监控](docs/MONITOR.md) · [验证记录](docs/VERIFICATION.md) · [路线图](docs/ROADMAP.md)
