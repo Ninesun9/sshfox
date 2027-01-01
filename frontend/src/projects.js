@@ -10,7 +10,7 @@ export const projectPicker=`
  <strong>节点授权</strong>
  <p>专属节点仅限同一企业。共享执行允许使用该 SSH 账号运行作业，请为敏感数据配置独立账号。仅导出只允许读取另行授权的副本，无监控和执行权限。</p>
  <div id="grant-list"></div>
- <p>未分配的节点归个人空间。项目权限约束任务调度，不限制本机管理员的终端和文件管理。保存后仅新版可读取项目配置。</p>
+ <p>未分配的节点归个人空间。项目权限约束任务调度，不限制本机管理员的终端和文件管理。已提交的计划沿用原授权，若需停止请在常驻总管里取消。保存后仅新版可读取项目配置。</p>
  <p id="project-error" role="alert" class="form-error"></p>
  <div class="dialog-actions"><button type="button" data-close="project-dialog">取消</button><button class="primary">保存项目</button></div>
 </form></dialog>`;

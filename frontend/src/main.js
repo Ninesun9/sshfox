@@ -348,9 +348,14 @@ $('file-path').onkeydown = event => { if (event.key === 'Enter') loadDirectory(e
 $('upload').onclick = async () => { const tab = activeTab(); if (!tab || tab.closed) return; try { await api.UploadFile(tab.id, tab.currentDir); } catch (e) { toast(errorText(e)); } };
 async function downloadFile(path) { const tab = activeTab(); if (!tab || tab.closed) return; try { await api.DownloadFile(tab.id, path); } catch (e) { toast(errorText(e)); } }
 function renderTransfers() {
-  const list = $('transfers'); list.replaceChildren(); $('transfer-count').textContent = state.transfers.size;
+  const list = $('transfers'); list.replaceChildren();
   const statuses = { running: '传输中', completed: '已完成', cancelled: '已取消', failed: '失败' };
-  for (const item of [...state.transfers.values()].reverse().slice(0, 20)) {
+  const records=[...state.transfers.values()].sort((a,b)=>b.order-a.order);
+  const running=records.filter(item=>item.status==='running');
+  const finished=records.filter(item=>item.status!=='running');
+  for(const item of finished.splice(20))state.transfers.delete(item.id);
+  $('transfer-count').textContent=state.transfers.size;
+  for (const item of [...running,...finished]) {
     const row = el('div', 'transfer-item'); const header = el('div', 'transfer-title'); header.append(el('span', '', `${item.direction === 'upload' ? '↑' : '↓'} ${item.name}`));
     if (item.status === 'running') header.append(button('×', '取消传输', () => api.CancelTransfer(item.id).catch(e => toast(errorText(e)))));
     row.append(header); const progress = el('progress'); progress.max = Math.max(item.total, item.done, 1); progress.value = item.done; row.append(progress);
@@ -384,15 +389,16 @@ async function renderAccess(){
   box.append(row);
  }
 }
-let reading=false;
+let reading=false,nodeVersion=0;
 async function readNodes(){
  if(reading)return;
  reading=true;
  try{
-  const latest=await api.NodeStates();
-  const changed=JSON.stringify(latest)!==JSON.stringify(state.nodes);
-  state.nodes=latest;
-  if(changed)renderHosts();
+  const latest=await api.NodeChanges(nodeVersion);
+  if(latest.version===nodeVersion)return;
+  nodeVersion=latest.version;
+  state.nodes=latest.nodes||{};
+  renderHosts();
  }finally{reading=false;}
 }
 async function boot(){

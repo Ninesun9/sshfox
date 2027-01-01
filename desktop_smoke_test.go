@@ -27,8 +27,11 @@ func TestDesktopSmoke(t *testing.T) {
 		t.Skip("只由 scripts/check-desktop.ps1 显式启动")
 	}
 	// Go 测试运行在新 goroutine，需为这个线程单独初始化 COM。
-	goruntime.LockOSThread();defer goruntime.UnlockOSThread()
-	if err:=windows.CoInitializeEx(0,windows.COINIT_APARTMENTTHREADED);err!=nil{t.Fatal(err)}
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil {
+		t.Fatal(err)
+	}
 	defer windows.CoUninitialize()
 	server := testserver.Start(t)
 	app := NewApp(filepath.Join(t.TempDir(), "hosts.json"))
@@ -46,7 +49,21 @@ func TestDesktopSmoke(t *testing.T) {
 	result := make(chan error, 1)
 	opts := desktopOptions(app)
 	opts.Title = "SSHFox · 本机验收"
+	autoClose := os.Getenv("SSHFOX_DESKTOP_AUTOCLOSE") == "1"
+	opts.StartHidden = autoClose
 	opts.OnDomReady = func(ctx context.Context) {
+		uiReady := make(chan string, 1)
+		if autoClose {
+			runtime.EventsOnce(ctx, "smoke:ready", func(args ...interface{}) { uiReady <- fmt.Sprint(args[0]) })
+			runtime.WindowExecJS(ctx, `(async()=>{
+				try{
+					const app=window.go.main.App;
+					const snap=await app.NodeChanges(0);
+					if(snap.version!==0 || await app.FleetKind('计算整数和')!=='sum'||!document.getElementById('fleet-mode'))throw Error('前端或接口未就绪');
+					window.runtime.EventsEmit('smoke:ready','ok');
+				}catch(e){window.runtime.EventsEmit('smoke:ready',String(e))}
+			})()`)
+		}
 		go func() {
 			fail := func(err error) {
 				select {
@@ -54,6 +71,18 @@ func TestDesktopSmoke(t *testing.T) {
 				default:
 				}
 				runtime.Quit(ctx)
+			}
+			if autoClose {
+				select {
+				case message := <-uiReady:
+					if message != "ok" {
+						fail(fmt.Errorf("前端验收失败 %s", message))
+						return
+					}
+				case <-time.After(20 * time.Second):
+					fail(fmt.Errorf("前端未就绪"))
+					return
+				}
 			}
 			host := server.Host
 			host.Name = "本机 SSH / SFTP 验收"
@@ -149,6 +178,9 @@ func TestDesktopSmoke(t *testing.T) {
 			}
 			t.Logf("DESKTOP_AUTOCHECK PASS: %d bytes, SHA256 %x; fixture=%s", len(got), sha256.Sum256(got), fixture)
 			result <- nil
+			if autoClose {
+				runtime.Quit(ctx)
+			}
 		}()
 		go func() {
 			select {

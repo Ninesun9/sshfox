@@ -11,12 +11,6 @@ import (
 	"time"
 )
 
-type Worker struct {
-	ID      string
-	Local   bool
-	Address string
-	Keys    map[string]string
-}
 type Lease struct{ key ssh.Signer }
 
 func PersistentLease(path string) (*Lease, error) {

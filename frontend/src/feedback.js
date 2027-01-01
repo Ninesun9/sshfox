@@ -40,7 +40,7 @@ export async function supervise({api,model,goal,plan,validate,approve,say,stoppe
        else if(++misses>=8)return;
        await sleep(2500);
      }
-   }catch{say(h.name+' · '+a.status+'，请核对远端记录');}
+   }catch(e){say(h.name+' · '+a.status+'，请核对远端记录。'+(a.status==='提交未确认'?String(e):''));}
  }
  await Promise.all(rows.map(r=>run(r,plan.command)));
  let report='';

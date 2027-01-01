@@ -12,6 +12,8 @@ import (
 
 var fleetID = regexp.MustCompile("^[a-f0-9]{32}$")
 
+func (a *App) FleetKind(goal string) string { return transport.FleetKind(goal) }
+
 // 管理通道只能访问固定总管接口。工作节点范围取本机授权与总管注册表交集。
 func (a *App) FleetRequest(project, mode, id, goal string) (string, error) {
 	if !fleetID.MatchString(project) {
@@ -48,11 +50,18 @@ func (a *App) FleetRequest(project, mode, id, goal string) (string, error) {
 		q.Weekly = v.Weekly
 		q.Mode = "submit"
 	}
-	run := false
+	if q.Mode == "submit" {
+		if len(q.Goal) > 1200 || strings.TrimSpace(q.Goal) == "" {
+			return "", errors.New("请将需求控制在 1200 字节内")
+		}
+		q.Kind = transport.FleetKind(q.Goal)
+	}
+	run, found := false, false
 	for _, p := range a.Projects() {
 		if p.ID != project {
 			continue
 		}
+		found = true
 		for h, g := range p.Grants {
 			if a.store.Authorize(project, h, false) != nil {
 				continue
@@ -63,7 +72,11 @@ func (a *App) FleetRequest(project, mode, id, goal string) (string, error) {
 			}
 		}
 	}
-	if !run {
+	// 本机管理员撤销最后一项授权后仍可检查和取消本项目的计划，不能读取日志。
+	if found && !run && mode == "status" {
+		q.Mode = "plans"
+	}
+	if !found || (!run && q.Mode != "plans" && mode != "cancel") {
 		return "", errors.New("当前项目没有任务执行权限")
 	}
 	a.mu.Lock()

@@ -42,8 +42,16 @@ func TestNodeIndependent(t *testing.T) {
 	if a.RememberLogin(id) == nil {
 		t.Fatal("不能保存密码")
 	}
+	snapshot := a.NodeChanges(0)
+	if snapshot.Version == 0 || !snapshot.Nodes[id].Online {
+		t.Fatal("未发布在线快照")
+	}
 	if err = a.ResetHostKey(id); err != nil || len(a.NodeStates()) > 0 {
 		t.Fatal("重置后应断开节点")
+	}
+	empty := a.NodeChanges(snapshot.Version)
+	if empty.Version == snapshot.Version || len(empty.Nodes) != 0 || a.NodeChanges(empty.Version).Nodes != nil {
+		t.Fatal("未同步空快照或重复发送")
 	}
 }
 func TestProtectedNodeRestart(t *testing.T) {

@@ -28,7 +28,13 @@ export const taskHome = `
 
 export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) {
  const api=backend&&{...backend};
- if(api)for(const k of ['MeasurePath','MeasureNode','SubmitJob','RemoteJobs','JobOutput'])api[k]=(...args)=>backend[k](state.project,...args);
+ if(api)for(const k of ['MeasurePath','MeasureNode','SubmitJob','JobOutput'])api[k]=(...args)=>backend[k](state.project,...args);
+ const queries=new Map();
+ if(api)api.RemoteJobs=id=>{
+   const project=state.project,key=JSON.stringify([project,id]);
+   if(!queries.has(key))queries.set(key,backend.RemoteJobs(project,id).finally(()=>queries.delete(key)));
+   return queries.get(key);
+ };
  let records=new Map(),loading=new Set();
  const conversations=new Map();
  let current;
@@ -77,7 +83,7 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
        row.append(el('strong','',h.name),el('code','',id.slice(0,8)),el('span','',text));
        row.disabled=!online(h);
        row.onclick=()=>{
-         $('fleet-stop').hidden=true;$('log-title').textContent=h.name+' / '+id.slice(0,8);
+         $('fleet-stop').hidden=true;$('log-reload').hidden=false;$('log-title').textContent=h.name+' / '+id.slice(0,8);
          $('log-reload').onclick=async()=>{
            const ticket=++logTicket;
            $('output').textContent='读取日志…';
@@ -94,6 +100,10 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
    if(!rows.length && counts.all) list.append(el('p','','暂无符合筛选条件的作业。'));
    if(!list.childElementCount) list.append(el('p','',hosts.some(online)?'暂无作业。提交后可在这里查看日志和退出码。':'接入节点后自动查找远端作业。'));
  }
+ let renderFrame;
+ function queueRender(){
+   if(!renderFrame)renderFrame=requestAnimationFrame(()=>{renderFrame=null;render()});
+ }
  async function sync(){
    const cache=records,pending=loading;
    await Promise.all(state.runnable.filter(online).map(async h=>{
@@ -101,7 +111,7 @@ export function tasks({$,api:backend,state,el,toast,confirmAction,openConnect}) 
      pending.add(h.id);
      try{cache.set(h.id,{jobs:await api.RemoteJobs(h.id)});}
      catch(e){cache.set(h.id,{...cache.get(h.id),error:String(e)});}
-     finally{pending.delete(h.id);if(cache===records)render();}
+     finally{pending.delete(h.id);if(cache===records)queueRender();}
    }));
  }
  $('sync-jobs').onclick=sync;

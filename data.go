@@ -41,6 +41,10 @@ func (a *App) dataset(project, id string) (store.Dataset, error) {
 
 // 独立 SFTP 连接便于超时和撤销，不中断控制连接。
 func (a *App) dataSession(ctx context.Context, project, id string, fn func(*transport.Files) error) error {
+	return a.withDataNode(ctx, project, id, func(f *transport.Files, _ *node) error { return fn(f) })
+}
+
+func (a *App) withDataNode(ctx context.Context, project, id string, fn func(*transport.Files, *node) error) error {
 	if e := a.store.Authorize(project, id, true); e != nil {
 		return e
 	}
@@ -64,7 +68,7 @@ func (a *App) dataSession(ctx context.Context, project, id string, fn func(*tran
 		return e
 	}
 	defer f.Close()
-	return fn(f)
+	return fn(f, n)
 }
 
 func readData(ctx context.Context, f *transport.Files, file string, out io.Writer) (string, int64, error) {
@@ -121,7 +125,7 @@ func dataDirectory(f *transport.Files, project, id string, create bool) (string,
 	return home, nil
 }
 
-func replicate(ctx context.Context, src, dst *transport.Files, project string, d store.Dataset, digest string, size int64) error {
+func replicate(ctx context.Context, src, dst *transport.Files, project string, d store.Dataset, digest string, size int64, cleanup func(string)) error {
 	dir, e := dataDirectory(dst, project, d.ID, true)
 	if e != nil {
 		return e
@@ -147,7 +151,14 @@ func replicate(ctx context.Context, src, dst *transport.Files, project string, d
 	if e != nil {
 		return e
 	}
-	defer dst.Remove(tmp)
+	committed := false
+	defer func() {
+		if !committed {
+			if e := dst.Remove(tmp); e != nil && !os.IsNotExist(e) {
+				cleanup(tmp)
+			}
+		}
+	}()
 	sum, n, e := readData(ctx, src, d.Path, w)
 	closed := w.Close()
 	if e != nil {
@@ -165,7 +176,9 @@ func replicate(ctx context.Context, src, dst *transport.Files, project string, d
 	if e = ctx.Err(); e != nil {
 		return e
 	}
-	return dst.Rename(tmp, dest)
+	e = dst.Rename(tmp, dest)
+	committed = e == nil
+	return e
 }
 
 func (a *App) CancelDataTransfer() {
@@ -211,7 +224,7 @@ func (a *App) SyncDataset(project, id string) (map[string]string, error) {
 				results[target] = "已取消或超时"
 				continue
 			}
-			err = a.dataSession(ctx, project, target, func(dst *transport.Files) error {
+			err = a.withDataNode(ctx, project, target, func(dst *transport.Files, original *node) error {
 				now, e := a.dataset(project, id)
 				if e != nil || !slices.Contains(now.Targets, target) {
 					return errors.New("目标已撤销")
@@ -219,7 +232,12 @@ func (a *App) SyncDataset(project, id string) (map[string]string, error) {
 				if e = a.store.Authorize(project, d.Source, true); e != nil {
 					return e
 				}
-				if e = replicate(ctx, src, dst, project, d, digest, size); e != nil {
+				if e = replicate(ctx, src, dst, project, d, digest, size, func(tmp string) {
+					// 清理仅允许重连本次写入所用的节点，避免同一编号已指向其他主机。
+					if n, err := a.onlineNode(target); err == nil && n == original && a.store.Authorize(project, target, true) == nil {
+						a.cleanupPartial(n.host, n.auth, tmp)
+					}
+				}); e != nil {
 					return e
 				}
 				return a.store.RecordCopy(project, id, store.Replica{Host: target, Digest: digest, Bytes: size, Checked: time.Now().UnixMilli()})

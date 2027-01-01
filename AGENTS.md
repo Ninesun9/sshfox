@@ -1,6 +1,6 @@
 # SSHFox Windows
 
-Windows 版采用 Go + Wails + xterm.js。Mac/iOS 源仓库在相邻的 `../sshfox`，当前对齐提交 `7e32838`。旧的 C# 调研保留在 `docs/legacy/`，不再作为实施约束。
+Windows 版采用 Go + Wails + xterm.js。本工作区 Mac/iOS 源仓库在 `../shared/apple`，历史对齐基线为 `7e32838`。旧的 C# 调研保留在 `docs/legacy/`，不再作为实施约束。
 
 ## 每轮开发先回看
 
@@ -21,7 +21,7 @@ Windows 版采用 Go + Wails + xterm.js。Mac/iOS 源仓库在相邻的 `../sshf
 
 ## 验证
 
-`go test ./...`、`go vet ./...`、`npm --prefix frontend ci`、`npm --prefix frontend run build`、`wails build`。
+`npm --prefix frontend ci`、`node --test frontend/src/*.test.js`、`npm --prefix frontend run build`、`go test ./...`、`go vet ./...`、`wails build`。
 
 首次检出先构建 frontend，生成内嵌资源后再运行 Go 检查；直接打包可用 `scripts/build.ps1`。当前验证记录见 `docs/VERIFICATION.md`。
 

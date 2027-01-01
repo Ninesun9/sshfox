@@ -80,6 +80,14 @@ export function bindData({$,api,state,el,toast}){
          status.textContent=Object.entries(r).map(([id,msg])=>host(id)+' · '+msg).join('\n');
        });
        card.append(configure,sync);
+       for(const reader of state.projects.filter(q=>d.shares?.includes(q.id))){
+         const revoke=el('button','subtle','撤销共享 · '+title(reader));
+         revoke.onclick=()=>run(async()=>{
+           await api.SaveDataset(p.id,{...d,copies:[],shares:d.shares.filter(id=>id!==reader.id)});
+           status.textContent='已撤销该项目对本资源的导出授权。';
+         });
+         card.append(revoke);
+       }
      }
      let count=0;
      for(const v of [...(d.copies||[])].reverse()){

@@ -45,11 +45,18 @@ type Resources struct {
 	DiskKiB   int64    `json:"diskKiB"`
 }
 
-type limitedOutput struct{ buf bytes.Buffer }
+type limitedOutput struct {
+	buf bytes.Buffer
+	max int
+}
 
 func (b *limitedOutput) Write(p []byte) (int, error) {
-	if len(p)+b.buf.Len() > 8192 {
-		return 0, errors.New("监控响应过长")
+	limit := b.max
+	if limit == 0 {
+		limit = 8192
+	}
+	if len(p)+b.buf.Len() > limit {
+		return 0, errors.New("响应过长")
 	}
 	return b.buf.Write(p)
 }

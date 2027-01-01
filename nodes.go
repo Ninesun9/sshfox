@@ -28,6 +28,25 @@ type NodeState struct {
 func (a *App) NodeStates() map[string]NodeState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.snapshotLocked()
+}
+
+type NodeSnapshot struct {
+	Version uint64               `json:"version"`
+	Nodes   map[string]NodeState `json:"nodes,omitempty"`
+}
+
+// 空快照也要发布版本变化，以便断开最后一个节点时清除界面。
+func (a *App) NodeChanges(version uint64) NodeSnapshot {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	result := NodeSnapshot{Version: a.nodeVersion}
+	if version != a.nodeVersion {
+		result.Nodes = a.snapshotLocked()
+	}
+	return result
+}
+func (a *App) snapshotLocked() map[string]NodeState {
 	result := map[string]NodeState{}
 	for id, n := range a.nodes {
 		result[id] = n.snapshot
@@ -49,6 +68,7 @@ func (a *App) attachNode(h domain.Host, auth transport.Auth, c *transport.Client
 		old.cancel()
 	}
 	a.nodes[h.ID] = n
+	a.nodeVersion++
 	a.mu.Unlock()
 	go a.watchNode(n)
 	return ConnectResult{Status: "connected"}
@@ -58,6 +78,7 @@ func (a *App) DisconnectNode(id string) {
 	defer a.mu.Unlock()
 	if n := a.nodes[id]; n != nil {
 		delete(a.nodes, id)
+		a.nodeVersion++
 		n.cancel()
 	}
 }
@@ -134,6 +155,9 @@ func (a *App) watchNode(n *node) {
 		n.client = c
 		state.At = max(state.At, n.snapshot.At+1)
 		n.snapshot = state
+		if a.nodes[n.host.ID] == n {
+			a.nodeVersion++
+		}
 		a.mu.Unlock()
 		if err != nil && c == nil && !transport.RetryNetwork(err) {
 			return
@@ -164,14 +188,29 @@ func (a *App) SubmitJob(project, id, dir, command string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	return c.LaunchJob(ctx, project, dir, command)
+	if e = transport.ValidateJob(dir, command); e != nil {
+		return "", e
+	}
+	base, e := a.receiptDir(project, id, c)
+	if e != nil {
+		return "", e
+	}
+	job, e := reserveReceipt(base)
+	if e != nil {
+		return "", e
+	}
+	return c.LaunchJob(ctx, project, job, dir, command)
 }
 func (a *App) RemoteJobs(project, id string) (map[string]string, error) {
 	ctx, c, e := a.jobNode(project, id, true)
 	if e != nil {
 		return nil, e
 	}
-	return c.ListJobs(ctx, project)
+	base, e := a.receiptDir(project, id, c)
+	if e != nil {
+		return nil, e
+	}
+	return trackedJobs(ctx, c, project, base)
 }
 func (a *App) JobOutput(project, id, job string) (string, error) {
 	ctx, c, e := a.jobNode(project, id, true)

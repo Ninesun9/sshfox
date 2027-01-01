@@ -64,6 +64,18 @@ func (s *Store) SaveData(project string, d Dataset) (Dataset, error) {
 				return d, denied
 			}
 			old := p.Data[idx]
+			// 归档主源可能已下线。只缩减共享名单时不要求重新取得主源或目标执行权。
+			if d.Name == old.Name && d.Source == old.Source && d.Path == old.Path &&
+				slices.Equal(d.Targets, old.Targets) && len(d.Shares) < len(old.Shares) {
+				for _, id := range d.Shares {
+					if !slices.Contains(old.Shares, id) {
+						return d, denied
+					}
+				}
+				old.Shares = slices.Clone(d.Shares)
+				ps[i].Data[idx] = old
+				return old, s.write(s.hosts, ps)
+			}
 			if old.Source != d.Source || old.Path != d.Path {
 				return d, errors.New("变更来源请新建数据资源")
 			}

@@ -39,6 +39,20 @@ func TestDetachedJob(t *testing.T) {
 			if run("cat .sshfox/jobs/abcd1234/stdout.log", "") != "complete" {
 				t.Fatal("日志错误")
 			}
+			run(`cd .sshfox/jobs && touch -t 202001010000 abcd1234 && mkdir $(seq 1 91)`, "")
+			if strings.Contains(run(listScript, ""), "abcd1234") {
+				t.Fatal("旧作业应已超出最近 90 条")
+			}
+			for _, recent := range []bool{true, false} {
+				script, err := jobListScript(recent, []string{"abcd1234"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows := run(script, "")
+				if strings.Count(rows, "abcd1234 failed-7") != 1 || (!recent && strings.Contains(rows, "unknown")) {
+					t.Fatal("跟踪旧作业失败", rows)
+				}
+			}
 			return
 		}
 		time.Sleep(200 * time.Millisecond)

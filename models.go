@@ -177,6 +177,7 @@ type completion struct {
 	Choices []struct {
 		Delta   chatTurn `json:"delta"`
 		Message chatTurn `json:"message"`
+		Finish  string   `json:"finish_reason"`
 	} `json:"choices"`
 }
 
@@ -211,10 +212,15 @@ func requestChat(parent context.Context, m modelSecret, turns []chatTurn, emit f
 			}
 		}
 	}
-	reader := io.LimitReader(resp.Body, 4<<20)
+	reader := &io.LimitedReader{R: resp.Body, N: (4 << 20) + 1}
+	complete := false
 	if strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
 		var r completion
 		if json.NewDecoder(reader).Decode(&r) == nil && len(r.Choices) > 0 {
+			if r.Choices[0].Finish != "" && r.Choices[0].Finish != "stop" {
+				return "", errors.New("模型未正常完成回复")
+			}
+			complete = true
 			add(r.Choices[0].Message.Content)
 		}
 	} else {
@@ -227,6 +233,7 @@ func requestChat(parent context.Context, m modelSecret, turns []chatTurn, emit f
 			}
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data == "[DONE]" {
+				complete = true
 				break
 			}
 			var r completion
@@ -234,12 +241,22 @@ func requestChat(parent context.Context, m modelSecret, turns []chatTurn, emit f
 				return "", errors.New("流式响应格式错误")
 			}
 			if len(r.Choices) > 0 {
+				switch r.Choices[0].Finish {
+				case "stop":
+					complete = true
+				case "":
+				default:
+					return "", errors.New("模型未正常完成回复")
+				}
 				add(r.Choices[0].Delta.Content)
 			}
 		}
 		if sc.Err() != nil {
 			return "", errors.New("模型响应中断")
 		}
+	}
+	if reader.N == 0 || !complete {
+		return "", errors.New("模型响应超长或未收到结束标记，已停止处理，请重试")
 	}
 	if strings.TrimSpace(out.String()) == "" {
 		return "", errors.New("模型未返回内容，请检查 Chat Completions 协议")

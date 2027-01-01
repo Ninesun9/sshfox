@@ -1,5 +1,5 @@
-import {metricRows} from './metrics';
-import {icon} from './icons';
+import {metricRows} from './metrics.js';
+import {icon} from './icons.js';
 
 export function installMonitor({$, el, api, state, openConnect, openTerminal, editHost}) {
   const page = $('monitor');
@@ -12,7 +12,7 @@ export function installMonitor({$, el, api, state, openConnect, openTerminal, ed
     <div class="totals"></div>
     <p id="sampling-note"></p><div class="machines"></div>`;
   const history = new Map();
-  let paused=false;
+  let paused=false,scope;
   function rows() {
     return state.visible.map(host=>{
       const sample=state.nodes[host.id];
@@ -34,6 +34,13 @@ export function installMonitor({$, el, api, state, openConnect, openTerminal, ed
       const buffer=history.get(id)||[];
       if(buffer.at(-1)?.at!==sample.at) buffer.push(sample);
       history.set(id,buffer.filter(p=>sample.at-p.at<=900000).slice(-900));
+    }
+    // 暂停只冻结采样显示。切换项目、授权或节点身份后不得保留旧操作。
+    const key=JSON.stringify([state.project,state.visible,state.projects?.find(p=>p.id===state.project)?.grants]);
+    if(key!==scope){
+      scope=key;paused=false;$('pause').textContent='暂停显示';
+      page.querySelector('.machines').replaceChildren();
+      $('batch-key').hidden=true;$('batch-key').onclick=null;
     }
     if(paused)return;
     if (page.hidden) return;
